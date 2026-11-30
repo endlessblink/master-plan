@@ -5,14 +5,14 @@
     "url": "https://github.com/endlessblink"
   },
   "metadata": {
-    "description": "AI-native task management for Claude Code. Track tasks in MASTER_PLAN.md — pick, save, ship."
+    "description": "AI-native task management (MASTER_PLAN.md) and multi-agent coordination board for Claude Code, Codex, and Antigravity."
   },
   "plugins": [
     {
       "name": "master-plan",
       "source": "./",
-      "description": "Task lifecycle skills: /next, /done, /save, /task",
-      "version": "1.0.0"
+      "description": "Task lifecycle skills (/task, /next, /save, /done) + multi-agent coordination board (/board, claims, cross-agent notes, git floor, recovery)",
+      "version": "2.0.0"
     }
   ]
 }

@@ -2,3 +2,10 @@ node_modules/
 .DS_Store
 Thumbs.db
 *.log
+.claude/
+.watchpost/
+Archive/
+public/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

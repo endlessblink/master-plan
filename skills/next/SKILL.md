@@ -1,11 +1,11 @@
 ---
 name: next
-description: Analyze and pick the next task to work on. Reads MASTER_PLAN.md, scores tasks by priority and status, and presents interactive selection. Use when starting a session or deciding what to tackle next.
+description: Analyze and pick the next task to work on. Reads MASTER_PLAN.md, scores tasks by priority and status, and offers either an AI-picked best next task or an interactive selection list.
 ---
 
 # What's Next?
 
-Analyze MASTER_PLAN.md tasks, score by priority/status, and let the user pick interactively.
+Analyze MASTER_PLAN.md tasks, score by priority/status, and offer either an AI-picked recommendation or an interactive picker.
 
 ## Triggers
 
@@ -79,7 +79,49 @@ If uncommitted changes exist, mention: "You have uncommitted changes — conside
 
 **Exclude DONE tasks** unless `$ARGUMENTS` contains `all`.
 
-### Step 5: Present Interactive Selection
+### Step 5: Offer Pick Mode
+
+Use `AskUserQuestion` to let the user choose how `/next` should behave:
+
+```
+AskUserQuestion({
+  questions: [{
+    question: "How should I pick the next task?",
+    header: "Pick mode",
+    multiSelect: false,
+    options: [
+      { label: "AI choose for me", description: "Recommended best next task" },
+      { label: "Let me choose", description: "Show the ranked task list" }
+    ]
+  }]
+})
+```
+
+If the user chooses `AI choose for me`:
+- Review the top ranked non-DONE tasks after filtering
+- Make a real model judgment instead of just returning the first item in the sorted list
+- Prefer work that is blocked least, highest leverage, urgent, or best aligned with finishing active work
+- Briefly explain why this task is the best next step in 1-3 sentences
+- Then ask for confirmation with:
+
+```
+AskUserQuestion({
+  questions: [{
+    question: "Work on this recommended task?",
+    header: "Recommendation",
+    multiSelect: false,
+    options: [
+      { label: "Start working on this", description: "Update status to IN PROGRESS" },
+      { label: "Show me the list instead", description: "Pick manually from ranked tasks" },
+      { label: "Just show context", description: "No status change" }
+    ]
+  }]
+})
+```
+
+If the user chooses `Let me choose`, continue with the interactive task list below.
+
+### Step 6: Present Interactive Selection
 
 Use `AskUserQuestion` to let user pick from the top tasks:
 
@@ -105,13 +147,13 @@ AskUserQuestion({
 
 If there are IN PROGRESS tasks, always show them first with a note: "You have N task(s) in progress."
 
-### Step 6: Show Task Details
+### Step 7: Show Task Details
 
 When user selects a task, show the full section from MASTER_PLAN.md:
 - ID, title, status, priority
 - Description (everything between this `###` header and the next `###` or `##`)
 
-### Step 7: Offer Actions
+### Step 8: Offer Actions
 
 After showing task details, ask:
 
@@ -148,6 +190,7 @@ Always verify with a grep after updating.
 
 1. **Finish before starting** — Always highlight IN PROGRESS tasks first
 2. **P0 trumps all** — Critical issues come first regardless of status
-3. **Interactive selection** — Always use AskUserQuestion, never just print a list
-4. **Context on selection** — Always show full task details when picked
-5. **Action oriented** — Offer to start work immediately
+3. **AI mode is a judgment call** — Do not present a random list as the recommendation; explicitly choose and justify the best next task
+4. **Interactive selection** — Always use AskUserQuestion, never just print a list
+5. **Context on selection** — Always show full task details when picked
+6. **Action oriented** — Offer to start work immediately
