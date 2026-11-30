@@ -83,7 +83,7 @@ const AGENTS = {
       SessionStart: () => agyHook('session-start.mjs'),
       PreInvocation: () => agyHook('pre-tool.mjs'),
       PreToolUse: () => ({ matcher: 'run_command|shell_exec|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content', hooks: [agyHook('pre-tool.mjs', '{"decision":"allow"}')] }),
-      PostToolUse: () => ({ matcher: '*', hooks: [agyHook('post-tool.mjs')] }),
+      PostToolUse: () => ({ matcher: 'run_command|shell_exec|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content', hooks: [agyHook('post-tool.mjs')] }),
     },
     tidy: (config) => { if (config[AGY_NAME] && !Object.keys(config[AGY_NAME]).length) delete config[AGY_NAME]; },
     after: 'It reaches Antigravity only while this project is the folder open in Antigravity (a workspace hook, loaded after the folder is trusted); in any other folder it does nothing. The git floor still protects branches and stashes regardless',

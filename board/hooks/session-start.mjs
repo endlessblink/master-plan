@@ -15,6 +15,8 @@ const out = (text) => {
 const quiet = () => { if (agy) process.stdout.write('{}'); process.exit(0); };
 
 let raw = '';
+const timeout = Number(process.env.MASTER_PLAN_HOOK_TIMEOUT_MS) > 0 ? Number(process.env.MASTER_PLAN_HOOK_TIMEOUT_MS) : 2000;
+setTimeout(() => { if (agy || (raw.includes('"conversationId"') && !raw.includes('"hook_event_name"'))) process.stdout.write('{}'); process.exit(0); }, timeout);
 process.stdin.on('data', (d) => { raw += d; });
 process.stdin.on('end', () => {
   let payload = {};
