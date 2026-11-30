@@ -82,7 +82,7 @@ const AGENTS = {
     entries: {
       SessionStart: () => agyHook('session-start.mjs'),
       PreInvocation: () => agyHook('pre-tool.mjs'),
-      PreToolUse: () => ({ matcher: '*', hooks: [agyHook('pre-tool.mjs')] }),
+      PreToolUse: () => ({ matcher: 'run_command|shell_exec|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content', hooks: [agyHook('pre-tool.mjs', '{"decision":"allow"}')] }),
       PostToolUse: () => ({ matcher: '*', hooks: [agyHook('post-tool.mjs')] }),
     },
     tidy: (config) => { if (config[AGY_NAME] && !Object.keys(config[AGY_NAME]).length) delete config[AGY_NAME]; },
@@ -90,7 +90,7 @@ const AGENTS = {
   },
 };
 const AGY_NAME = 'master-plan-board';
-const agyHook = (script) => { const h = hook(script); return { ...h, command: `"${process.execPath}" ${h.command.slice('node '.length)} || echo '{}'` }; };
+const agyHook = (script, fallback = '{}') => { const h = hook(script); return { ...h, command: `"${process.execPath}" ${h.command.slice('node '.length)} || echo '${fallback}'` }; };
 function floorPlace() {
   const here = locate();
   const out = spawnSync('git', ['-C', here.worktree, 'rev-parse', '--git-path', 'hooks'], { encoding: 'utf8' });

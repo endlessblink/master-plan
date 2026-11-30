@@ -58,8 +58,8 @@ test('Antigravity file tools into a worktree someone else holds are denied, nami
     assert.equal(out.decision, 'deny', `${name} is denied`);
     assert.match(out.reason, /claude board builder/); assert.match(out.reason, /S2\.123/);
   }
-  assert.deepEqual(tool(p, 'write_to_file', { TargetFile: path.join(p.main, 'new.txt'), CodeContent: 'x' }), {}, 'its own free checkout: no opinion, Antigravity decides as always');
-  assert.deepEqual(tool(p, 'view_file', { AbsolutePath: path.join(p.wt, 'a.txt') }), {}, 'reading is never refused');
+  assert.deepEqual(tool(p, 'write_to_file', { TargetFile: path.join(p.main, 'new.txt'), CodeContent: 'x' }), { decision: 'allow' }, 'its own free checkout: allow');
+  assert.deepEqual(tool(p, 'view_file', { AbsolutePath: path.join(p.wt, 'a.txt') }), { decision: 'allow' }, 'reading is never refused');
 });
 
 test('Antigravity commands against a held worktree are denied', (t) => {
@@ -75,8 +75,8 @@ test('Antigravity commands against a held worktree are denied', (t) => {
     assert.equal(out.decision, 'deny', `${args.CommandLine} is denied`);
     assert.match(out.reason, /claude board builder/);
   }
-  assert.deepEqual(tool(p, 'run_command', { CommandLine: 'git status', Cwd: p.wt }), {});
-  assert.deepEqual(tool(p, 'run_command', { CommandLine: 'git stash', Cwd: p.main }), {}, 'its own free checkout');
+  assert.deepEqual(tool(p, 'run_command', { CommandLine: 'git status', Cwd: p.wt }), { decision: 'allow' });
+  assert.deepEqual(tool(p, 'run_command', { CommandLine: 'git stash', Cwd: p.main }), { decision: 'allow' }, 'its own free checkout');
   assert.equal(tool(p, 'run_command', { CommandLine: 'git -c core.hooksPath=/dev/null commit -m x', Cwd: p.main }).decision, 'deny', 'switching git\'s hooks off is denied here too');
 });
 
@@ -91,7 +91,7 @@ test('Antigravity binds its conversation and is told once, before its next model
   const p = project(t);
   const claimed = spawnSync(process.execPath, [door, 'claim', '--self', '--owner', 'antigravity', '--task', 'TF-230'], { encoding: 'utf8', cwd: p.main, env: { ...clean(), MASTER_PLAN_SESSION: 'conv-1' } });
   assert.equal(claimed.status, 0, claimed.stderr);
-  assert.deepEqual(tool(p, 'write_to_file', { TargetFile: path.join(p.main, 'mine.txt'), CodeContent: 'x' }), {}, 'the holder writes');
+  assert.deepEqual(tool(p, 'write_to_file', { TargetFile: path.join(p.main, 'mine.txt'), CodeContent: 'x' }), { decision: 'allow' }, 'the holder writes');
   fs.writeFileSync(path.join(p.main, 'mine.txt'), 'x\n');
   assert.deepEqual(run(postTool, p, { toolCall: { name: 'write_to_file', args: {} }, stepIdx: 4, ...common(p) }), {}, 'after its own step: an empty answer');
   assert.deepEqual(run(preTool, p, { invocationNum: 2, initialNumSteps: 5, ...common(p) }), {}, 'nothing changed: nothing to tell');
@@ -106,7 +106,7 @@ test('working in its claimed worktree is Antigravity\'s sign of life', (t) => {
   const p = project(t);
   const old = Date.now() - 20 * 60_000;
   hold(p, { task: 'TF-230', owner: 'antigravity', session: 'conv-1', worktree: p.main, branch: 'main', now: old });
-  assert.deepEqual(tool(p, 'run_command', { CommandLine: 'git status', Cwd: p.main }), {});
+  assert.deepEqual(tool(p, 'run_command', { CommandLine: 'git status', Cwd: p.main }), { decision: 'allow' });
   const b = board.openBoard({ cwd: p.main });
   try { assert.ok(b.openClaims()[0].seen > old + 60_000, 'seen now'); } finally { b.close(); }
 });
@@ -119,7 +119,7 @@ test('the tool names Antigravity says it really uses today (write_file, edit_fil
     const out = tool(p, name, { Path: path.join(p.wt, 'a.txt'), Content: 'x' });
     assert.equal(out.decision, 'deny', `${name} is denied`);
     assert.match(out.reason, /claude board builder/);
-    assert.deepEqual(tool(p, name, { Path: path.join(p.main, 'a.txt'), Content: 'x' }), {}, `${name} in its own checkout: no opinion`);
+    assert.deepEqual(tool(p, name, { Path: path.join(p.main, 'a.txt'), Content: 'x' }), { decision: 'allow' }, `${name} in its own checkout: allow`);
   }
 });
 
@@ -129,7 +129,7 @@ test('a door claim typed by Antigravity gets exactly one answer in its own shape
   const claim = 'node ~/.local/share/master-plan/board/door.mjs claim --owner antigravity --task TF-230';
   const r = spawnSync(process.execPath, [preTool], { encoding: 'utf8', cwd: p.agents, env: clean(), input: JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: claim, Cwd: p.main } }, stepIdx: 1, ...common(p) }) });
   assert.equal(r.status, 0);
-  assert.deepEqual(JSON.parse(r.stdout), {}, 'one clean answer: no opinion');
+  assert.deepEqual(JSON.parse(r.stdout), { decision: 'allow' }, 'one clean answer: allow');
   assert.equal(tool(p, 'run_command', { CommandLine: `${claim} && git -C ${p.wt} stash`, Cwd: p.main }).decision, 'deny');
 });
 
@@ -161,15 +161,16 @@ test('fail-open in Antigravity\'s shape: slow, broken, switched off or missing, 
     for (const script of [preTool, postTool]) {
       const r = raw(script, extra);
       assert.equal(r.status, 0, `${why}: exit 0 (${path.basename(script)})`);
-      assert.deepEqual(JSON.parse(r.stdout), {}, `${why}: no opinion (${path.basename(script)})`);
+      const expected = script === preTool ? { decision: 'allow' } : {};
+      assert.deepEqual(JSON.parse(r.stdout), expected, `${why}: fail-open (${path.basename(script)})`);
     }
   }
   fs.rmSync(off);
-  // The registered command itself, when the guard cannot even start (not installed, or node fails): still "no opinion".
+  // The registered command itself, when the guard cannot even start (not installed, or node fails): still allow.
   doorRun(p, 'on');
   const command = JSON.parse(fs.readFileSync(path.join(p.agents, 'hooks.json'), 'utf8'))['master-plan-board'].PreToolUse[0].hooks[0].command;
   const sh = spawnSync('sh', ['-c', command], { encoding: 'utf8', cwd: p.agents, env: clean(), input: JSON.stringify(denied) });   // HOME is a throwaway: no guard is installed there
-  assert.equal(sh.status, 0); assert.deepEqual(JSON.parse(sh.stdout), {});
+  assert.equal(sh.status, 0); assert.deepEqual(JSON.parse(sh.stdout), { decision: 'allow' });
 });
 const doorRun = (p, ...args) => spawnSync(process.execPath, [door, 'agent', 'antigravity', ...args], { encoding: 'utf8', cwd: p.wt, env: clean() });
 
@@ -185,12 +186,12 @@ test('the door registers the board with Antigravity in the workspace, keeps othe
   const now = JSON.parse(fs.readFileSync(file, 'utf8'));
   assert.deepEqual(now['lint-checker'], theirs['lint-checker'], 'what was there stays');
   const ours = now['master-plan-board'];
-  assert.equal(ours.PreToolUse[0].matcher, '*');
+  assert.equal(ours.PreToolUse[0].matcher, 'run_command|shell_exec|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content');
   assert.match(ours.PreToolUse[0].hooks[0].command, /pre-tool\.mjs/);
   assert.match(ours.PostToolUse[0].hooks[0].command, /post-tool\.mjs/);
   assert.match(ours.SessionStart[0].command, /session-start\.mjs/, 'flat handlers for session start');
   assert.match(ours.PreInvocation[0].command, /pre-tool\.mjs/, 'notices arrive before the model is called');
-  assert.match(ours.PreToolUse[0].hooks[0].command, /\|\| echo '\{\}'$/, 'a guard that cannot start still answers "no opinion"');
+  assert.match(ours.PreToolUse[0].hooks[0].command, /\|\| echo '\{"decision":"allow"\}'$/, 'a guard that cannot start still allows');
   d('on');
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), now, 'registering twice changes nothing');
   assert.match(d('status').stdout, /^registered/m);

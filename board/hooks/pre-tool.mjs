@@ -22,11 +22,15 @@ const notes = [];
 let shape = 'claude', invocation = false;
 const answer = (value) => process.stdout.write(JSON.stringify(value));
 const say = () => {
-  if (shape === 'agy') { answer(invocation && notes.length ? { injectSteps: [{ ephemeralMessage: `master-plan board: ${notes.join(' ')}` }] } : {}); return; }
+  if (shape === 'agy') {
+    if (invocation) { answer(notes.length ? { injectSteps: [{ ephemeralMessage: `master-plan board: ${notes.join(' ')}` }] } : {}); return; }
+    answer({ decision: 'allow' });
+    return;
+  }
   if (notes.length) answer({ systemMessage: `master-plan board: ${notes.join(' ')}` });
 };
 const letThrough = (why) => {
-  answer(shape === 'agy' ? {} : { systemMessage: `master-plan board: could not check (${String(why).slice(0, 160)}); this call was let through.` });
+  answer(shape === 'agy' ? (invocation ? {} : { decision: 'allow' }) : { systemMessage: `master-plan board: could not check (${String(why).slice(0, 160)}); this call was let through.` });
   process.exit(0);
 };
 const block = (text) => {
@@ -253,14 +257,15 @@ function main(payload) {
 // Switched off, the hook still has to answer in the caller's shape: Antigravity reads an answer from every hook it runs.
 const OFF = process.env.MASTER_PLAN_GATE === 'off' || fs.existsSync(OFF_FILE);
 const looksAgy = (text) => text.includes('"conversationId"') && !text.includes('"hook_event_name"');
+const looksAgyInvocation = (text) => looksAgy(text) && !text.includes('"toolCall"');
 const timeout = Number(process.env.MASTER_PLAN_HOOK_TIMEOUT_MS) > 0 ? Number(process.env.MASTER_PLAN_HOOK_TIMEOUT_MS) : 2000;
 let raw = '';
-setTimeout(() => { if (looksAgy(raw)) shape = 'agy'; if (OFF) { if (shape === 'agy') answer({}); process.exit(0); } letThrough(`it took more than ${timeout} ms`); }, timeout);
+setTimeout(() => { if (looksAgy(raw)) { shape = 'agy'; invocation = looksAgyInvocation(raw); } if (OFF) { if (shape === 'agy') answer(invocation ? {} : { decision: 'allow' }); process.exit(0); } letThrough(`it took more than ${timeout} ms`); }, timeout);
 process.stdin.on('data', (d) => { raw += d; });
 process.stdin.on('end', () => {
   let payload;
-  if (looksAgy(raw)) shape = 'agy';
-  if (OFF) { if (shape === 'agy') answer({}); process.exit(0); }
+  if (looksAgy(raw)) { shape = 'agy'; invocation = looksAgyInvocation(raw); }
+  if (OFF) { if (shape === 'agy') answer(invocation ? {} : { decision: 'allow' }); process.exit(0); }
   try { payload = normalise(JSON.parse(raw || '{}')); } catch { letThrough('its input was not readable'); }
   const run = () => {
     try { main(payload); } catch (e) { letThrough(e.message); }
