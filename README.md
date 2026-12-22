@@ -63,7 +63,7 @@ claude.ai account. With an address and a key, the same plugin there works on the
 A cloud thread's first message can arrive before the plugin does, so no event tells of it. The hook therefore also reads the
 conversation's own file, at every message and before the agent finishes, and stores what is missing (each message once, by its id).
 
-When the door does not answer, the message is kept in the thread and sent again at every step, and the agent has to tell the owner.
+When the door does not answer, the message is kept in the thread and sent again at every step, and the agent has to tell the owner: once when the connection drops, and once when it is back, with what was stored late.
 A real claude.ai cloud thread has not been tried yet; the tests use the real command and hook, and Claude Code itself with no project on its side.
 
 ### Commands

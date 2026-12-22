@@ -632,8 +632,8 @@ class Elsewhere(Case):
         self.assertIn("Stored as R-001", r["hookSpecificOutput"]["additionalContext"])
         self.shut()
         more = {"type": "user", "message": {"content": wake("and a pot", "cmsg_AAAAm5")}}
-        for _ in range(2):
-            self.assertIn("1 message(s)", self.there("Stop", transcript_path=self.talk(told, more))["reason"])
+        self.assertIn("1 message(s)", self.there("Stop", transcript_path=self.talk(told, more))["reason"])
+        self.assertEqual(self.there("Stop", transcript_path=self.talk(told, more)), {})
         self.open_door(self.port)
         self.there("Stop", transcript_path=self.talk(told, more))
         self.assertEqual(self.db("select text from requests where source = 'typed'"), [("buy soil",), ("and a pot",)])
@@ -645,6 +645,27 @@ class Elsewhere(Case):
         self.assertIn("buy soil", r["reason"])
         self.hook("Stop", transcript_path=self.talk(told))
         self.assertEqual(self.db("select count(*) from requests where source = 'typed'"), [(1,)])
+
+    def test_an_outage_is_told_once_when_it_starts_and_once_when_it_ends(self):
+        said = lambda r: r.get("hookSpecificOutput", {}).get("additionalContext", "")
+        self.shut()
+        self.assertIn("say so to the owner", said(self.there("UserPromptSubmit", prompt=wake("first", "cmsg_AAAAm1"))))
+        self.assertEqual(self.there("Stop")["decision"], "block")
+        for n in (2, 3):
+            text = said(self.there("UserPromptSubmit", prompt=wake(f"number {n}", f"cmsg_AAAAm{n}")))
+            self.assertIn("do not repeat it", text)
+            self.assertIn("NOT in the task list", text)
+            self.assertEqual(self.there("Stop"), {})
+        self.open_door(self.port)
+        r = self.there("Stop")
+        self.assertIn("Stored late: first; number 2; number 3", r["reason"])
+        self.assertNotIn("connection is back", json.dumps(self.there("UserPromptSubmit", prompt=wake("fourth", "cmsg_AAAAm4"))))
+        self.assertEqual(self.db("select text from requests where source = 'typed'"), [("first",), ("number 2",), ("number 3",), ("fourth",)])
+        self.shut()
+        self.assertIn("say so to the owner", said(self.there("UserPromptSubmit", prompt=wake("fifth", "cmsg_AAAAm5"))))
+        self.assertEqual(self.there("Stop")["decision"], "block")
+        self.open_door(self.port)
+        self.assertIn("Stored late: fifth", said(self.there("UserPromptSubmit", prompt=wake("sixth", "cmsg_AAAAm6"))))
 
     def test_only_the_owner_is_told_that_a_message_was_not_stored(self):
         self.shut()

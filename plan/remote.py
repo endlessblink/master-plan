@@ -5,7 +5,8 @@ It keeps no tasks. Hook events and commands go over https to the one database (d
   MASTER_PLAN_URL   the door's address; set, it switches this mode on
   MASTER_PLAN_KEY   only where nothing adds the key to the request; in a claude.ai environment a network secret does
 
-A message that could not be delivered is kept here, sent again at the next step, and the agent is not let go in silence.
+A message that could not be delivered is kept here and sent again at the next step. The owner hears of it once when the connection
+drops, and once when it is back with what was stored late; not at every message in between.
 """
 from __future__ import annotations
 
@@ -84,6 +85,12 @@ def joined(outs: list) -> str:
     return json.dumps(last, ensure_ascii=False)
 
 
+def words(row: dict) -> list:
+    """What the owner said in a kept event, short enough to repeat."""
+    import hook
+    return [" ".join(m[0].split())[:100] for m in hook.sort_out(row, str(row.get("prompt") or row.get("user_prompt") or "")) if m[1] == "typed"]
+
+
 def keep(f: Path, rows: list) -> None:
     if not rows:
         f.unlink(missing_ok=True)
@@ -97,6 +104,8 @@ def hook(p: dict, tool: str) -> None:
     f = waiting(session)
     rows, log, before = read(f), f.parent.parent / "sent" / f.name, []
     sent, until = read(log), time.monotonic() + 9
+    down = f.parent.parent / "down" / f.name  # the outage: was it told, and what was stored late since
+    outage = read(down)
     waits = {i for r in rows for i in r.get("ids", [])}
     body = {k: p[k] for k in HOOK_FIELDS if k in p}
     body.update(tool=tool, delivery=uuid.uuid4().hex, kind="codex" if "turn_id" in p else "claude")
@@ -110,7 +119,10 @@ def hook(p: dict, tool: str) -> None:
     try:
         while rows and time.monotonic() < until:  # in order, so the first message of the conversation is the one that names its project
             before.append(post("/hook", rows[0]).get("out", ""))
-            sent += [{"id": i} for i in rows.pop(0).get("ids", [])]
+            row = rows.pop(0)
+            sent += [{"id": i} for i in row.get("ids", [])]
+            if outage:
+                outage += [{"late": w} for w in words(row)]
         out = post("/hook", body).get("out", "")
         sent += [{"id": i} for i in body["ids"]]
         out = joined([*before, out]) if event == "UserPromptSubmit" else out
@@ -120,18 +132,39 @@ def hook(p: dict, tool: str) -> None:
             rows.append(body)
     keep(f, rows)
     keep(log, sent)
+    if not failed and not rows and any("told" in o for o in outage):
+        late = "; ".join(o["late"] for o in outage if "late" in o)
+        back = f"Master Plan: the connection is back. Stored late: {late or 'nothing was waiting'}. Tell the owner that once, in one line."
+        said = json.loads(out) if out else {}
+        if event == "UserPromptSubmit":
+            ctx = said.get("hookSpecificOutput", {}).get("additionalContext", "")
+            out = json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": "\n\n".join(x for x in (back, ctx) if x)}}, ensure_ascii=False)
+        elif said.get("decision") == "block":
+            out = json.dumps({**said, "reason": f"{said['reason']}\n{back}"}, ensure_ascii=False)
+        if event == "UserPromptSubmit" or said.get("decision") == "block":
+            outage = []
+    elif not failed and not rows:
+        outage = []
     if out:
         print(out)
     if not failed:
+        keep(down, outage)
         return
+    told = any("told" in o for o in outage)
+    if not outage:
+        outage = [{"down": failed}]
+    if event == "Stop" and rows and not told:
+        outage.append({"told": True})
+    keep(down, outage)
     print(f"master-plan: {failed}", file=sys.stderr)
     if owner:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext":
               f"Master Plan: {failed}. This message is NOT in the task list yet; it is kept here and sent again at every step. "
-              "If it is still not delivered when you finish, say so to the owner in one line."}}))
-    elif event == "Stop" and rows and not p.get("stop_hook_active"):
+              + ("The owner was already told that the connection is down: do not repeat it, and do not say this was recorded." if told else
+                 "If it is still not delivered when you finish, say so to the owner in one line.")}}))
+    elif event == "Stop" and rows and not told and not p.get("stop_hook_active"):
         print(json.dumps({"decision": "block", "reason": f"Not finished yet. Master Plan: {failed}, so {len(rows)} message(s) of this conversation are "
-                          "NOT in the task list. Tell the owner that in one line, with what was asked, so it is not lost. Then finish."}))
+                          "NOT in the task list. Tell the owner that in one line, with what was asked, so it is not lost, and that you will tell them when it is back. Then finish."}))
 
 
 def command(argv: list, me: str) -> int:
