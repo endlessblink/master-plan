@@ -1,0 +1,577 @@
+"""The commands master-plan adds to plan-db: init with rules, task, edit, requests, settle, approve, today, backup, restore, doctor."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+import backup
+import importer
+import plan_db
+import rules
+from rules import Refused
+
+HERE = Path(__file__).resolve().parent
+PRIORITY = {"P0": "high", "P1": "high", "P2": "normal", "P3": "low", "P4": "low"}
+
+
+def say(payload: dict) -> int:
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+def tool() -> str:
+    """The command an agent runs, as one shell-safe string."""
+    exe = "python" if os.name == "nt" else "python3"
+    return f'{exe} "{HERE / "mp.py"}"'
+
+
+def config() -> dict:
+    try:
+        return json.loads((backup.home() / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+# ---------- turning a project on ----------
+
+def git(root: Path, *args: str) -> str | None:
+    try:
+        out = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def keep_out_of_git(root: Path) -> bool:
+    """The tasks stay on this computer: the ignore lines go in the clone's own exclude file, which is never committed."""
+    where = git(root, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude")
+    if not where:
+        return False
+    f = Path(where)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    text = f.read_text(encoding="utf-8") if f.exists() else ""
+    add = [x for x in ("/MASTER_PLAN.md", "/.watchpost/") if x not in text.splitlines()]
+    if add:
+        f.write_text(text + ("" if not text or text.endswith("\n") else "\n") + "\n".join(add) + "\n", encoding="utf-8")
+    return True
+
+
+def is_on(root: Path) -> bool:
+    db = root / ".watchpost" / "db.sqlite"
+    if not db.exists():
+        return (backup.folder(root) / "latest.sqlite").exists()
+    try:
+        with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=5)) as c:
+            return rules.rules_on(c)
+    except sqlite3.Error:
+        return (backup.folder(root) / "latest.sqlite").exists()
+
+
+def cmd_start(args, root: Path) -> int:
+    db = root / ".watchpost" / "db.sqlite"
+    if git(root, "ls-files", "--error-unmatch", "MASTER_PLAN.md") is not None:
+        raise Refused("refused: MASTER_PLAN.md is committed in this project's git, and this version keeps tasks outside git. "
+                      "Ask the owner before `git rm --cached MASTER_PLAN.md`; nothing was changed.")
+    if db.exists() and not is_on(root):
+        with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=15)) as c:
+            try:
+                n = c.execute("select count(*) from tasks").fetchone()[0]
+            except sqlite3.OperationalError:
+                n = 0
+        if n and not args.adopt:
+            raise Refused(f"refused: this project already has a task database with {n} tasks (Watchpost or plan-db). Moving it is a step "
+                          "of its own, with a backup and the owner's yes; then add --adopt.")
+    src = Path(args.from_file) if args.from_file else next((root / x for x in ("MASTER_PLAN.md", "docs/MASTER_PLAN.md") if (root / x).exists()), None)
+    if src and not src.is_absolute():
+        src = root / src
+    if args.from_file and not (src and src.exists()):
+        raise Refused(f"refused: {src} does not exist")
+    out: dict = {"ok": True, "root": str(root)}
+    with plan_db.open_db(root) as conn:
+        already = rules.rules_on(conn)
+        rules.ensure(conn)
+        with conn:
+            rules.set_meta(conn, "mode", "db_first")
+            rules.set_meta(conn, "rules", "on")
+            conn.execute("insert or ignore into plan_meta (key, value) values ('initialized_at', ?)", (rules.now_iso(),))
+        try:
+            if src and not already:
+                out["import"] = import_plan(conn, src, args.by or "master-plan")
+        except Exception:
+            with conn:
+                rules.set_meta(conn, "mode", "plan_file")
+                rules.set_meta(conn, "rules", "off")
+            raise
+        out["outside_git"] = keep_out_of_git(root)
+        plan_db.render_markdown(conn, root)
+        out["tasks"] = conn.execute("select count(*) from tasks").fetchone()[0]
+    if src and src != root / "MASTER_PLAN.md":
+        out["old_plan_file"] = f"{src} is no longer read; tell the owner, so nobody edits a stale copy"
+    out["plan"] = str(root / "MASTER_PLAN.md")
+    return say(out)
+
+
+def import_plan(conn: sqlite3.Connection, src: Path, by: str, dry: bool = False) -> dict:
+    """All or nothing: what was read is compared with what was stored, task by task, before it is saved."""
+    text = src.read_text(encoding="utf-8", errors="replace")
+    p = importer.parse(text)
+    lost = importer.ids_in(text) - {t["id"] for t in p.tasks}
+    if lost:
+        raise Refused(f"refused: these ids are in {src.name} but were not understood: {', '.join(sorted(lost)[:20])}. Nothing was imported.")
+    report = {"imported": 0, "already_there": 0, "conflicts": p.conflicts, "lines_that_are_not_tasks": len(p.leftovers), "by_status": {}}
+    if dry:
+        for t in p.tasks:
+            report["by_status"][t["status"]] = report["by_status"].get(t["status"], 0) + 1
+        report["tasks_found"] = len(p.tasks)
+        return report
+    root = Path(conn.execute("pragma database_list").fetchone()[2]).parent.parent
+    keep = root / ".watchpost" / "imports"
+    keep.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    shutil.copyfile(src, keep / f"{stamp}-{src.name}")
+    if p.leftovers:
+        (keep / f"{stamp}-not-tasks.txt").write_text("\n".join(f"{n}: {x}" for n, x in p.leftovers) + "\n", encoding="utf-8")
+        report["lines_kept_in"] = str(keep / f"{stamp}-not-tasks.txt")
+    ts = plan_db.now_iso()
+    have = {r[0] for r in conn.execute("select id from tasks")}
+    # A list with no ids is matched by title and parent, so importing twice adds nothing.
+    titles = {(r[0].strip().casefold(), r[1] or "") for r in conn.execute("select t.title, d.parent from tasks t left join task_details d on d.task_id = t.id")}
+    number = max([int(m.group(1)) for x in have | {t["id"] or "" for t in p.tasks} if (m := re.match(r"^T-(\d+)$", x))], default=0)
+    new = []
+    with conn:
+        for t in p.tasks:
+            parent = t["parent"]["id"] if t["parent"] else None
+            if t["id"] in have or (not t["id"] and (t["title"].strip().casefold(), parent or "") in titles):
+                report["already_there"] += 1
+                if not t["id"]:
+                    row = conn.execute("select t.id from tasks t left join task_details d on d.task_id = t.id where lower(trim(t.title)) = lower(?) "
+                                       "and coalesce(d.parent, '') = ?", (t["title"].strip(), parent or "")).fetchone()
+                    t["id"] = row[0] if row else None
+                continue
+            if not t["id"]:
+                number += 1
+                t["id"] = f"T-{number:03d}"
+            prio = PRIORITY.get(t["priority"] or "", "normal")
+            conn.execute("insert into tasks (id, title, status, priority, lane, created_at, updated_at, closed_at) values (?, ?, ?, ?, ?, ?, ?, ?)",
+                         (t["id"], t["title"], t["status"], prio, t["lane"] or "general", ts, ts, ts if t["status"] in plan_db.DONE_STATES else None))
+            rules.set_details(conn, t["id"], parent=parent, details="\n".join(t["details"]).strip(), done_when=t["done_when"], priority_raw=t["priority"] or "")
+            for d in t["deps"]:
+                conn.execute("insert or ignore into deps (task_id, depends_on) values (?, ?)", (t["id"], d))
+            rules.event(conn, t["id"], "import", None, t["status"], by, f"imported from {src.name}, line {t['line']}")
+            have.add(t["id"])
+            new.append(t)
+            report["by_status"][t["status"]] = report["by_status"].get(t["status"], 0) + 1
+        for t in new:
+            r = conn.execute("select title, status from tasks where id = ?", (t["id"],)).fetchone()
+            d = rules.details(conn, t["id"])
+            if not r or (r[0], r[1]) != (t["title"], t["status"]) or d["details"] != "\n".join(t["details"]).strip() \
+                    or (d["parent"] or None) != (t["parent"]["id"] if t["parent"] else None):
+                raise Refused(f"refused: {t['id']} was not stored as it was read; nothing was imported")
+        # A dependency on an id nobody has would hold its task back for ever: keep it as a note.
+        for a, b in conn.execute("select task_id, depends_on from deps where depends_on not in (select id from tasks)").fetchall():
+            conn.execute("delete from deps where task_id = ? and depends_on = ?", (a, b))
+            d = rules.details(conn, a)
+            rules.set_details(conn, a, details=(d["details"] + f"\nThe old plan says it depends on {b}, which is not in the plan.").strip())
+    report["imported"] = len(new)
+    return report
+
+
+# ---------- tasks ----------
+
+def create_task(conn, title: str, by: str, why: str, *, done_when: str = "", details: str = "", priority: str = "P2", lane: str = "general",
+                parent: str | None = None, due: str | None = None, deps: list[str] | None = None) -> str:
+    title = title.strip()
+    if not title:
+        raise Refused("refused: a task needs a title")
+    for x in [parent, *(deps or [])]:
+        if x and not conn.execute("select 1 from tasks where id = ?", (x,)).fetchone():
+            raise Refused(f"refused: {x} does not exist")
+    due = rules.valid_due(due)
+    tid, ts = plan_db.next_id(conn), plan_db.now_iso()
+    conn.execute("insert into tasks (id, title, status, priority, lane, created_at, updated_at) values (?, ?, 'open', ?, ?, ?, ?)",
+                 (tid, title, PRIORITY[priority], lane, ts, ts))
+    rules.set_details(conn, tid, parent=parent, details=details, done_when=done_when, due=due, priority_raw=priority)
+    for d in deps or []:
+        conn.execute("insert or ignore into deps (task_id, depends_on) values (?, ?)", (tid, d))
+    rules.event(conn, tid, "add", None, "open", by, why)
+    return tid
+
+
+def need_rules(conn) -> None:
+    if not rules.rules_on(conn):
+        raise Refused("refused: this project is not on master-plan yet (`start` turns it on)")
+
+
+def cmd_task(args, root: Path) -> int:
+    with plan_db.open_db(root) as conn:
+        need_rules(conn)
+        with conn:
+            tid = create_task(conn, args.title, args.by, args.why, done_when=args.done_when, details=args.details, priority=args.priority,
+                              lane=args.lane, parent=args.parent, due=args.due, deps=args.after)
+            if args.request:
+                r = rules.request(conn, args.request)
+                rules.settle_request(conn, r["id"], args.by, [tid], None, None, "added one by one with task --request")
+        plan_db.render_markdown(conn, root)
+    out = {"ok": True, "id": tid}
+    if not args.done_when.strip():
+        out["still_needed"] = f"a done line before it can close: edit {tid} --done-when \"...\""
+    return say(out)
+
+
+def cmd_edit(args, root: Path) -> int:
+    """A change of what is asked (title, notes, done line) cancels an old proof: the task has to be checked again."""
+    with plan_db.open_db(root) as conn:
+        need_rules(conn)
+        t = conn.execute("select * from tasks where id = ?", (args.id,)).fetchone()
+        if not t:
+            raise Refused(f"task not found: {args.id}")
+        for x in [args.parent, *args.after]:
+            if x and (x == args.id or not conn.execute("select 1 from tasks where id = ?", (x,)).fetchone()):
+                raise Refused(f"refused: {x} cannot be used here")
+        seen, up = {args.id}, args.parent
+        while up:
+            if up in seen:
+                raise Refused(f"refused: {args.id} would be a part of itself")
+            seen.add(up)
+            up = rules.details(conn, up)["parent"]
+        out: dict = {"ok": True, "id": args.id}
+        with conn:
+            before = rules.scope_sha(conn, args.id)
+            if args.title:
+                conn.execute("update tasks set title = ? where id = ?", (args.title.strip(), args.id))
+            if args.priority:
+                conn.execute("update tasks set priority = ? where id = ?", (PRIORITY[args.priority], args.id))
+            if args.lane:
+                conn.execute("update tasks set lane = ? where id = ?", (args.lane, args.id))
+            rules.set_details(conn, args.id, parent=args.parent, details=args.details, done_when=args.done_when, due=rules.valid_due(args.due),
+                              priority_raw=args.priority)
+            for d in args.after:
+                conn.execute("insert or ignore into deps (task_id, depends_on) values (?, ?)", (args.id, d))
+            for d in args.not_after:
+                conn.execute("delete from deps where task_id = ? and depends_on = ?", (args.id, d))
+            status = t["status"]
+            if rules.scope_sha(conn, args.id) != before and rules.void(conn, args.id, f"what is asked changed: {args.why}"):
+                status = "open"
+                out["reopened"] = "what is asked changed, so the old proof no longer counts"
+            conn.execute("update tasks set status = ?, updated_at = ?, closed_at = case when ? in ('done', 'dropped') then closed_at end where id = ?",
+                         (status, plan_db.now_iso(), status, args.id))
+            rules.event(conn, args.id, "edit", t["status"], status, args.by, args.why)
+        out["status"] = status
+        plan_db.render_markdown(conn, root)
+    return say(out)
+
+
+def cmd_approve(args, root: Path) -> int:
+    with plan_db.open_db(root) as conn:
+        need_rules(conn)
+        a = conn.execute("select * from approvals where task_id = ?", (args.id,)).fetchone()
+        if not a:
+            raise Refused(f"refused: {args.id} is not waiting for the owner")
+        r = rules.owner_words(conn, args.request, a["asked_at"], f"approving {args.id}")
+        ts = plan_db.now_iso()
+        with conn:
+            conn.execute("update tasks set status = 'done', updated_at = ?, closed_at = ? where id = ?", (ts, ts, args.id))
+            conn.execute("delete from approvals where task_id = ?", (args.id,))
+            conn.execute("insert or ignore into request_tasks (request_id, task_id) values (?, ?)", (r["id"], args.id))
+            if r["state"] == "new":
+                conn.execute("update requests set state = 'linked', closed_at = ? where id = ?", (ts, r["id"]))
+            rules.event(conn, args.id, "approve", "blocked", "done", args.by, f"the owner wrote ({r['id']}): {plan_db.one_line(r['text'], 300)}")
+        plan_db.render_markdown(conn, root)
+    return say({"ok": True, "id": args.id, "status": "done", "owner_wrote": r["text"][:300]})
+
+
+# ---------- requests ----------
+
+def cmd_requests(args, root: Path) -> int:
+    with plan_db.open_db(root) as conn:
+        need_rules(conn)
+        if args.all:
+            rows = [dict(r) for r in conn.execute("select * from requests where source != 'automated' order by cast(substr(id, 3) as integer) desc limit ?", (args.limit,))]
+        else:
+            rows = rules.open_requests(conn)
+        auto = conn.execute("select count(*) from requests where state = 'automated'").fetchone()[0]
+        for r in rows:
+            r["tasks"] = [x[0] for x in conn.execute("select task_id from request_tasks where request_id = ? order by 1", (r["id"],))]
+            r.pop("text_hash")
+    return say({"ok": True, "requests": rows, "automated_not_shown": auto})
+
+
+def cmd_settle(args, root: Path) -> int:
+    with plan_db.open_db(root) as conn:
+        need_rules(conn)
+        r = rules.request(conn, args.id)
+        with conn:
+            ids = []
+            for x in args.link:
+                if not conn.execute("select 1 from tasks where id = ?", (x,)).fetchone():
+                    raise Refused(f"refused: {x} does not exist")
+                ids.append(x)
+            for spec in args.task:
+                title, _, done = spec.partition("::")
+                if not rules.says_something(done):
+                    raise Refused(f"refused: write the task as \"title :: how we know it is done\"; \"{title.strip()}\" has no done line")
+                ids.append(create_task(conn, title, args.by, f"from {r['id']}", done_when=done.strip(), priority=args.priority))
+            out = rules.settle_request(conn, r["id"], args.by, ids, args.answered, args.nothing, args.covers)
+        plan_db.render_markdown(conn, root)
+    return say({"ok": True, **out})
+
+
+# ---------- what is open ----------
+
+def overview(conn, me: str = "", limit: int = 6) -> list[str]:
+    """What a new conversation has to know, most urgent first. Short: the full list is in MASTER_PLAN.md."""
+    out = []
+    line = plan_db.one_line
+    reqs = rules.open_requests(conn)
+    if reqs:
+        out.append(f"Messages from the owner that nobody settled ({len(reqs)}), handle these first:")
+        out += [f"- {r['id']} ({r['at'][:10]}): {line(r['text'], 200)}" for r in reqs[:limit]]
+        out += [f"- and {len(reqs) - limit} more (`requests`)"] if len(reqs) > limit else []
+    waits = conn.execute("select a.task_id, t.title, a.what_to_try from approvals a join tasks t on t.id = a.task_id order by a.asked_at").fetchall()
+    if waits:
+        out.append(f"Waiting for the owner to try ({len(waits)}):")
+        out += [f"- {w[0]} {line(w[1], 80)}: {line(w[2], 140)}" for w in waits[:limit]]
+        out += [f"- and {len(waits) - limit} more"] if len(waits) > limit else []
+    today = date.today().isoformat()
+    due = conn.execute("select t.id, t.title, d.due from task_details d join tasks t on t.id = d.task_id where d.due is not null and d.due <= ? "
+                       "and t.status in ('open', 'in_progress', 'blocked') and t.archived_at is null order by d.due", (today,)).fetchall()
+    if due:
+        out.append(f"Due today or late ({len(due)}):")
+        out += [f"- {d[0]} {line(d[1], 100)} (due {d[2]})" for d in due[:limit]]
+        out += [f"- and {len(due) - limit} more"] if len(due) > limit else []
+    work = conn.execute("select id, title, updated_at from tasks where status = 'in_progress' and archived_at is null order by updated_at desc").fetchall()
+    if work:
+        out.append(f"In progress ({len(work)}):")
+        for w in work[:limit]:
+            l = plan_db.lease_of(conn, w["id"])
+            who = "yours" if l and plan_db.same_agent(l.get("holder"), me) and l["state"] == "live" else \
+                f"held by {l['holder']}" if l and l["state"] == "live" else "STALLED, nobody is on it: claim it to continue"
+            note = plan_db.last_note(conn, w["id"])
+            out.append(f"- {w['id']} {line(w['title'], 80)} ({who})" + (f". Last note: {line(note, 160)}" if note else ""))
+        out += [f"- and {len(work) - limit} more"] if len(work) > limit else []
+    rows = conn.execute("select id, title from tasks where status = 'open' and archived_at is null order by case priority when 'high' then 0 when 'normal' "
+                        "then 1 else 2 end, id").fetchall()
+    if rows:
+        out.append(f"Open ({len(rows)}), most important first:")
+        out += [f"- {r[0]} {line(r[1], 100)}" for r in rows[:limit]]
+        out += [f"- and {len(rows) - limit} more in MASTER_PLAN.md"] if len(rows) > limit else []
+    old = rules.stalled_or_old(conn)
+    if old:
+        out.append("Not touched for over a week: " + ", ".join(f"{o['id']} {line(o['title'], 50)}" for o in old))
+    return out or ["Nothing is open."]
+
+
+def cmd_today(args, root: Path) -> int:
+    with plan_db.open_db(root) as conn:
+        need_rules(conn)
+        print("\n".join(overview(conn, args.by or "", limit=20)))
+    return 0
+
+
+# ---------- settings, copies, health ----------
+
+def cmd_rule(args, root: Path) -> int:
+    with plan_db.open_db(root) as conn:
+        need_rules(conn)
+        if args.name:
+            with conn:
+                rules.owner_words(conn, args.request, None, f"switching the rule {args.name} {args.state}")
+                rules.set_meta(conn, f"rule.{args.name}", args.state)
+                rules.event(conn, "-", "rule", None, None, args.by, f"{args.name} {args.state} ({args.request})")
+        return say({"ok": True, "rules": {k: {"on": rules.on(conn, k), "what": v} for k, v in rules.RULES.items()}})
+
+
+def cmd_backup(args, root: Path) -> int:
+    with plan_db.open_db(root) as conn:
+        need_rules(conn)
+        backup.after_write(conn, root)
+        live = conn.execute("select count(*) from tasks").fetchone()[0]
+        f = backup.folder(root)
+        n = backup.count(f / "latest.sqlite")
+    return say({"ok": n == live, "tasks": live, "tasks_in_copy": n, "folder": str(f), "days": [d.stem for d in backup.days(root)]})
+
+
+def cmd_restore(args, root: Path) -> int:
+    lock = root / ".watchpost" / "db.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open("a+") as lf:
+        plan_db.lock_file(lf)
+        try:
+            r = backup.restore(root, args.from_copy)
+        except (OSError, ValueError, sqlite3.Error) as e:
+            raise Refused(f"refused: {e}") from None
+        finally:
+            plan_db.unlock_file(lf)
+    with plan_db.open_db(root) as conn:
+        with conn:
+            rules.event(conn, "-", "restore", None, None, args.by, f"{r['tasks']} tasks from {r['from']}: {args.why}")
+        plan_db.render_markdown(conn, root)
+    return say({"ok": True, **r})
+
+
+def cmd_setup(args, root: Path) -> int:
+    f = backup.home() / "config.json"
+    c = config()
+    if args.auto:
+        c["auto_start"] = args.auto == "on"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(c, indent=2) + "\n", encoding="utf-8")
+    return say({"ok": True, "auto_start": bool(c.get("auto_start")), "what": "on: every git project without a plan gets one in its first conversation"})
+
+
+def cmd_doctor(args, root: Path) -> int:
+    problems, facts = [], {}
+    if not is_on(root):
+        problems.append("this project is not on master-plan (`start` turns it on)")
+    else:
+        with plan_db.open_db(root) as conn:
+            ok = conn.execute("pragma integrity_check").fetchone()[0]
+            facts["tasks"] = conn.execute("select count(*) from tasks").fetchone()[0]
+            last = conn.execute("select max(at) from requests where source = 'typed'").fetchone()[0]
+            facts["last_message_recorded"] = last
+            facts["rules_off"] = [k for k in rules.RULES if not rules.on(conn, k)]
+            facts["open_messages"] = len(rules.open_requests(conn))
+        if ok != "ok":
+            problems.append(f"the task database is damaged: {ok}. Use `restore`")
+        if facts["rules_off"]:
+            problems.append("rules switched off: " + ", ".join(facts["rules_off"]))
+        try:
+            n = backup.count(backup.folder(root) / "latest.sqlite")
+            facts["tasks_in_backup"] = n
+            if n != facts["tasks"]:
+                problems.append(f"the backup has {n} tasks and the project {facts['tasks']}")
+        except (OSError, sqlite3.Error) as e:
+            problems.append(f"no usable backup: {e}")
+        if not last:
+            problems.append("no message was ever recorded here: the hooks do not run in this project")
+    for t in ("claude", "codex"):
+        try:
+            facts[f"{t}_hooks_last_ran"] = json.loads((backup.home() / "seen" / f"{t}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            facts[f"{t}_hooks_last_ran"] = None
+    if not any(facts[f"{t}_hooks_last_ran"] for t in ("claude", "codex")):
+        problems.append("the hooks never ran on this computer. Claude Code: enable the plugin. Codex: also trust it once with /hooks")
+    print(json.dumps({"ok": not problems, "problems": problems, **facts}, ensure_ascii=False, indent=2))
+    return 1 if problems else 0
+
+
+# ---------- tokens: an agent does not have to carry its lease token by hand ----------
+
+def token_file(root: Path, by: str) -> Path:
+    return root / ".watchpost" / "tokens" / (re.sub(r"[^A-Za-z0-9._-]+", "_", by) + ".json")
+
+
+def save_token(root: Path, by: str, tid: str, token: str) -> None:
+    f = token_file(root, by)
+    f.parent.mkdir(exist_ok=True)
+    try:
+        have = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        have = {}
+    have[tid] = token
+    f.write_text(json.dumps(have), encoding="utf-8")
+
+
+def saved_token(root: Path, by: str, tid: str) -> str | None:
+    try:
+        return json.loads(token_file(root, by).read_text(encoding="utf-8")).get(tid)
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def add_commands(sub) -> None:
+    def by(p, required: bool = True):
+        p.add_argument("--by", required=required, default=None, help="<tool>:<session-id>; filled in for you in Claude Code")
+
+    p = sub.add_parser("start", help="Turn master-plan on for this project, bringing in the MASTER_PLAN.md that is there")
+    p.add_argument("--from", dest="from_file")
+    p.add_argument("--adopt", action="store_true", help="the project already has a plan-db database (only with the owner's yes)")
+    by(p, False)
+    p.set_defaults(fn=cmd_start)
+
+    p = sub.add_parser("check-file", help="What an import of a plan file would do; changes nothing")
+    p.add_argument("file")
+    p.set_defaults(fn=lambda a, r: say({"ok": True, **import_plan(None, Path(a.file), "", dry=True)}))
+
+    def fields(p, new: bool):
+        p.add_argument("--done-when", default="" if new else None, help="one line: how we know it is done")
+        p.add_argument("--details", default="" if new else None)
+        p.add_argument("--priority", default="P2" if new else None, choices=("P0", "P1", "P2", "P3"))
+        p.add_argument("--lane", default="general" if new else None)
+        p.add_argument("--parent", help="the task this is a part of; a task stays open while a part is open")
+        p.add_argument("--due", help="YYYY-MM-DD; shown at the start of a conversation from that day on")
+        p.add_argument("--after", action="append", default=[], help="a task that must be done first (repeat)")
+
+    p = sub.add_parser("task", help="Add a task with its done line")
+    p.add_argument("title")
+    fields(p, True)
+    p.add_argument("--request", help="the owner's message it came from, R-012")
+    by(p)
+    p.add_argument("--why", default="added")
+    p.set_defaults(fn=cmd_task)
+
+    p = sub.add_parser("edit", help="Change a task; changing what is asked cancels an old proof")
+    p.add_argument("id")
+    p.add_argument("--title")
+    fields(p, False)
+    p.add_argument("--not-after", action="append", default=[], help="no longer has to wait for this task")
+    by(p)
+    p.add_argument("--why", required=True)
+    p.set_defaults(fn=cmd_edit)
+
+    p = sub.add_parser("requests", help="The owner's messages that are not settled yet")
+    p.add_argument("--all", action="store_true")
+    p.add_argument("--limit", type=int, default=50)
+    p.set_defaults(fn=cmd_requests)
+
+    p = sub.add_parser("settle", help="Say what became of a message: tasks, an answer, or nothing to do and why")
+    p.add_argument("id")
+    p.add_argument("--task", action="append", default=[], metavar="\"TITLE :: DONE LINE\"", help="a new task (repeat for each thing asked)")
+    p.add_argument("--link", action="append", default=[], help="a task that already covers it (repeat)")
+    p.add_argument("--answered", help="what you answered")
+    p.add_argument("--nothing", help="why there is nothing to do")
+    p.add_argument("--covers", help="how several listed things were grouped")
+    p.add_argument("--priority", default="P2", choices=("P0", "P1", "P2", "P3"))
+    by(p)
+    p.set_defaults(fn=cmd_settle)
+
+    p = sub.add_parser("approve", help="The owner tried it and said yes, in a message of theirs")
+    p.add_argument("id")
+    p.add_argument("--request", required=True, help="the message where the owner says so")
+    by(p)
+    p.set_defaults(fn=cmd_approve)
+
+    p = sub.add_parser("today", help="What is open, most urgent first")
+    by(p, False)
+    p.set_defaults(fn=cmd_today)
+
+    p = sub.add_parser("rule", help="Show the rules, or switch one with the owner's own message")
+    p.add_argument("name", nargs="?", choices=tuple(rules.RULES))
+    p.add_argument("state", nargs="?", choices=("on", "off"), default="on")
+    p.add_argument("--request")
+    by(p, False)
+    p.set_defaults(fn=cmd_rule)
+
+    p = sub.add_parser("backup", help="Copy now and check the copy")
+    p.set_defaults(fn=cmd_backup)
+
+    p = sub.add_parser("restore", help="Put a copy back; what is there now is moved aside")
+    p.add_argument("--from", dest="from_copy", default="latest", help="latest, or a day like 2027-01-31")
+    by(p)
+    p.add_argument("--why", required=True)
+    p.set_defaults(fn=cmd_restore)
+
+    p = sub.add_parser("setup", help="Computer-wide setting: start by itself in every git project")
+    p.add_argument("--auto", choices=("on", "off"))
+    p.set_defaults(fn=cmd_setup)
+
+    p = sub.add_parser("doctor", help="Is it really working here: hooks, database, backup")
+    p.set_defaults(fn=cmd_doctor)

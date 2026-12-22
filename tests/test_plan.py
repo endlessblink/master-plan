@@ -1,0 +1,462 @@
+"""End-to-end tests of the plan: the real command and the real hook, each in a throwaway project and home."""
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+PLAN = Path(__file__).resolve().parent.parent / "plan"
+A, B = "claude:session-aaaa", "codex:session-bbbb"
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="mp-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = self.tmp / "project"
+        self.root.mkdir()
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "MASTER_PLAN", "PLAN_DB"))}
+        self.env.update(MASTER_PLAN_HOME=str(self.tmp / "home"), MASTER_PLAN_TEST_ROOT=str(self.tmp), GIT_CONFIG_GLOBAL=os.devnull)
+        self.git("init", "-q")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "first")
+
+    def git(self, *a):
+        return subprocess.run(["git", "-C", str(self.root), *a], capture_output=True, text=True, check=True, env=self.env).stdout.strip()
+
+    def run_mp(self, *a, env=None, cwd=None):
+        return subprocess.run([sys.executable, str(PLAN / "mp.py"), *a], capture_output=True, text=True, encoding="utf-8", cwd=cwd or self.root, env={**self.env, **(env or {})})
+
+    def mp(self, *a, **k):
+        r = self.run_mp(*a, **k)
+        self.assertEqual(r.returncode, 0, f"{a}: {r.stdout}{r.stderr}")
+        return json.loads(r.stdout) if r.stdout.startswith("{") else r.stdout
+
+    def no(self, *a, says="", **k):
+        r = self.run_mp(*a, **k)
+        self.assertNotEqual(r.returncode, 0, f"{a} should be refused: {r.stdout}")
+        self.assertIn(says, r.stdout + r.stderr)
+        return r
+
+    def hook(self, event, me=A, env=None, cwd=None, **p):
+        tool, sid = me.split(":")
+        p = {"hook_event_name": event, "session_id": sid, "cwd": str(cwd or self.root), **p}
+        if tool == "codex":
+            p["turn_id"] = "t1"
+        r = subprocess.run([sys.executable, str(PLAN / "hook.py")], input=json.dumps(p, ensure_ascii=False), capture_output=True, text=True, encoding="utf-8",
+                           env={**self.env, **(env or {})})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.err = r.stderr
+        return json.loads(r.stdout) if r.stdout.strip() else {}
+
+    def db(self, q, *a):
+        c = sqlite3.connect(self.root / ".watchpost" / "db.sqlite")
+        try:
+            return c.execute(q, a).fetchall()
+        finally:
+            c.close()
+
+    def plan(self):
+        return (self.root / "MASTER_PLAN.md").read_text(encoding="utf-8")
+
+    def ready_task(self, title="Export button"):
+        return self.mp("task", title, "--done-when", "the file downloads in Safari", "--by", A)["id"]
+
+    PROOF = ("--checked", "ran the export test in Safari", "--result", "the file downloaded, 3 of 3", "--no-code", "only a setting was changed")
+    HIDDEN = ("--not-visible", "an internal setting nobody sees")
+
+
+class Capture(Case):
+    def setUp(self):
+        super().setUp()
+        self.mp("start")
+
+    def test_message_is_stored_word_for_word_and_settled(self):
+        text = "תוסיף כפתור ייצוא,\nותבדוק גם בספארי \"בבקשה\" 100%"
+        out = self.hook("UserPromptSubmit", prompt=text)
+        self.assertIn("R-001", out["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(self.db("select text, state, session from requests"), [(text, "new", A)])
+        self.assertIn("Your messages that are not a task yet (1)", self.plan())
+        r = self.mp("settle", "R-001", "--by", A, "--task", "Export button :: the file downloads in Safari")
+        self.assertEqual(r["tasks"], ["T-001"])
+        self.assertIn("You asked (R-001)", self.plan())
+        self.assertEqual(self.hook("Stop"), {})
+
+    def test_stop_is_blocked_twice_then_let_go_and_shown_to_the_next_conversation(self):
+        for me in (A, B):
+            self.hook("UserPromptSubmit", me=me, prompt=f"fix the login page for {me}")
+            for _ in range(2):
+                out = self.hook("Stop", me=me)
+                self.assertEqual(out["decision"], "block")
+                self.assertIn("fix the login page", out["reason"])
+            out = self.hook("Stop", me=me)
+            self.assertNotIn("decision", out)
+            self.assertIn("R-", out["systemMessage"])
+        start = self.hook("SessionStart", me="claude:session-cccc", source="startup")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("nobody settled (2)", start)
+        self.assertIn(f"fix the login page for {A}", start)
+        self.assertEqual(self.hook("Stop", me="claude:session-cccc"), {}, "another conversation's message does not hold this one")
+
+    def test_a_list_is_not_settled_by_one_task(self):
+        self.hook("UserPromptSubmit", prompt="please:\n1. fix login\n2. add export\n3. write the docs")
+        self.no("settle", "R-001", "--by", A, "--task", "Fix login :: a user can log in", says="lists 3 things")
+        self.assertEqual(self.db("select count(*) from tasks"), [(0,)], "a refused call leaves nothing behind")
+        self.mp("settle", "R-001", "--by", A, "--task", "Fix login :: a user can log in", "--task", "Export :: the file downloads",
+                "--task", "Docs :: the page is online")
+
+    def test_settle_needs_a_real_sentence(self):
+        self.hook("UserPromptSubmit", prompt="what time is the meeting?")
+        self.no("settle", "R-001", "--by", A, says="say what became of it")
+        self.no("settle", "R-001", "--by", A, "--answered", "ok done", says="real sentence")
+        self.no("settle", "R-001", "--by", A, "--task", "Meeting", says="no done line")
+        self.mp("settle", "R-001", "--by", A, "--answered", "The meeting is at ten")
+
+    def test_short_yes_is_kept_but_does_not_hold_the_agent(self):
+        self.hook("UserPromptSubmit", prompt="כן, תודה")
+        self.assertEqual(self.db("select state from requests"), [("ack",)])
+        self.assertEqual(self.hook("Stop"), {})
+
+    def test_automated_messages_do_not_flood_the_list(self):
+        for text in ("<task-notification>done</task-notification>", "This session is being continued from a previous conversation that ran out"):
+            self.hook("UserPromptSubmit", prompt=text)
+        self.hook("UserPromptSubmit", prompt="draw a squat", env={"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"})
+        rollout = self.tmp / "rollout.jsonl"
+        for meta in ({"originator": "codex_exec", "source": "exec"}, {"originator": "codex_cli", "source": {"subagent": "x"}}):
+            rollout.write_text(json.dumps({"payload": meta}) + "\n")
+            self.hook("UserPromptSubmit", me=B, prompt="draw a lunge", transcript_path=str(rollout))
+        self.assertEqual(self.db("select state, count(*) from requests group by state"), [("automated", 5)])
+        rollout.write_text(json.dumps({"payload": {"originator": "codex-tui", "source": "cli"}}) + "\n")
+        self.hook("UserPromptSubmit", me=B, prompt="draw a lunge", transcript_path=str(rollout))
+        self.assertEqual(self.db("select count(*) from requests where state = 'new'"), [(1,)])
+
+    def test_the_same_long_message_from_many_sessions_is_a_script(self):
+        long = "Generate one illustrated pose strip for the exercise below. " * 6
+        for i in range(8):
+            self.hook("UserPromptSubmit", me=f"codex:session-{i:04d}", prompt=f"{long} number {i}")
+        self.assertEqual(dict(self.db("select state, count(*) from requests group by state")), {"new": 5, "automated": 3})
+
+    def test_a_relayed_message_of_the_owner_counts_once(self):
+        relay = '<coordinator-relay><cited id="m1" author="user" name="X">add dark mode</cited><cited id="m2" author="coordinator">working on it</cited></coordinator-relay>'
+        self.hook("UserPromptSubmit", prompt=relay)
+        self.hook("UserPromptSubmit", prompt=relay)
+        self.assertEqual(self.db("select text from requests where state = 'new'"), [("add dark mode",)])
+
+    def test_keys_are_not_stored(self):
+        self.hook("UserPromptSubmit", prompt="use sk-abcdefghijklmnopqrstuvwxyz123456 for the api")
+        self.assertNotIn("sk-abc", self.db("select text from requests")[0][0])
+        self.assertIn("for the api", self.db("select text from requests")[0][0])
+
+    def test_a_message_survives_a_broken_database(self):
+        db = self.root / ".watchpost" / "db.sqlite"
+        good = db.read_bytes()
+        for x in ("-wal", "-shm"):
+            db.with_name(db.name + x).unlink(missing_ok=True)
+        db.write_bytes(b"not a database at all, " * 400)
+        out = self.hook("UserPromptSubmit", prompt="do not lose this one")
+        self.assertIn("saved aside", out["hookSpecificOutput"]["additionalContext"])
+        db.write_bytes(good)
+        self.hook("SessionStart", source="startup")
+        self.assertEqual(self.db("select text, state from requests"), [("do not lose this one", "new")])
+
+    def test_held_task_needs_a_word_before_the_agent_stops(self):
+        t = self.ready_task()
+        self.mp("claim", t, "--by", A)
+        self.hook("UserPromptSubmit", prompt="ok")
+        self.assertIn(t, self.hook("Stop")["reason"])
+        self.mp("touch", t, "--by", A, "--note", "the button is there, Safari is not checked")
+        self.assertEqual(self.hook("Stop"), {})
+        start = self.hook("SessionStart", me=B, source="startup")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Safari is not checked", start)
+
+    def test_switches(self):
+        self.no("rule", "stop_gate", "off", "--by", A, says="owner's own message")
+        self.hook("UserPromptSubmit", prompt="turn off the stopping rule")
+        self.mp("rule", "stop_gate", "off", "--by", A, "--request", "R-001")
+        self.assertEqual(self.hook("Stop"), {})
+        self.assertEqual(self.hook("SessionStart", env={"MASTER_PLAN": "off"}), {})
+
+    def test_works_from_a_worktree_and_a_subfolder(self):
+        self.git("worktree", "add", "-q", str(self.root / ".worktrees" / "w1"), "-b", "w1")
+        (self.root / "src").mkdir()
+        self.hook("UserPromptSubmit", prompt="one from the worktree", cwd=self.root / ".worktrees" / "w1")
+        self.hook("UserPromptSubmit", prompt="two from the subfolder", cwd=self.root / "src")
+        self.assertEqual(self.db("select count(*) from requests"), [(2,)])
+
+
+class Closing(Case):
+    def setUp(self):
+        super().setUp()
+        self.mp("start")
+
+    def test_no_close_without_proof(self):
+        t = self.ready_task()
+        self.no("done", t, "--by", A, "--why", "ok", says="does not close without proof")
+        self.no("done", t, "--by", A, "--checked", "all tests passed ok", "--result", "works fine now", *self.HIDDEN, says="--result")
+        self.no("status", t, "done", "--by", A, "--why", "finished it", says="does not close without proof")
+        self.no("done", t, "--by", "owner", "--why", "live", says="does not close without proof")
+        self.assertEqual(self.db("select status from tasks"), [("open",)])
+        self.mp("done", t, "--by", A, *self.PROOF, *self.HIDDEN)
+        self.assertEqual(self.db("select status from tasks"), [("done",)])
+        self.assertEqual(self.db("select checked, result from receipts"), [("ran the export test in Safari", "the file downloaded, 3 of 3")])
+
+    def test_done_line_is_required(self):
+        t = self.mp("task", "Export button", "--by", A)
+        self.assertIn("still_needed", t)
+        self.no("done", t["id"], "--by", A, *self.PROOF, *self.HIDDEN, says="a done line")
+
+    def test_commit_must_exist(self):
+        t = self.ready_task()
+        p = ("--checked", "ran the export test", "--result", "3 of 3 passed today", *self.HIDDEN)
+        self.no("done", t, "--by", A, *p, "--commit", "deadbeef", says="is not in this project")
+        self.no("done", t, "--by", A, *p, "--commit", "--help", says="")
+        self.mp("done", t, "--by", A, *p, "--commit", self.git("rev-parse", "--short", "HEAD"))
+        self.assertEqual(self.db("select commit_sha from receipts"), [(self.git("rev-parse", "HEAD"),)])
+
+    def test_visible_change_waits_for_the_owners_own_words(self):
+        self.hook("UserPromptSubmit", prompt="add an export button")
+        t = self.mp("settle", "R-001", "--by", A, "--task", "Export button :: the file downloads")["tasks"][0]
+        r = self.mp("done", t, "--by", A, *self.PROOF, "--try", "press Export in Safari")
+        self.assertEqual(r["status"], "waiting_for_owner")
+        self.assertIn("Waiting for you (1)", self.plan())
+        self.no("approve", t, "--by", A, "--request", "R-009", says="request not found")
+        self.db_time("R-001", "2020-01-01T00:00:00Z")
+        self.no("approve", t, "--by", A, "--request", "R-001", says="before you asked")
+        self.assertIn(t, self.hook("UserPromptSubmit", prompt="מעולה, עובד לי בספארי")["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("עובד לי", self.mp("approve", t, "--by", A, "--request", "R-002")["owner_wrote"])
+        self.assertEqual(self.db("select status from tasks"), [("done",)])
+        self.assertEqual(self.hook("Stop"), {})
+
+    def db_time(self, rid, at):
+        c = sqlite3.connect(self.root / ".watchpost" / "db.sqlite")
+        with c:
+            c.execute("update requests set at = ? where id = ?", (at, rid))
+        c.close()
+
+    def test_an_agent_cannot_approve_with_an_automated_message(self):
+        t = self.ready_task()
+        self.mp("done", t, "--by", A, *self.PROOF, "--try", "press Export in Safari")
+        self.hook("UserPromptSubmit", prompt="<task-notification>it works</task-notification>")
+        self.no("approve", t, "--by", A, "--request", "R-001", says="not typed by the owner")
+
+    def test_open_part_and_dependency_keep_it_open(self):
+        t = self.ready_task()
+        part = self.mp("task", "The icon", "--done-when", "the icon shows up", "--parent", t, "--by", A)["id"]
+        first = self.ready_task("Server route")
+        self.no("done", t, "--by", A, *self.PROOF, *self.HIDDEN, says="open parts")
+        self.mp("done", part, "--by", A, *self.PROOF, *self.HIDDEN)
+        self.mp("edit", t, "--after", first, "--by", A, "--why", "needs the route first")
+        self.no("done", t, "--by", A, *self.PROOF, *self.HIDDEN, says="waits for")
+        self.assertEqual(self.mp("next", "--by", A)["id"], first)
+        self.no("edit", t, "--parent", part, "--by", A, "--why", "a circle of parts", says="part of itself")
+
+    def test_changing_what_is_asked_cancels_the_proof(self):
+        t = self.ready_task()
+        self.mp("done", t, "--by", A, *self.PROOF, *self.HIDDEN)
+        self.assertEqual(self.mp("edit", t, "--priority", "P0", "--by", A, "--why", "more urgent now")["status"], "done")
+        self.assertEqual(self.mp("edit", t, "--done-when", "it works in Firefox too", "--by", A, "--why", "the owner added Firefox")["status"], "open")
+        self.assertEqual(self.db("select count(*) from receipts where void_at is null"), [(0,)])
+
+    def test_reopen_needs_a_reason_and_cancels_the_proof(self):
+        t = self.ready_task()
+        self.mp("done", t, "--by", A, *self.PROOF, *self.HIDDEN)
+        self.no("status", t, "open", "--by", A, "--why", "ok", says="real reason")
+        self.mp("status", t, "open", "--by", A, "--why", "the file is empty in Safari")
+        self.assertEqual(self.db("select void_reason from receipts"), [("open: the file is empty in Safari",)])
+
+    def test_what_the_owner_asked_is_dropped_only_by_the_owner(self):
+        self.hook("UserPromptSubmit", prompt="add an export button")
+        t = self.mp("settle", "R-001", "--by", A, "--task", "Export button :: the file downloads")["tasks"][0]
+        self.no("drop", t, "--by", A, "--why", "it is too much work", says="owner's own message")
+        self.no("status", t, "dropped", "--by", A, "--why", "it is too much work", says="owner's own message")
+        twin = self.ready_task("Export")
+        self.mp("drop", twin, "--by", A, "--why", "the same as the other one", "--duplicate-of", t)
+        self.hook("UserPromptSubmit", prompt="forget the export button")
+        self.mp("drop", t, "--by", A, "--why", "the owner gave it up", "--request", "R-002")
+
+    def test_two_agents_one_task(self):
+        t = self.ready_task()
+        self.mp("claim", t, "--by", A)
+        r = self.no("claim", t, "--by", B, says="held by")
+        self.assertEqual(r.returncode, 3)
+        self.no("done", t, "--by", B, *self.PROOF, *self.HIDDEN, says="held by")
+        for name in ("owner", "owner:abcd-1234", "assembly-line"):
+            self.no("done", t, "--by", name, *self.PROOF, *self.HIDDEN)
+        self.mp("release", t, "--by", A, "--note", "half is done, the route is missing")
+        self.assertIn("route is missing", self.mp("claim", t, "--by", B)["last_note"])
+
+
+class Store(Case):
+    PLAN_FILE = """# Plan
+
+Some words about the project.
+
+## Active Work
+
+### TASK-7: Parent task (IN PROGRESS)
+**Priority**: P0
+Why it matters.
+- [x] first part
+- [ ] second part
+  - [ ] deeper part
+
+### ~~BUG-8~~: Old bug (✅ DONE)
+
+## Roadmap
+
+| ID | Title | Priority | Status | Dependencies |
+|----|-------|----------|--------|--------------|
+| **TASK-7** | **Parent task** | **P0** | PLANNED | - |
+| TASK-9 | Table \\| task | P3 | PLANNED | TASK-7 |
+| TASK-10 | Odd status | P2 | NEEDS DECISION | TASK-99 |
+
+## Done
+
+- [ ] an empty box in the done section
+"""
+
+    def test_import_keeps_parents_ids_notes_and_never_closes_open_work(self):
+        (self.root / "MASTER_PLAN.md").write_text(self.PLAN_FILE, encoding="utf-8")
+        seen = self.mp("check-file", "MASTER_PLAN.md")
+        self.assertEqual(self.plan(), self.PLAN_FILE, "check-file changes nothing")
+        out = self.mp("start")
+        self.assertEqual((out["tasks"], out["import"]["imported"], seen["tasks_found"]), (8, 8, 8))
+        rows = {r[1]: r for r in self.db("select t.id, t.title, t.status, t.priority, d.parent, d.priority_raw from tasks t join task_details d on d.task_id = t.id")}
+        self.assertEqual(rows["Parent task"][:4] + rows["Parent task"][5:], ("TASK-7", "Parent task", "in_progress", "high", "P0"))
+        self.assertEqual(rows["second part"][4], "TASK-7")
+        self.assertEqual(rows["deeper part"][4], rows["second part"][0])
+        self.assertEqual((rows["first part"][2], rows["Old bug"][2], rows["Odd status"][2]), ("done", "done", "open"))
+        self.assertEqual(rows["Table | task"][0], "TASK-9")
+        self.assertEqual(rows["an empty box in the done section"][2], "open")
+        self.assertIn("Why it matters", self.db("select details from task_details where task_id = 'TASK-7'")[0][0])
+        self.assertIn("TASK-99", self.db("select details from task_details where task_id = 'TASK-10'")[0][0])
+        self.assertEqual(len(out["import"]["conflicts"]), 1)
+        self.assertIn("Some words", Path(out["import"]["lines_kept_in"]).read_text(encoding="utf-8"))
+        self.assertEqual(next((self.root / ".watchpost" / "imports").glob("*-MASTER_PLAN.md")).read_text(encoding="utf-8"), self.PLAN_FILE)
+        self.assertEqual(self.mp("import", str(next((self.root / ".watchpost" / "imports").glob("*-MASTER_PLAN.md"))), "--by", A)["imported"], 0)
+
+    def test_the_plan_stays_out_of_git(self):
+        self.mp("start")
+        self.ready_task()
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_a_committed_plan_is_not_touched(self):
+        (self.root / "MASTER_PLAN.md").write_text(self.PLAN_FILE, encoding="utf-8")
+        self.git("add", "MASTER_PLAN.md")
+        self.no("start", says="committed in this project's git")
+        self.assertEqual(self.plan(), self.PLAN_FILE)
+
+    def test_an_existing_plan_db_project_is_not_taken_over(self):
+        self.run_mp("init")
+        self.run_mp("add", "Old one", "--by", A)
+        self.no("start", says="step of its own")
+        self.assertEqual(self.hook("UserPromptSubmit", prompt="hello there my friend"), {})
+        self.mp("start", "--adopt")
+        self.assertEqual(self.db("select title from tasks"), [("Old one",)])
+
+    def test_plain_plan_db_is_unchanged_without_the_rules(self):
+        self.run_mp("init")
+        t = json.loads(self.run_mp("add", "Old one", "--by", A).stdout)["id"]
+        self.mp("done", t, "--by", A, "--why", "ok")
+        self.assertEqual(self.db("select status from tasks"), [("done",)])
+
+    def test_a_line_written_by_hand_is_kept_and_shown(self):
+        self.mp("start")
+        self.ready_task()
+        f = self.root / "MASTER_PLAN.md"
+        f.write_text(self.plan().replace("## Open (1)", "- call the bank\n\n## Open (1)"), encoding="utf-8")
+        self.ready_task("Another one")
+        self.assertIn("call the bank", self.db("select text from requests where source = 'hand-edit'")[0][0])
+        self.assertIn("call the bank", self.plan())
+        self.assertIn("call the bank", next((self.root / ".watchpost" / "hand-edits").iterdir()).read_text(encoding="utf-8"))
+        self.ready_task("A third one")
+        self.assertEqual(self.db("select count(*) from requests"), [(1,)], "one edit, one entry")
+
+    def test_free_notes_stay_and_are_not_an_edit(self):
+        self.mp("start")
+        f = self.root / "MASTER_PLAN.md"
+        f.write_text(re.sub(r"<!-- NOTES -->.*?<!-- /NOTES -->", "<!-- NOTES -->\nmy own words\n<!-- /NOTES -->", self.plan(), flags=re.S), encoding="utf-8")
+        self.ready_task()
+        self.assertIn("my own words", self.plan())
+        self.assertEqual(self.db("select count(*) from requests"), [(0,)])
+
+    def test_tasks_come_back_after_the_folder_is_cleaned(self):
+        self.mp("start")
+        t = self.ready_task()
+        self.git("clean", "-fdxq")
+        self.assertFalse((self.root / ".watchpost").exists())
+        start = self.hook("SessionStart", source="startup")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn(t, start)
+
+    def test_backup_and_restore(self):
+        self.mp("start")
+        self.ready_task()
+        b = self.mp("backup")
+        self.assertEqual((b["ok"], b["tasks_in_copy"], len(b["days"])), (True, 1, 1))
+        day = Path(b["folder"]) / f"{b['days'][0]}.sqlite"
+        self.assertEqual(sqlite3.connect(day).execute("select count(*) from tasks").fetchone(), (0,))
+        for i in range(20):
+            shutil.copy(day, day.with_name(f"2020-01-{i + 1:02d}.sqlite"))
+        day.unlink()
+        self.ready_task("Second")
+        self.assertEqual(len(self.mp("backup")["days"]), 14)
+        self.no("restore", "--from", "../../x", "--by", A, "--why", "try", says="refused")
+        r = self.mp("restore", "--from", "2020-01-20", "--by", A, "--why", "trying an old copy")
+        self.assertEqual(r["tasks"], 0)
+        self.assertEqual(sqlite3.connect(r["moved_aside"]).execute("select count(*) from tasks").fetchone(), (2,))
+
+    def test_tasks_cannot_be_deleted(self):
+        self.mp("start")
+        self.ready_task()
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db("delete from tasks")
+
+    def test_a_test_cannot_open_a_project_outside_its_folder(self):
+        self.no("start", env={"MASTER_PLAN_TEST_ROOT": str(self.tmp / "elsewhere")}, says="outside")
+
+    def test_many_writers_lose_nothing(self):
+        self.mp("start")
+        with ThreadPoolExecutor(8) as ex:
+            rs = list(ex.map(lambda i: self.run_mp("task", f"Task {i}", "--by", f"claude:session-{i:04d}"), range(24)))
+        self.assertEqual({r.returncode for r in rs}, {0})
+        self.assertEqual(self.db("select count(distinct id), count(distinct title) from tasks"), [(24, 24)])
+        self.assertEqual(self.db("select count(*) from requests"), [(0,)], "their own writes are not hand edits")
+
+    def test_auto_start(self):
+        self.assertEqual(self.hook("UserPromptSubmit", prompt="before it is on"), {})
+        self.assertFalse((self.root / ".watchpost").exists())
+        self.mp("setup", "--auto", "on")
+        out = self.hook("UserPromptSubmit", prompt="the first message in a new project")
+        self.assertIn("R-001", out["hookSpecificOutput"]["additionalContext"])
+        other = self.tmp / "other"
+        other.mkdir()
+        self.assertEqual(self.hook("UserPromptSubmit", prompt="not a git project", cwd=other), {})
+        subprocess.run(["git", "init", "-q", str(other)], check=True, env=self.env)
+        (other / "MASTER_PLAN.md").write_text(self.PLAN_FILE, encoding="utf-8")
+        self.assertIn("NOT recorded", self.hook("SessionStart", cwd=other)["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual((other / "MASTER_PLAN.md").read_text(encoding="utf-8"), self.PLAN_FILE)
+
+    def test_doctor_tells_when_nothing_is_recorded(self):
+        self.mp("start")
+        self.assertIn("no message was ever recorded", self.no("doctor").stdout)
+        self.hook("UserPromptSubmit", prompt="is it working now?")
+        self.assertTrue(self.mp("doctor")["ok"])
+
+    def test_due_date_is_shown(self):
+        self.mp("start")
+        self.no("task", "Call", "--due", "tomorrow", "--by", A, says="is a date")
+        self.mp("task", "Call the bank", "--due", "2020-01-01", "--by", A)
+        self.assertIn("Due today or late (1)", self.mp("today"))
+
+    def test_name_comes_from_the_tool(self):
+        self.mp("start")
+        self.mp("task", "Named", env={"CLAUDE_CODE_SESSION_ID": "abcd-1234"})
+        self.assertEqual(self.db("select agent from plan_events where action = 'add'"), [("claude:abcd-1234",)])
+
+
+if __name__ == "__main__":
+    unittest.main()

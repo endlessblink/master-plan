@@ -7,6 +7,28 @@ description: Create a new task in MASTER_PLAN.md with auto-generated sequential 
 
 Quickly add new tasks to MASTER_PLAN.md with automatic sequential ID generation.
 
+## First: does this project keep its tasks in the database?
+
+Run `master-plan today` inside the project (if the shell does not know `master-plan`, use the command the session start
+message gave you, `python3 "<plugin folder>/plan/mp.py"`).
+
+- It lists what is open: **follow this section only and skip the rest of this page.** Never edit `MASTER_PLAN.md` by
+  hand there; it is written from the database after every change.
+- It says the project is not on master-plan: use the file workflow below, and offer the owner once to turn it on
+  (`master-plan check-file MASTER_PLAN.md` shows what an import would do, `master-plan start` does it).
+
+1. Take the title from what the owner said. Ask only when it cannot be understood.
+2. Write one line that says how we will know it is done.
+3. `master-plan task "title" --done-when "how we know it is done" --priority P2 --request R-012`
+   - `--request` is the owner's message it came from (the hook told you its number). For several things in one message use
+     one `master-plan settle R-012 --task "title :: done line" --task "..."`, so none is left out.
+   - Also: `--parent T-004` (a part of a bigger task), `--after T-003` (must wait for it), `--due 2027-01-31`, `--details "..."`.
+4. Tell the owner the task number and title in one line.
+
+---
+
+# The file workflow (projects without the database)
+
 ## Triggers
 
 - `/master-plan:task` - Main command

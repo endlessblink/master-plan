@@ -1,7 +1,7 @@
 {
   "name": "@endlessblink/master-plan",
-  "version": "2.0.0",
-  "description": "AI-native task management (MASTER_PLAN.md) + multi-agent coordination board (claims, cross-agent notes, git floor, recovery, and hooks for Claude Code, Codex, and Antigravity).",
+  "version": "3.0.0",
+  "description": "One reliable task list for Claude Code and Codex: every message you type is recorded, what is open is shown at the start, nothing closes without proof. Plus the optional multi-agent board.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -12,11 +12,13 @@
     "node": ">=22.5.0"
   },
   "bin": {
-    "master-plan-board": "./board/door.mjs"
+    "master-plan-board": "./board/door.mjs",
+    "master-plan": "./bin/master-plan"
   },
   "scripts": {
-    "test": "node --test tests/master-plan-*.test.mjs",
-    "board": "node ./board/door.mjs"
+    "test": "node --test tests/master-plan-*.test.mjs && python3 -m unittest tests/test_plan.py",
+    "board": "node ./board/door.mjs",
+    "test:plan": "python3 -m unittest tests/test_plan.py"
   },
   "keywords": [
     "master-plan",

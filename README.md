@@ -2,11 +2,66 @@
 
 ![master-plan cover](cover.png)
 
-AI-native task management (`MASTER_PLAN.md`) **and** a zero-dependency multi-agent coordination board for **Claude Code**, **OpenAI Codex**, and **Antigravity**.
+A task list agents cannot forget, **and** an optional multi-agent coordination board for **Claude Code**, **OpenAI Codex**, and **Antigravity**.
 
 ```
 /master-plan:task → /master-plan:next → /master-plan:board (claim & notes) → /master-plan:save → /master-plan:done
 ```
+
+## The plan: nothing falls between the chairs
+
+Agents say "I'll remember" and then forget. From version 3 the plan does the remembering, in every project where you turn it on:
+
+- **Every message you type is recorded, word for word**, before the agent sees it. The agent has to say what became of it: a task, an answer, or nothing to do and why. Messages from scripts and other agents are kept apart, so they do not flood the list.
+- **Every conversation opens with what is open**: messages nobody settled, tasks waiting for you, work that stalled, due dates.
+- **The agent is stopped before it finishes** with one of your messages unsettled, or with a task in hand and no word on where it stands. At most twice, so it never gets stuck; what is left is shown to the next conversation.
+- **Nothing closes without proof**: what was checked, what came out, and which commit. A change you can see waits until you write that it works.
+- **Changing what is asked cancels the old proof.** A task with an open part stays open. What you asked for is dropped only by you.
+- **One agent per task**, with a time limit, so a task held by an agent that vanished is free again.
+- **`MASTER_PLAN.md` is written for you to read.** If you do change it by hand, your lines are kept and shown to the agent, not overwritten.
+- **Your tasks stay on your computer.** They are kept out of git and copied outside the project after every change, with a checked copy a day for 14 days. If the folder is cleaned, they come back by themselves.
+
+What it cannot promise: the agent still decides how to split a message into tasks. Your words stay next to the task, so you can see when something is missing.
+
+### Turn it on
+
+Needs Python 3.9 or newer (already on most Macs and Linux computers), nothing else.
+
+**Claude Code** (inside it): `/plugin marketplace add endlessblink/master-plan`, then `/plugin install master-plan`.
+
+**Codex**: `codex plugin marketplace add endlessblink/master-plan`, then `codex plugin add master-plan@master-plan`. Then open Codex, type `/hooks` and trust the Master Plan hooks. Codex skips them until you do, and again after an update.
+
+Then ask the agent, inside your project: *"turn on master-plan here"*. It runs:
+
+```bash
+master-plan start          # this project; brings in the MASTER_PLAN.md that is there
+master-plan setup --auto on   # or: every git project without a plan, by itself
+master-plan doctor         # is it really working here: hooks, database, backup
+```
+
+`master-plan check-file MASTER_PLAN.md` shows what an import would do and changes nothing. The original file is always kept.
+
+A project that did not turn it on is left alone, and the four commands keep working on its `MASTER_PLAN.md` as before.
+
+### Commands
+
+| Command | What it does |
+| --- | --- |
+| `today` | what is open, most urgent first |
+| `requests`, `settle R-012` | your messages, and what became of each |
+| `task`, `edit`, `drop` | add, change or give up a task |
+| `next`, `claim`, `touch`, `release`, `handoff` | take a task, say where it stands, give it back |
+| `done`, `approve` | close with proof; you said it works |
+| `backup`, `restore`, `doctor` | copy now, put a copy back, check that everything runs |
+| `rule` | show the rules, or switch one off with your own message |
+
+`MASTER_PLAN=off` in the environment switches the hooks off for one session. Windows: the engine is written for it, but it has not been tested there yet.
+
+---
+
+## Optional: the multi-agent board
+
+The board below protects code when several agents share a repository. The plan does not need it.
 
 ## Two-Layer Architecture
 
@@ -37,7 +92,7 @@ Inside Claude Code, run:
 /plugin install master-plan
 ```
 
-This installs the 5 skills: `/master-plan:task`, `/master-plan:next`, `/master-plan:save`, `/master-plan:done`, and `/master-plan:board`.
+This installs the plan above and the 5 skills: `/master-plan:task`, `/master-plan:next`, `/master-plan:save`, `/master-plan:done`, and `/master-plan:board`.
 
 ### 2. Install the Multi-Agent Board CLI (`master-plan-board`)
 

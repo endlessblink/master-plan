@@ -1,0 +1,24 @@
+{
+  "name": "master-plan",
+  "version": "3.0.0",
+  "description": "One reliable task list for Claude Code and Codex: every message you type is recorded, what is open is shown at the start, nothing closes without proof. Plus the optional multi-agent board.",
+  "author": {
+    "name": "endlessblink",
+    "url": "https://github.com/endlessblink"
+  },
+  "repository": "https://github.com/endlessblink/master-plan",
+  "license": "MIT",
+  "keywords": [
+    "task-management",
+    "master-plan",
+    "multi-agent",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "workflow",
+    "productivity",
+    "agent-skills"
+  ],
+  "skills": "./skills/",
+  "hooks": "./hooks/hooks.json"
+}

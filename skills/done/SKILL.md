@@ -7,6 +7,31 @@ description: Task completion workflow — run tests, commit, push, and update MA
 
 Finalize a completed task: verify tests pass, commit changes, update MASTER_PLAN.md, and push.
 
+## First: does this project keep its tasks in the database?
+
+Run `master-plan today` inside the project (if the shell does not know `master-plan`, use the command the session start
+message gave you, `python3 "<plugin folder>/plan/mp.py"`).
+
+- It lists what is open: **follow this section only and skip the rest of this page.** Never edit `MASTER_PLAN.md` by
+  hand there; it is written from the database after every change.
+- It says the project is not on master-plan: use the file workflow below, and offer the owner once to turn it on
+  (`master-plan check-file MASTER_PLAN.md` shows what an import would do, `master-plan start` does it).
+
+1. Run the project's checks. A failing check means it is not done: fix it, or `touch` the task with a note.
+2. Close it with what you checked and what came out, in real sentences:
+   `master-plan done T-012 --checked "what you ran or looked at" --result "what came out" --commit <sha> --not-visible "why the owner cannot see it"`
+   - No code changed: `--no-code "why"` instead of `--commit`.
+   - The owner can see the change: `--try "what to try"` instead of `--not-visible`. It then waits; tell the owner what to try.
+3. The owner wrote that it works: `master-plan approve T-012 --request R-020` (the number of that message). If it does not work:
+   `master-plan status T-012 open --why "what the owner saw"`.
+4. A task with an open part, or one that waits for another task, does not close. Finish the part; do not drop it to get past this.
+5. Something the owner asked for is dropped only by the owner's own message: `master-plan drop T-012 --why "..." --request R-021`.
+6. Commit, push and merge only as the project's own rules allow.
+
+---
+
+# The file workflow (projects without the database)
+
 ## Triggers
 
 - `/master-plan:done` - Main command

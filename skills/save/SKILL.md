@@ -11,6 +11,24 @@ Save work-in-progress and push to remote repository. Unlike `/master-plan:done`,
 - Before restarting your computer
 - Backing up current work
 
+## First: does this project keep its tasks in the database?
+
+Run `master-plan today` inside the project (if the shell does not know `master-plan`, use the command the session start
+message gave you, `python3 "<plugin folder>/plan/mp.py"`).
+
+- It lists what is open: **follow this section only and skip the rest of this page.** Never edit `MASTER_PLAN.md` by
+  hand there; it is written from the database after every change.
+- It says the project is not on master-plan: use the file workflow below, and offer the owner once to turn it on
+  (`master-plan check-file MASTER_PLAN.md` shows what an import would do, `master-plan start` does it).
+
+1. `master-plan touch T-012 --note "what is done, what is left" --branch <branch> --next "the next step"`.
+2. Stopping for good, or handing over: `master-plan release T-012 --note "..."`, so the next agent gets it with your note.
+3. Commit and push only as the project's own rules and the owner allow. A saved note does not need a commit.
+
+---
+
+# The file workflow (projects without the database)
+
 ## Triggers
 
 - `/master-plan:save` - Main command
