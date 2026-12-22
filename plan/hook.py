@@ -12,6 +12,7 @@ from: `setup --channel chan_... --root <project>`. With MASTER_PLAN_URL set, all
 A failure never blocks the owner. A message that could not be stored goes to a spool file and is stored next time.
 MASTER_PLAN=off switches the hook off.
 """
+import html
 import json
 import os
 import re
@@ -81,10 +82,44 @@ def sort_out(p: dict, text: str, since: str = "") -> list:
             if since and at and at[:19] < since[:19]:
                 old = True
             elif body.strip() or files.strip():
-                body = body.strip() + (f"\n{files.strip()}" if files.strip() else "")
+                body = html.unescape(body.strip()) + (f"\n{files.strip()}" if files.strip() else "")
                 found.append((body, "typed", attr(attrs, "id") or body))
         return found or ([] if old else [(text, "automated", None)])
     return [(re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.S), "typed", p.get("delivery"))]
+
+
+def from_the_conversation(p: dict) -> list:
+    """[(message id, the whole envelope)] for the owner's messages that stand in the conversation's own file.
+
+    The event is not enough: in a claude.ai cloud thread the first message can arrive before the plugin is there, and then no
+    event tells of it. Only messages with an id count, so that each is stored once; what a tool returned is never read as his."""
+    if p.get("agent_id") or not p.get("transcript_path"):
+        return []
+    found = []
+    try:
+        with open(p["transcript_path"], "rb") as f:
+            for line in f:
+                if b"cmsg_" not in line or (b"human" not in line and b"user" not in line):
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:  # the last line, still being written
+                    continue
+                if r.get("isSidechain") or r.get("isCompactSummary"):
+                    continue
+                said = r.get("attachment") or {}
+                if r.get("type") == "user":
+                    said = (r.get("message") or {}).get("content")
+                    if isinstance(said, list):
+                        said = "" if any(b.get("type") == "tool_result" for b in said) else "\n".join(b.get("text") or "" for b in said)
+                elif said.get("type") == "queued_command":
+                    said = said.get("prompt")
+                if not isinstance(said, str) or not AUTOMATED_START.match(said[len(UPLOADS.match(said).group(0)):]):
+                    continue
+                found += [(attr(a, "id"), said) for _, a, _ in OWNER_INSIDE.findall(said) if attr(a, "id").startswith("cmsg_")]
+    except OSError:
+        return []
+    return found
 
 
 def seen(kind: str, event: str) -> None:
@@ -292,10 +327,18 @@ def handle(p: dict) -> None:
         mark.parent.mkdir(parents=True, exist_ok=True)
         mark.touch()
     found = messages(p) if event == "UserPromptSubmit" else []
+    missed = list(dict.fromkeys(t for _, t in from_the_conversation(p))) if event in ("UserPromptSubmit", "Stop") and not is_automated_run(p) else []
     try:
         with plan_db.open_db(root) as conn:
             if found:
                 found = messages(p, rules.meta(conn, "rules_since") or "")
+            now = {key for _, _, key in found}
+            earlier = [m for text in missed for m in sort_out(p, text, rules.meta(conn, "rules_since") or "") if m[1] == "typed" and m[2] not in now]
+            if earlier and rules.on(conn, "capture"):
+                with conn:
+                    stored = [r for text, source, key in earlier if (r := rules.record_request(conn, text, me, source, key))]
+                if stored:
+                    plan_db.render_markdown(conn, root)
             if drain(conn, root):
                 plan_db.render_markdown(conn, root)
             if me and rules.on(conn, "held_note"):

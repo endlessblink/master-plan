@@ -600,6 +600,52 @@ class Elsewhere(Case):
         self.assertEqual(self.db("select text, source from requests"), [("said while it was down", "typed")])
         self.assertFalse(list((self.tmp / "far-home" / "undelivered").iterdir()))
 
+    def talk(self, *said):
+        """The conversation's own file, as Claude Code writes it."""
+        f = self.tmp / "talk.jsonl"
+        f.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in said), encoding="utf-8")
+        return str(f)
+
+    def test_a_first_message_that_no_event_told_of_is_stored_and_stops(self):
+        told = {"type": "user", "message": {"content": wake("buy soil for the plants, it&#39;s late", "cmsg_AAAAm1")}}
+        tool = {"type": "user", "message": {"content": [{"type": "tool_result", "content": wake("words inside a file", "cmsg_AAAAm2")}]}}
+        old = {"type": "user", "isCompactSummary": True, "message": {"content": wake("a summary", "cmsg_AAAAm3")}}
+        mid = {"type": "attachment", "attachment": {"type": "queued_command", "prompt": wake("and a pot", "cmsg_AAAAm4")}}
+        status = f'<wake reason="thread-computer-status"><project id="{CHAN}" type="project"><thread ts="cmsg_AAAAm1"></thread></project></wake>'
+        r = self.there("UserPromptSubmit", prompt=status, transcript_path=self.talk(tool, old))
+        self.assertNotIn("Stored as", json.dumps(r))
+        self.assertEqual(self.db("select count(*) from requests where source = 'typed'"), [(0,)])
+        full = self.talk(told, tool, old, mid)
+        r = self.there("Stop", transcript_path=full)
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("buy soil for the plants, it's late", r["reason"])
+        self.assertEqual(self.db("select text from requests where source = 'typed'"), [("buy soil for the plants, it's late",), ("and a pot",)])
+        for rid in self.db("select id from requests where source = 'typed'"):
+            self.mp("settle", rid[0], "--answered", "done in the chat", env=self.far, cwd=self.away)
+        self.assertEqual(self.there("Stop", transcript_path=full), {})
+        self.assertEqual(self.there("UserPromptSubmit", prompt=wake("and a pot", "cmsg_AAAAm4"), transcript_path=full), {})
+        self.assertEqual(self.db("select count(*) from requests where source = 'typed'"), [(2,)])
+
+    def test_the_answer_about_a_missed_first_message_reaches_the_agent(self):
+        told = {"type": "user", "message": {"content": wake("buy soil", "cmsg_AAAAm1")}}
+        r = self.there("UserPromptSubmit", prompt="<task-notification>x</task-notification>", transcript_path=self.talk(told))
+        self.assertIn("Stored as R-001", r["hookSpecificOutput"]["additionalContext"])
+        self.shut()
+        more = {"type": "user", "message": {"content": wake("and a pot", "cmsg_AAAAm5")}}
+        for _ in range(2):
+            self.assertIn("1 message(s)", self.there("Stop", transcript_path=self.talk(told, more))["reason"])
+        self.open_door(self.port)
+        self.there("Stop", transcript_path=self.talk(told, more))
+        self.assertEqual(self.db("select text from requests where source = 'typed'"), [("buy soil",), ("and a pot",)])
+
+    def test_the_same_on_the_computer_itself(self):
+        told = {"type": "user", "message": {"content": wake("buy soil", "cmsg_AAAAm1")}}
+        self.hook("UserPromptSubmit", prompt="<task-notification>x</task-notification>", transcript_path=self.talk())
+        r = self.hook("Stop", transcript_path=self.talk(told))
+        self.assertIn("buy soil", r["reason"])
+        self.hook("Stop", transcript_path=self.talk(told))
+        self.assertEqual(self.db("select count(*) from requests where source = 'typed'"), [(1,)])
+
     def test_only_the_owner_is_told_that_a_message_was_not_stored(self):
         self.shut()
         note = f'<project_claude_message session="session_x" thread_id="cmsg_AAAAt1"><relay from="coordinator"><note>%s</note></relay></project_claude_message>'

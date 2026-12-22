@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -61,6 +62,28 @@ def read(f: Path) -> list:
         return []
 
 
+def missed(p: dict, sent: list) -> list:
+    """Events for the owner's messages that stand in the conversation and were never sent from here, oldest first."""
+    import hook
+    now = str(p.get("prompt") or p.get("user_prompt") or "")
+    known, rows = {r["id"] for r in sent}, {}
+    for mid, text in hook.from_the_conversation(p):
+        if mid not in known and f'"{mid}"' not in now:
+            rows.setdefault(text, []).append(mid)
+    return [{"hook_event_name": "UserPromptSubmit", "session_id": p.get("session_id"), "prompt": text, "delivery": uuid.uuid4().hex, "ids": ids}
+            for text, ids in rows.items()]
+
+
+def joined(outs: list) -> str:
+    """One answer out of several: what was said about an earlier message is not lost."""
+    said = [json.loads(o) for o in outs if o]
+    if len(said) < 2:
+        return "".join(o for o in outs if o)
+    last = said[-1]
+    last["hookSpecificOutput"]["additionalContext"] = "\n\n".join(s["hookSpecificOutput"]["additionalContext"] for s in said if "hookSpecificOutput" in s)
+    return json.dumps(last, ensure_ascii=False)
+
+
 def keep(f: Path, rows: list) -> None:
     if not rows:
         f.unlink(missing_ok=True)
@@ -72,23 +95,31 @@ def keep(f: Path, rows: list) -> None:
 def hook(p: dict, tool: str) -> None:
     event, session = p.get("hook_event_name"), str(p.get("session_id") or "")
     f = waiting(session)
-    rows = read(f)
+    rows, log, before = read(f), f.parent.parent / "sent" / f.name, []
+    sent, until = read(log), time.monotonic() + 9
+    waits = {i for r in rows for i in r.get("ids", [])}
     body = {k: p[k] for k in HOOK_FIELDS if k in p}
     body.update(tool=tool, delivery=uuid.uuid4().hex, kind="codex" if "turn_id" in p else "claude")
     import hook as sorter
     text = str(p.get("prompt") or p.get("user_prompt") or "")
     owner = event == "UserPromptSubmit" and any(source == "typed" for _, source, _ in sorter.sort_out(p, text))
+    body["ids"] = [m[2] for m in sorter.sort_out(p, text) if m[1] == "typed" and str(m[2]).startswith("cmsg_")] if owner else []
+    if event in ("UserPromptSubmit", "Stop"):
+        rows += [dict(m, tool=tool, kind=body["kind"]) for m in missed(p, sent) if not waits & set(m["ids"])]
     out, failed = "", ""
     try:
-        while rows:  # in order, so the first message of the conversation is the one that names its project
-            post("/hook", rows[0])
-            rows.pop(0)
+        while rows and time.monotonic() < until:  # in order, so the first message of the conversation is the one that names its project
+            before.append(post("/hook", rows[0]).get("out", ""))
+            sent += [{"id": i} for i in rows.pop(0).get("ids", [])]
         out = post("/hook", body).get("out", "")
+        sent += [{"id": i} for i in body["ids"]]
+        out = joined([*before, out]) if event == "UserPromptSubmit" else out
     except Unreachable as e:
         failed = str(e)
         if owner:  # a note from another agent or a program is not worth keeping, and nobody is told it was lost
             rows.append(body)
     keep(f, rows)
+    keep(log, sent)
     if out:
         print(out)
     if not failed:
