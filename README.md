@@ -56,7 +56,7 @@ claude.ai account. With an address and a key, the same plugin there works on the
 | :- | :- | :- | :- |
 | A thread on the computer | yes | yes | yes |
 | A cloud thread | through the door | through the door | through the door |
-| The project's main chat | when it is quoted to a thread, or found later with `report` | no | yes, the database refuses |
+| The project's main chat | through the door (not tried yet); also when it is quoted to a thread, or later with `report` | seen once, not in the official docs | yes, the database refuses |
 | Codex on the computer | yes, after its hooks are trusted once | yes | yes |
 | Codex in the cloud | no, its plugin hooks do not run there | no | yes, the database refuses |
 

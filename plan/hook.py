@@ -68,8 +68,11 @@ def messages(p: dict, since: str = "") -> list:
     text = str(p.get("prompt") or p.get("user_prompt") or "")
     if not text.strip():
         return []
-    if is_automated_run(p):
-        return [(text, "automated", None)]
+    return [(text, "automated", None)] if is_automated_run(p) else sort_out(p, text, since)
+
+
+def sort_out(p: dict, text: str, since: str = "") -> list:
+    """Who wrote it, by its form alone: the owner's own words, or a program's and another agent's."""
     files = UPLOADS.match(text).group(0)
     if AUTOMATED_START.match(text[len(files):]):
         found, old = [], False

@@ -600,6 +600,22 @@ class Elsewhere(Case):
         self.assertEqual(self.db("select text, source from requests"), [("said while it was down", "typed")])
         self.assertFalse(list((self.tmp / "far-home" / "undelivered").iterdir()))
 
+    def test_only_the_owner_is_told_that_a_message_was_not_stored(self):
+        self.shut()
+        note = f'<project_claude_message session="session_x" thread_id="cmsg_AAAAt1"><relay from="coordinator"><note>%s</note></relay></project_claude_message>'
+        told = '<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\n' + note % "a second finding" + '</system-reminder>'
+        quoting = '<coordinator-relay><relay from="coordinator"><cited id="cmsg_AAAAm8" author="coordinator">its own words</cited><note>n</note></relay></coordinator-relay>'
+        for text in (note % "from another agent", told, quoting, "<task-notification>done</task-notification>"):
+            self.assertEqual(self.there("UserPromptSubmit", prompt=text), {}, text)
+            self.assertEqual(self.there("Stop"), {}, text)
+        relay = '<coordinator-relay><relay from="coordinator"><cited id="cmsg_AAAAm9" author="user" name="O">my own words</cited><note>n</note></relay></coordinator-relay>'
+        self.assertIn("NOT in the task list", self.there("UserPromptSubmit", prompt=relay)["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("1 message(s)", self.there("Stop")["reason"])
+        self.open_door(self.port)
+        self.there("UserPromptSubmit", prompt=note % "after it came back")
+        self.assertEqual(self.db("select text from requests where source = 'typed'"), [("my own words",)])
+        self.assertEqual(self.db("select count(*) from requests where state = 'new'"), [(1,)])
+
     def test_the_same_message_through_two_conversations_is_one_request(self):
         self.there("UserPromptSubmit", prompt=wake("once"))
         relay = '<coordinator-relay><relay from="coordinator"><cited id="cmsg_AAAAm1" author="user" name="O" at="2099-01-01T00:00:00Z">once</cited></relay></coordinator-relay>'

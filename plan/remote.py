@@ -75,6 +75,9 @@ def hook(p: dict, tool: str) -> None:
     rows = read(f)
     body = {k: p[k] for k in HOOK_FIELDS if k in p}
     body.update(tool=tool, delivery=uuid.uuid4().hex, kind="codex" if "turn_id" in p else "claude")
+    import hook as sorter
+    text = str(p.get("prompt") or p.get("user_prompt") or "")
+    owner = event == "UserPromptSubmit" and any(source == "typed" for _, source, _ in sorter.sort_out(p, text))
     out, failed = "", ""
     try:
         while rows:  # in order, so the first message of the conversation is the one that names its project
@@ -83,7 +86,7 @@ def hook(p: dict, tool: str) -> None:
         out = post("/hook", body).get("out", "")
     except Unreachable as e:
         failed = str(e)
-        if event == "UserPromptSubmit":
+        if owner:  # a note from another agent or a program is not worth keeping, and nobody is told it was lost
             rows.append(body)
     keep(f, rows)
     if out:
@@ -91,7 +94,7 @@ def hook(p: dict, tool: str) -> None:
     if not failed:
         return
     print(f"master-plan: {failed}", file=sys.stderr)
-    if event == "UserPromptSubmit":
+    if owner:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext":
               f"Master Plan: {failed}. This message is NOT in the task list yet; it is kept here and sent again at every step. "
               "If it is still not delivered when you finish, say so to the owner in one line."}}))
