@@ -13,7 +13,7 @@
   },
   "bin": {
     "master-plan-board": "./board/door.mjs",
-    "master-plan": "./bin/master-plan"
+    "master-plan": "./scripts/master-plan"
   },
   "scripts": {
     "test": "node --test tests/master-plan-*.test.mjs && python3 -m unittest tests/test_plan.py",

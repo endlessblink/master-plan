@@ -4,7 +4,7 @@
   SessionStart      the agent is told what is still open and what its name is
   UserPromptSubmit  the owner's message is stored word for word before the agent sees it
 A session that starts outside the project (one folder for many projects) is matched by the claude.ai project its messages come
-from: `setup --channel chan_... --root <project>`.
+from: `setup --channel chan_... --root <project>`. With MASTER_PLAN_URL set, all of this happens at the door (remote.py, door.py).
 
   PostToolUse       a held task stays held while its agent works
   Stop              the agent does not finish while something of this conversation is not settled (at most twice)
@@ -27,6 +27,7 @@ AUTOMATED_START = re.compile(
     r"|\[Request interrupted|This session is being continued from a previous conversation|Caveat: The messages below)", re.I)
 UPLOADS = re.compile(r"(?:\s*@\"[^\"\n]+\")*\s*")
 CHANNEL = re.compile(r"<project\b[^>]*(?<![\w-])id=\"(chan_\w+)\"")
+THREAD = re.compile(r"\s*<project_claude_message\b[^>]*(?<![\w-])thread_id=\"cmsg_(\w+)\"")
 OWNER_INSIDE = re.compile(r"<(message|cited)\b(?=[^>]*(?:from=\"human\"|author=\"user\"))([^>]*)>(.*?)</\1>", re.S)
 
 
@@ -80,7 +81,7 @@ def messages(p: dict, since: str = "") -> list:
                 body = body.strip() + (f"\n{files.strip()}" if files.strip() else "")
                 found.append((body, "typed", attr(attrs, "id") or body))
         return found or ([] if old else [(text, "automated", None)])
-    return [(re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.S), "typed", None)]
+    return [(re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.S), "typed", p.get("delivery"))]
 
 
 def seen(kind: str, event: str) -> None:
@@ -95,11 +96,15 @@ def route(p: dict, me: str) -> tuple:
     import backup
     import master_plan
     known = master_plan.config().get("channels") or {}
+    only = os.environ.get("MASTER_PLAN_ONLY_CHANNELS")  # the door: a key opens only its own projects
+    if only:
+        known = {c: r for c, r in known.items() if c in only.split(",")}
     if not known or not me:
         return None, False
     f = backup.home() / "sessions" / re.sub(r"[^A-Za-z0-9._-]", "_", me)
     try:
-        return Path(f.read_text(encoding="utf-8")), False
+        kept = f.read_text(encoding="utf-8")
+        return (Path(kept), False) if not only or kept in known.values() else (None, False)
     except OSError:
         pass
     text = str(p.get("prompt") or p.get("user_prompt") or "")
@@ -108,7 +113,9 @@ def route(p: dict, me: str) -> tuple:
     m = CHANNEL.search(text)
     # A relay names no project; the messages it quotes do: their ids start with the project's.
     quoted = [attr(a, "id") for _, a, _ in OWNER_INSIDE.findall(text)]
-    chan = m.group(1) if m else next((c for c in known if quoted and all(q.startswith("cmsg_" + c[5:]) for q in quoted)), None)
+    sent_to = THREAD.match(text)
+    ids = [sent_to.group(1)] if sent_to else [q[5:] for q in quoted if q.startswith("cmsg_")]
+    chan = m.group(1) if m else next((c for c in known if ids and len(ids) == (1 if sent_to else len(quoted)) and all(i.startswith(c[5:]) for i in ids)), None)
     if chan not in known:
         return None, False
     f.parent.mkdir(parents=True, exist_ok=True)
@@ -312,7 +319,12 @@ def main() -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")
     try:
         p = json.loads(sys.stdin.read() or "{}")
-        if isinstance(p, dict):
+        if isinstance(p, dict) and os.environ.get("MASTER_PLAN_URL"):
+            import master_plan
+            import remote
+            if os.environ.get("MASTER_PLAN_CAPTURE") != "off" and not p.get("agent_id"):
+                remote.hook(p, master_plan.tool())
+        elif isinstance(p, dict):
             handle(p)
     except Exception as e:  # never in the owner's way; the reason is kept for `doctor` and for whoever looks
         print(f"master-plan hook: {type(e).__name__}: {e}", file=sys.stderr)

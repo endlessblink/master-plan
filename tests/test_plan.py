@@ -501,5 +501,142 @@ Why it matters.
         self.assertEqual(self.db("select agent from plan_events where action = 'add'"), [("claude:abcd-1234",)])
 
 
+CHAN, OTHER = "chan_AAAA", "chan_BBBB"
+
+
+def wake(text, mid="cmsg_AAAAm1", chan=CHAN):
+    return (f'<wake reason="mention"><project id="{chan}" type="project"><thread ts="cmsg_AAAAt"><message trigger="true" from="human" trust="principal" '
+            f'author="O" id="{mid}">{text}</message></thread></project></wake>')
+
+
+class Elsewhere(Case):
+    """A conversation on another computer: only the address and a key, no project folder and no database there."""
+
+    def setUp(self):
+        super().setUp()
+        self.mp("start")
+        self.mp("setup", "--channel", CHAN, "--root", str(self.root))
+        self.key = self.mp("door", "--new-key", "cloud", "--channel", CHAN)["key"]
+        self.open_door()
+        self.far = {"MASTER_PLAN_HOME": str(self.tmp / "far-home"), "MASTER_PLAN_URL": self.url, "MASTER_PLAN_KEY": self.key,
+                    "CLAUDE_CODE_REMOTE": "true", "CLAUDE_CODE_ENTRYPOINT": "sdk-remote", "CLAUDE_CODE_SESSION_ID": A.split(":")[1]}
+        self.away = self.tmp / "vm"
+        self.away.mkdir()
+
+    def open_door(self, port="0"):
+        import socket
+        if port == "0":
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                port = str(s.getsockname()[1])
+        self.port, self.url = port, f"http://127.0.0.1:{port}"
+        self.door = subprocess.Popen([sys.executable, str(PLAN / "mp.py"), "door", "--port", port], cwd=self.root, env=self.env, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self.shut)
+        self.assertIn("door open", self.door.stderr.readline())
+
+    def shut(self):
+        if self.door.poll() is None:
+            self.door.terminate()
+            self.door.wait()
+        self.door.stderr.close() if not self.door.stderr.closed else None
+
+    def there(self, event, env=None, **p):
+        return self.hook(event, env={**self.far, **(env or {})}, cwd=self.away, **p)
+
+    def test_recorded_stopped_settled_and_closed_with_proof_from_elsewhere(self):
+        self.mp("task", "older thing", "--done-when", "the older thing is seen", "--by", B)
+        self.assertEqual(self.there("SessionStart"), {})
+        text = self.there("UserPromptSubmit", prompt=wake("תוסיפי כפתור שמירה"))["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("older thing", text)
+        self.assertIn("R-001", text)
+        self.assertNotIn("--cwd", text)
+        self.assertEqual(self.db("select text, source, session from requests"), [("תוסיפי כפתור שמירה", "typed", A)])
+        self.assertEqual(self.there("Stop")["decision"], "block")
+        self.mp("settle", "R-001", "--task", "save button :: the button saves the note", env=self.far, cwd=self.away)
+        self.assertEqual(self.there("Stop"), {})
+        self.mp("claim", "T-002", "--why", "building it", env=self.far, cwd=self.away)
+        self.no("done", "T-002", says="without proof", env=self.far, cwd=self.away)
+        self.assertEqual(self.db("select agent from plan_events where action = 'claim'"), [(A,)])
+        self.mp("done", "T-002", "--checked", "pressed the button twice", "--result", "the note was saved", "--no-code", "only a setting changed",
+                "--not-visible", "a setting behind the screen", env=self.far, cwd=self.away)
+        self.assertEqual(self.db("select status from tasks where id = 'T-002'"), [("done",)])
+        self.assertFalse(list(self.away.iterdir()))
+
+    def test_a_wrong_key_another_project_and_a_forged_name_get_nothing(self):
+        r = self.there("UserPromptSubmit", env={"MASTER_PLAN_KEY": "mp_wrong"}, prompt=wake("one"))
+        self.assertIn("NOT in the task list", r["hookSpecificOutput"]["additionalContext"])
+        self.there("UserPromptSubmit", env={"MASTER_PLAN_HOME": str(self.tmp / "far2")}, prompt=wake("two", "cmsg_BBBBm1", OTHER))
+        self.assertEqual(self.db("select count(*) from requests"), [(0,)])
+        self.no("task", "x", "--done-when", "the thing is seen", says="not connected", env=self.far, cwd=self.away)
+        self.there("UserPromptSubmit", prompt=wake("three", "cmsg_AAAAm3"))
+        self.mp("task", "x", "--done-when", "the thing is seen", "--by", "claude:someone-else", env=self.far, cwd=self.away)
+        self.assertEqual(self.db("select agent from plan_events where action = 'add'"), [(A,)])
+        for bad in (["restore", "--why", "x"], ["rule", "proof", "off"], ["start"], ["--cwd", "/", "today"], ["door", "--port", "1"]):
+            self.no(*bad, says="from here you can use", env=self.far, cwd=self.away)
+
+    def test_a_key_opens_only_its_own_project_even_for_a_known_conversation(self):
+        other = self.tmp / "other"
+        other.mkdir()
+        subprocess.run(["git", "-C", str(other), "init", "-q"], check=True, env=self.env)
+        self.mp("start", cwd=other)
+        self.mp("setup", "--channel", OTHER, "--root", str(other))
+        second = self.mp("door", "--new-key", "second", "--channel", OTHER)["key"]
+        self.there("UserPromptSubmit", prompt=wake("mine"))
+        self.no("today", says="not connected", env={**self.far, "MASTER_PLAN_KEY": second}, cwd=self.away)
+        self.assertEqual(self.there("Stop", env={"MASTER_PLAN_KEY": second}), {})
+        self.mp("door", "--remove-key", "cloud")
+        self.no("today", says="key was refused", env=self.far, cwd=self.away)
+
+    def test_nothing_is_lost_while_the_door_is_closed(self):
+        self.shut()
+        r = self.there("UserPromptSubmit", prompt=wake("said while it was down"))
+        self.assertIn("NOT in the task list", r["hookSpecificOutput"]["additionalContext"])
+        r = self.there("Stop")
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("Tell the owner", r["reason"])
+        self.assertEqual(self.there("Stop", stop_hook_active=True), {})
+        self.open_door(self.port)
+        self.assertIn("R-001", self.there("Stop")["reason"])
+        self.assertEqual(self.db("select text, source from requests"), [("said while it was down", "typed")])
+        self.assertFalse(list((self.tmp / "far-home" / "undelivered").iterdir()))
+
+    def test_the_same_message_through_two_conversations_is_one_request(self):
+        self.there("UserPromptSubmit", prompt=wake("once"))
+        relay = '<coordinator-relay><relay from="coordinator"><cited id="cmsg_AAAAm1" author="user" name="O" at="2099-01-01T00:00:00Z">once</cited></relay></coordinator-relay>'
+        self.there("UserPromptSubmit", me=B, prompt=relay)
+        self.assertEqual(self.db("select count(*) from requests"), [(1,)])
+
+    def test_a_message_found_in_the_project_chat(self):
+        self.there("UserPromptSubmit", prompt=wake("one"))
+        args = ["report", "--message", "cmsg_AAAAm9", "--text", "fix the sorting screen please"]
+        self.assertTrue(self.mp(*args, env=self.far, cwd=self.away)["new"])
+        self.assertFalse(self.mp(*args, env=self.far, cwd=self.away)["new"])
+        self.assertFalse(self.mp("report", "--message", "cmsg_AAAAm1", "--text", "one", env=self.far, cwd=self.away)["new"])
+        self.no("rule", "proof", "off", "--request", "R-002", "--by", A, says="not typed by the owner")
+        self.assertIn("fix the sorting screen", self.mp("today"))
+        self.there("UserPromptSubmit", prompt=wake("fix the sorting screen, please", "cmsg_AAAAm9"))
+        self.assertEqual(self.db("select id, source, text from requests where id = 'R-002'"), [("R-002", "typed", "fix the sorting screen, please")])
+
+    def test_a_note_sent_to_a_thread_connects_it_by_the_thread(self):
+        note = '<project_claude_message session="s" thread_id="cmsg_AAAAthread"><relay from="coordinator"><note>go on</note></relay></project_claude_message>'
+        self.there("UserPromptSubmit", prompt=note)
+        self.assertEqual(self.db("select source from requests"), [("automated",)])
+        self.assertIn("Nothing is open", self.mp("today", env=self.far, cwd=self.away))
+
+
+class ProofForEveryWriter(Case):
+    def test_another_program_cannot_close_without_proof(self):
+        self.mp("start")
+        self.mp("task", "a thing", "--done-when", "the thing is seen", "--by", A)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "closes only with"):
+            self.db("update tasks set status = 'done' where id = 'T-001'")
+        c = sqlite3.connect(self.root / ".watchpost" / "db.sqlite")
+        self.addCleanup(c.close)
+        with c:  # a project where another tool does the closing switches the rule off
+            c.execute("insert or replace into plan_meta (key, value) values ('rule.proof', 'off')")
+            c.execute("update tasks set status = 'done' where id = 'T-001'")
+        self.assertEqual(self.db("select status from tasks"), [("done",)])
+
+
 if __name__ == "__main__":
     unittest.main()

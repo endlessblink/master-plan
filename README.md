@@ -43,6 +43,26 @@ master-plan doctor         # is it really working here: hooks, database, backup
 
 A project that did not turn it on is left alone, and the four commands keep working on its `MASTER_PLAN.md` as before.
 
+### Conversations that run elsewhere (claude.ai Projects)
+
+A cloud thread of a claude.ai project does not run hooks from your computer or from the repository. It does load the plugins of your
+claude.ai account. With an address and a key, the same plugin there works on the one task database here: nothing is copied to the cloud.
+
+1. On the computer with the tasks: `setup --channel chan_... --root <project>`, then `door --new-key cloud --channel chan_...` and `door --port <n>`, with https in front of it.
+2. In the cloud environment: the variable `MASTER_PLAN_URL`, and the key as a **network secret** for that host (it never enters the session).
+3. In your claude.ai account: add this repository as a marketplace and turn the plugin on. New threads load it.
+
+| Where the owner writes | Recorded | Stopped before finishing | Closing needs proof |
+| :- | :- | :- | :- |
+| A thread on the computer | yes | yes | yes |
+| A cloud thread | through the door | through the door | through the door |
+| The project's main chat | when it is quoted to a thread, or found later with `report` | no | yes, the database refuses |
+| Codex on the computer | yes, after its hooks are trusted once | yes | yes |
+| Codex in the cloud | no, its plugin hooks do not run there | no | yes, the database refuses |
+
+When the door does not answer, the message is kept in the thread and sent again at every step, and the agent has to tell the owner.
+A real claude.ai cloud thread has not been tried yet; the tests use the real command and hook, and Claude Code itself with no project on its side.
+
 ### Commands
 
 | Command | What it does |

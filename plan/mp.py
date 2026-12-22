@@ -12,7 +12,7 @@ for stream in (sys.stdout, sys.stderr):  # Hebrew on a Windows console
         stream.reconfigure(encoding="utf-8", errors="replace")
 
 NAMED = {"add", "task", "edit", "settle", "approve", "claim", "next", "touch", "release", "handoff", "status", "done", "start", "today",
-         "restore", "rule", "import"}
+         "restore", "rule", "import", "drop", "report"}
 
 
 def me() -> str:
@@ -27,8 +27,11 @@ def me() -> str:
 
 
 def main() -> int:
-    import plan_db
     argv = sys.argv[1:]
+    if os.environ.get("MASTER_PLAN_URL"):
+        import remote
+        return remote.command(argv, me())
+    import plan_db
     given = any(a == "--by" or a.startswith("--by=") for a in argv)
     if not given and me():
         at = 2 if argv[:1] == ["--cwd"] else 0

@@ -29,6 +29,8 @@ def say(payload: dict) -> int:
 
 def tool(root: Path | None = None) -> str:
     """The command an agent runs, as one shell-safe string; with the project's folder when the session sits in another one."""
+    if os.environ.get("MASTER_PLAN_TOOL_LINE"):  # the door answers a conversation elsewhere, where the command has another path
+        return os.environ["MASTER_PLAN_TOOL_LINE"]
     exe = "python" if os.name == "nt" else "python3"
     return f'{exe} "{HERE / "mp.py"}"' + (f' --cwd "{root}"' if root else "")
 
@@ -310,6 +312,19 @@ def cmd_requests(args, root: Path) -> int:
     return say({"ok": True, "requests": rows, "automated_not_shown": auto})
 
 
+def cmd_report(args, root: Path) -> int:
+    """A message of the owner that an agent found in the project's chat, where no hook runs. It stays open like any other, but it is the
+    agent's copy, so it cannot approve or drop anything until the message itself arrives."""
+    with plan_db.open_db(root) as conn:
+        need_rules(conn)
+        with conn:
+            r = rules.record_request(conn, args.text, "", "reported", args.message)
+            if r:
+                rules.event(conn, r["id"], "report", None, r["state"], args.by, f"found in the project chat: {args.message}")
+        plan_db.render_markdown(conn, root)
+    return say({"ok": True, "new": bool(r), "id": r["id"] if r else None})
+
+
 def cmd_settle(args, root: Path) -> int:
     with plan_db.open_db(root) as conn:
         need_rules(conn)
@@ -547,6 +562,15 @@ def add_commands(sub) -> None:
     p.add_argument("--all", action="store_true")
     p.add_argument("--limit", type=int, default=50)
     p.set_defaults(fn=cmd_requests)
+
+    p = sub.add_parser("report", help="Record a message of the owner found in the project chat; one that is already here is not added twice")
+    p.add_argument("--message", required=True, help="its id, cmsg_...")
+    p.add_argument("--text", required=True, help="word for word")
+    by(p)
+    p.set_defaults(fn=cmd_report)
+
+    import door
+    door.add_command(sub)
 
     p = sub.add_parser("settle", help="Say what became of a message: tasks, an answer, or nothing to do and why")
     p.add_argument("id")

@@ -81,6 +81,11 @@ create table if not exists gate_blocks (
 create trigger if not exists tasks_are_never_deleted before delete on tasks
 when (select value from plan_meta where key = 'rules') = 'on'
 begin select raise(abort, 'tasks are never deleted; drop the task with a reason'); end;
+create trigger if not exists done_needs_proof before update of status on tasks
+when new.status = 'done' and old.status != 'done' and (select value from plan_meta where key = 'rules') = 'on'
+  and coalesce((select value from plan_meta where key = 'rule.proof'), 'on') != 'off'
+  and not exists (select 1 from receipts where task_id = new.id and void_at is null)
+begin select raise(abort, 'a task closes only with what was checked and what came out: use done'); end;
 """
 
 OPEN_STATES = ("open", "in_progress", "blocked")
@@ -163,6 +168,8 @@ def record_request(conn, text: str, session: str, source: str = "typed", key: st
         return None
     digest = hashlib.sha256((key or text).encode()).hexdigest()
     if key and conn.execute("select 1 from requests where text_hash = ?", (digest,)).fetchone():
+        if source == "typed":  # an agent had copied it from the chat; now the message itself is here
+            conn.execute("update requests set source = 'typed', text = ?, session = ? where text_hash = ? and source = 'reported'", (text, session or "", digest))
         return None
     state = "new"
     if source == "automated":
