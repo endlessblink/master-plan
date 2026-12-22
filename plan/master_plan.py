@@ -27,10 +27,10 @@ def say(payload: dict) -> int:
     return 0
 
 
-def tool() -> str:
-    """The command an agent runs, as one shell-safe string."""
+def tool(root: Path | None = None) -> str:
+    """The command an agent runs, as one shell-safe string; with the project's folder when the session sits in another one."""
     exe = "python" if os.name == "nt" else "python3"
-    return f'{exe} "{HERE / "mp.py"}"'
+    return f'{exe} "{HERE / "mp.py"}"' + (f' --cwd "{root}"' if root else "")
 
 
 def config() -> dict:
@@ -102,6 +102,12 @@ def cmd_start(args, root: Path) -> int:
             rules.set_meta(conn, "mode", "db_first")
             rules.set_meta(conn, "rules", "on")
             conn.execute("insert or ignore into plan_meta (key, value) values ('initialized_at', ?)", (rules.now_iso(),))
+            conn.execute("insert or ignore into plan_meta (key, value) values ('rules_since', ?)", (rules.now_iso(),))
+            if args.only and not already:
+                for k in rules.RULES:
+                    rules.set_meta(conn, f"rule.{k}", "on" if k in args.only else "off")
+            if args.how_to_work:
+                rules.set_meta(conn, "how_to_work", args.how_to_work)
         try:
             if src and not already:
                 out["import"] = import_plan(conn, src, args.by or "master-plan")
@@ -420,11 +426,19 @@ def cmd_restore(args, root: Path) -> int:
 def cmd_setup(args, root: Path) -> int:
     f = backup.home() / "config.json"
     c = config()
+    if args.channel:
+        if not args.forget and not is_on(Path(args.root or root)):
+            raise Refused("refused: turn the project on first (`start`), then connect the channel to it")
+        c.setdefault("channels", {}).pop(args.channel, None)
+        if not args.forget:
+            c["channels"][args.channel] = str(Path(args.root or root).resolve())
+        shutil.rmtree(backup.home() / "sessions", ignore_errors=True)
     if args.auto:
         c["auto_start"] = args.auto == "on"
+    if args.auto or args.channel:
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(json.dumps(c, indent=2) + "\n", encoding="utf-8")
-    return say({"ok": True, "auto_start": bool(c.get("auto_start")), "what": "on: every git project without a plan gets one in its first conversation"})
+    return say({"ok": True, "auto_start": bool(c.get("auto_start")), "channels": c.get("channels", {}), "what": "on: every git project without a plan gets one in its first conversation"})
 
 
 def cmd_doctor(args, root: Path) -> int:
@@ -493,6 +507,8 @@ def add_commands(sub) -> None:
 
     p = sub.add_parser("start", help="Turn master-plan on for this project, bringing in the MASTER_PLAN.md that is there")
     p.add_argument("--from", dest="from_file")
+    p.add_argument("--only", nargs="+", choices=tuple(rules.RULES), help="start with only these rules; the rest stay off")
+    p.add_argument("--how-to-work", help="the line agents get about claiming and closing, when another tool does that here")
     p.add_argument("--adopt", action="store_true", help="the project already has a plan-db database (only with the owner's yes)")
     by(p, False)
     p.set_defaults(fn=cmd_start)
@@ -571,6 +587,9 @@ def add_commands(sub) -> None:
 
     p = sub.add_parser("setup", help="Computer-wide setting: start by itself in every git project")
     p.add_argument("--auto", choices=("on", "off"))
+    p.add_argument("--channel", help="a claude.ai project (chan_...) whose sessions work on one project from another folder")
+    p.add_argument("--root", help="that project's folder")
+    p.add_argument("--forget", action="store_true", help="disconnect the channel")
     p.set_defaults(fn=cmd_setup)
 
     p = sub.add_parser("doctor", help="Is it really working here: hooks, database, backup")

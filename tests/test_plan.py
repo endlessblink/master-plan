@@ -146,6 +146,41 @@ class Capture(Case):
         self.hook("UserPromptSubmit", prompt=relay)
         self.assertEqual(self.db("select text from requests where state = 'new'"), [("add dark mode",)])
 
+    def wake(self, chan, mid, text, when="2999-01-01T00:00:00Z"):
+        return (f'<wake reason="mention" current-time="{when}">\n<project id="{chan}" type="project"><thread ts="x"><message trigger="true" from="human" '
+                f'trust="principal" author-id="user_same" id="cmsg_{chan[5:]}{mid}" sent-at="{when}">{text}</message></thread></project></wake>')
+
+    def test_two_messages_of_one_person_are_two_requests(self):
+        for i in (1, 2):
+            self.hook("UserPromptSubmit", prompt=self.wake("chan_AAAA", f"m{i}", f"please do thing number {i}"))
+        self.hook("UserPromptSubmit", prompt='@"/up/a b.jpg" @"/up/c.jpg" ' + self.wake("chan_AAAA", "m3", "what is wrong in this picture"))
+        self.assertEqual([r[0] for r in self.db("select text from requests where state = 'new' order by id")],
+                         ["please do thing number 1", "please do thing number 2", 'what is wrong in this picture\n@"/up/a b.jpg" @"/up/c.jpg"'])
+
+    def test_a_session_in_another_folder_is_matched_by_its_channel(self):
+        other = self.tmp / "many projects"
+        other.mkdir()
+        self.assertEqual(self.hook("UserPromptSubmit", prompt=self.wake("chan_AAAA", "m0", "not connected yet"), cwd=other), {})
+        self.mp("setup", "--channel", "chan_AAAA", "--root", str(self.root))
+        self.assertEqual(self.hook("UserPromptSubmit", me=B, prompt=self.wake("chan_BBBB", "m1", "for another project"), cwd=other), {})
+        self.assertEqual(self.hook("Stop", me=B, cwd=other), {})
+        said = self.hook("UserPromptSubmit", prompt=self.wake("chan_AAAA", "m2", "add a big button"), cwd=other)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Master Plan holds", said)
+        self.assertIn(f'--cwd "{self.root}"', said)
+        self.assertEqual(self.db("select text from requests"), [("add a big button",)])
+        self.assertEqual(self.hook("Stop", cwd=other)["decision"], "block")
+        self.mp("--cwd", str(self.root), "settle", "R-001", "--by", A, "--task", "Big button :: it shows on the page", cwd=other)
+        self.assertEqual(self.hook("Stop", cwd=other), {})
+        relay = '<coordinator-relay><cited id="cmsg_AAAAm3" author="user" at="2999-01-01T00:00:00Z">and a small one</cited><note>go</note></coordinator-relay>'
+        self.hook("UserPromptSubmit", me="claude:session-dddd", prompt=relay, cwd=other)
+        self.assertEqual(self.db("select count(*) from requests"), [(2,)])
+        self.mp("setup", "--channel", "chan_AAAA", "--forget")
+        self.assertEqual(self.hook("UserPromptSubmit", prompt=self.wake("chan_AAAA", "m4", "after it was disconnected"), cwd=other), {})
+
+    def test_quoted_history_is_not_a_new_request(self):
+        self.hook("UserPromptSubmit", prompt=self.wake("chan_AAAA", "m1", "something from last year", "2020-01-01T00:00:00Z"))
+        self.assertEqual(self.db("select count(*) from requests"), [(0,)])
+
     def test_keys_are_not_stored(self):
         self.hook("UserPromptSubmit", prompt="use sk-abcdefghijklmnopqrstuvwxyz123456 for the api")
         self.assertNotIn("sk-abc", self.db("select text from requests")[0][0])
@@ -357,6 +392,14 @@ Why it matters.
         self.assertEqual(self.hook("UserPromptSubmit", prompt="hello there my friend"), {})
         self.mp("start", "--adopt")
         self.assertEqual(self.db("select title from tasks"), [("Old one",)])
+
+    def test_start_with_only_some_rules(self):
+        self.mp("start", "--only", "capture", "stop_gate", "session_start", "backup", "--how-to-work", "Claim with other-tool.")
+        t = self.ready_task()
+        self.mp("claim", t, "--by", A)
+        self.assertEqual(self.hook("Stop"), {})
+        self.mp("done", t, "--by", A, "--why", "closed by the other tool")
+        self.assertIn("Claim with other-tool.", self.hook("SessionStart")["hookSpecificOutput"]["additionalContext"])
 
     def test_plain_plan_db_is_unchanged_without_the_rules(self):
         self.run_mp("init")

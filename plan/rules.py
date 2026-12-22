@@ -17,6 +17,7 @@ from pathlib import Path
 RULES = {
     "capture": "every message the owner types is recorded, word for word",
     "stop_gate": "an agent is stopped before it finishes with something of this conversation left open",
+    "held_note": "an agent that holds a task says where it stands before it finishes, and its hold is kept while it works",
     "session_start": "every conversation opens with what is still open",
     "proof": "a task closes only with what was checked and what came out",
     "approval": "a change the owner can see waits for the owner's own words",
