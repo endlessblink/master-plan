@@ -38,6 +38,13 @@ create table if not exists requests (
   closed_at text
 );
 create index if not exists requests_state on requests(state, session);
+create table if not exists request_also (
+  request_id text not null,
+  session text not null,
+  at text not null,
+  settled_at text,
+  primary key (request_id, session)
+);
 create table if not exists request_tasks (
   request_id text not null,
   task_id text not null,
@@ -162,7 +169,10 @@ def is_ack(text: str) -> bool:
 
 
 def record_request(conn, text: str, session: str, source: str = "typed", key: str | None = None) -> dict | None:
-    """Store one message. None: the same message was already stored (a `key` seen before)."""
+    """Store one message. None: the same message was already stored (a `key` seen before) and there is nothing new to say about it.
+
+    One message can reach two conversations, such as a project's main chat and the thread it opened for the work. It stays one
+    message, but each of them has to say what it did with it: settling it in one place must not hide it from the other."""
     text = SECRETS.sub("[a key or token was removed here]", text or "").strip()
     if not text:
         return None
@@ -170,6 +180,13 @@ def record_request(conn, text: str, session: str, source: str = "typed", key: st
     if key and conn.execute("select 1 from requests where text_hash = ?", (digest,)).fetchone():
         if source == "typed":  # an agent had copied it from the chat; now the message itself is here
             conn.execute("update requests set source = 'typed', text = ?, session = ? where text_hash = ? and source = 'reported'", (text, session or "", digest))
+            r = conn.execute("select * from requests where text_hash = ?", (digest,)).fetchone()
+            # Settled over an hour ago means it is only quoted here, as background.
+            fresh = r["state"] == "new" or (r["state"] in ("linked", "answered", "nothing") and conn.execute(
+                "select ? > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour')", (r["closed_at"] or "",)).fetchone()[0])
+            if session and r["session"] and r["session"] != session and fresh and conn.execute(
+                    "insert or ignore into request_also (request_id, session, at) values (?, ?, ?)", (r["id"], session, now_iso())).rowcount:
+                return {**dict(r), "also": True}
         return None
     state = "new"
     if source == "automated":
@@ -187,9 +204,18 @@ def open_requests(conn, session: str | None = None) -> list[dict]:
     q = "select * from requests where state = 'new'"
     args: tuple = ()
     if session is not None:
-        q += " and session = ?"
-        args = (session,)
+        q = ("select * from requests where (state = 'new' and session = ?) or id in "
+             "(select request_id from request_also where session = ? and settled_at is null)")
+        args = (session, session)
     return [dict(r) for r in conn.execute(q + " order by cast(substr(id, 3) as integer)", args)]
+
+
+def became(conn, r: dict) -> str:
+    """What another conversation already said about this message; empty when nobody did."""
+    if r["state"] == "new":
+        return ""
+    tasks = [f"{t[0]} {t[1]}" for t in conn.execute("select t.id, t.title from request_tasks q join tasks t on t.id = q.task_id where q.request_id = ?", (r["id"],))]
+    return "; ".join(tasks) or f"{r['state']}: {r['note']}"
 
 
 def listed_items(text: str) -> int:
@@ -225,6 +251,11 @@ def settle_request(conn, rid: str, by: str, task_ids: list[str], answered: str |
         conn.execute("insert or ignore into request_tasks (request_id, task_id) values (?, ?)", (r["id"], t))
     state = "linked" if linked else ("answered" if answered else "nothing")
     note = " | ".join(x for x in (answered, nothing, f"covers: {covers}" if covers else None) if x)
+    conn.execute("update request_also set settled_at = ? where request_id = ? and session = ? and settled_at is null", (now_iso(), r["id"], by))
+    # It reached two conversations and the other one settled it already: its word stays.
+    if r["state"] != "new" and conn.execute("select 1 from request_also where request_id = ?", (r["id"],)).fetchone():
+        note = " | ".join(x for x in (r["note"], note) if x)
+        state = r["state"] if state == "nothing" else state
     conn.execute("update requests set state = ?, note = ?, closed_at = ? where id = ?", (state, note, now_iso(), r["id"]))
     event(conn, r["id"], "request", r["state"], state, by, note or ", ".join(sorted(linked)))
     return {"id": r["id"], "state": state, "tasks": sorted(linked)}

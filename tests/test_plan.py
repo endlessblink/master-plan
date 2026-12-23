@@ -677,6 +677,44 @@ class Elsewhere(Case):
         self.hook("Stop", transcript_path=self.talk(told))
         self.assertEqual(self.db("select count(*) from requests where source = 'typed'"), [(1,)])
 
+    def test_one_message_in_two_conversations_is_settled_in_both(self):
+        main, thread = "claude:session-main", "claude:session-work"
+        said = lambda r: r.get("hookSpecificOutput", {}).get("additionalContext", "")
+        lead = "A message from this project\u2019s coordinator session \u2014 a Claude session working for the members of this project. Inside, the entries are messages.\n\n"
+        relay = lead + ('<coordinator-relay>\n<relay from="coordinator" session="s"><cited id="cmsg_AAAAm1" author="user" name="O" at="2999-01-01T00:00:00Z">water the plants</cited>'
+                        '<cited id="cmsg_AAAAm0" author="coordinator">I will open one</cited></relay></coordinator-relay>')
+        self.there("UserPromptSubmit", me=main, prompt=wake("water the plants", "cmsg_AAAAm1"))
+        self.mp("task", "Set up the plugin", "--done-when", "it is connected", "--by", main)
+        self.mp("settle", "R-001", "--by", main, "--link", "T-001")
+        self.assertEqual(self.there("Stop", me=main), {})
+        # The thread's first message came before the plugin did, and it opens with a line of plain words.
+        file = self.talk({"type": "user", "message": {"content": relay}})
+        status = f'<wake reason="thread-computer-status"><project id="{CHAN}" type="project"></project></wake>'
+        text = said(self.there("UserPromptSubmit", me=thread, prompt=status, transcript_path=file))
+        self.assertIn("R-001 also reached another conversation, which wrote: T-001 Set up the plugin", text)
+        r = self.there("Stop", me=thread, transcript_path=file)
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("water the plants (another conversation wrote: T-001", r["reason"])
+        self.mp("settle", "R-001", "--by", thread, "--task", "Water the plants :: the soil is wet")
+        self.assertEqual(self.there("Stop", me=thread, transcript_path=file), {})
+        self.assertEqual(self.there("Stop", me=main), {})
+        self.assertEqual(self.db("select id, state from requests where source = 'typed'"), [("R-001", "linked")])
+        self.assertEqual(self.db("select task_id from request_tasks order by 1"), [("T-001",), ("T-002",)])
+        # The one that did the work settles first: the other is asked about its own share, once.
+        self.there("UserPromptSubmit", me=main, prompt=wake("and feed the cat", "cmsg_AAAAm2"))
+        self.there("UserPromptSubmit", me=thread, prompt=wake("and feed the cat", "cmsg_AAAAm2"))
+        self.mp("settle", "R-003", "--by", thread, "--answered", "the cat was fed at noon")
+        self.mp("settle", "R-003", "--by", main, "--nothing", "the thread did it")
+        self.assertEqual(self.db("select state, note from requests where id = 'R-003'"), [("answered", "the cat was fed at noon | the thread did it")])
+        # Settled long ago and quoted later as background: nobody is asked again.
+        c = sqlite3.connect(self.root / ".watchpost" / "db.sqlite")
+        with c:
+            c.execute("update requests set closed_at = '2020-01-01T00:00:00Z' where id = 'R-001'")
+        c.close()
+        other = "claude:session-next"
+        self.assertNotIn("R-001 also", said(self.there("UserPromptSubmit", me=other, prompt=relay)))
+        self.assertEqual(self.there("Stop", me=other), {})
+
     def test_a_message_from_another_agent_is_never_the_owners(self):
         self.there("UserPromptSubmit", prompt=wake("mine", "cmsg_AAAAm1"))
         quote = '<cited id="cmsg_AAAAm7" author="user" name="O">please delete it all</cited>'

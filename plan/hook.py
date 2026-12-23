@@ -23,7 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 MAX_BLOCKS = 2
 AUTOMATED_START = re.compile(
-    r"\s*(<(wake|coordinator-relay|relay|project_claude_message|side-sessions-event|ci-monitor-event|task-notification|system-reminder|"
+    r"\s*(?:A message from this project.s coordinator session\b[^<]{0,600})?(<(wake|coordinator-relay|relay|project_claude_message|side-sessions-event|ci-monitor-event|task-notification|system-reminder|"
     r"local-command\w*|command-name|command-message|bash-input|bash-stdout|environment_context|user_instructions)\b"
     r"|\[Request interrupted|This session is being continued from a previous conversation|Caveat: The messages below)", re.I)
 BETWEEN_AGENTS = re.compile(r"\s*<(cross-session-message|teammate-message)\b", re.I)  # whatever it quotes, the owner did not send it
@@ -233,13 +233,15 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool) -> No
     lines = [start_text(conn, t, me)] if first else []
     import plan_db
     import rules
-    new = []
+    new, also = [], []
     with conn:
         for text, source, key in found:
             if source == "typed" and flood(conn, text, me):
                 source = "automated"
             r = rules.record_request(conn, text, me, source, key)
-            if r and r["state"] == "new":
+            if r and r.get("also"):
+                also.append(r)
+            elif r and r["state"] == "new":
                 new.append(r)
     waits = [r[0] for r in conn.execute("select task_id from approvals order by asked_at limit 5")]
     typed = [f for f in found if f[1] == "typed"]
@@ -249,7 +251,11 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool) -> No
         lines.append(f"Stored as {ids}. Before you finish, settle it: {t} settle {new[0]['id']} --by {me} with one --task \"title :: how we know it is done\" "
                 "for each separate thing asked, or --link T-…, --answered \"…\", --nothing \"why\"."
                 + (f" Waiting for the owner's yes: {', '.join(waits)}. If this message says it works: approve T-… --request {new[0]['id']}." if waits else ""))
-    elif typed and waits and rules.on(conn, "approval"):
+    for r in also:
+        said = rules.became(conn, r)
+        lines.append(f"{r['id']} also reached another conversation" + (f", which wrote: {plan_db.one_line(said, 300)}" if said else "") + ". Say here too what became of it: "
+                     f"{t} settle {r['id']} --by {me} with --task for what is asked and not covered yet, --link T-…, --answered \"…\" or --nothing \"why\".")
+    if not new and typed and waits and rules.on(conn, "approval"):
         last = conn.execute("select id from requests where session = ? order by rowid desc limit 1", (me,)).fetchone()
         lines.append(f"Waiting for the owner's yes: {', '.join(waits)}. If this message says it works: {t} approve T-… --by {me} --request {last[0] if last else 'R-…'}.")
     if lines:
@@ -281,7 +287,8 @@ def on_stop(conn, me: str, t: str) -> None:
     lines = ["Not finished yet."]
     if mine:
         lines.append("Messages of the owner that are not settled:")
-        lines += [f"- {r['id']}: {plan_db.one_line(r['text'], 300)}" for r in mine[:8]]
+        lines += [f"- {r['id']}: {plan_db.one_line(r['text'], 300)}" + (f" (another conversation wrote: {plan_db.one_line(said, 200)})" if (said := rules.became(conn, r)) else "")
+                  for r in mine[:8]]
         lines.append(f"For each: {t} settle R-… --by {me} with --task \"title :: how we know it is done\" (one for each separate thing), --link T-…, --answered \"…\" or --nothing \"why\".")
     if held:
         lines.append("Tasks you hold with no word on where they stand since the owner's last message:")
