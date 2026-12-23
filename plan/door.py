@@ -2,6 +2,8 @@
 """The door: lets conversations that run elsewhere use the one task database on this computer. Standard library only.
 
   master-plan door --new-key <name> --channel chan_...   make a key for the listed projects (printed once, stored as a hash)
+  master-plan door --key-link <name> [--channel chan_...]  a page address that makes the key and shows it once, to whoever presses its
+                                                         button within a day; an older key of that name stops at that moment
   master-plan door --remove-key <name>
   master-plan door --port <n>                            listen on this computer only; put https (a tunnel or a proxy) in front
 
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import html
 import json
 import os
 import re
@@ -34,6 +37,13 @@ EVENTS = {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"}
 LIMIT = 1_000_000
 WRONG, WITHIN, SHUT_OUT = 20, 600, 900  # so many wrong keys in so many seconds, and the address waits this long
 LOG_LIMIT = 5_000_000
+LINK_HOURS = 24
+PAGE = {
+    "he": ("rtl", "מפתח לרשימת המשימות", "המפתח יוצג פעם אחת בלבד. כדאי לפתוח קודם את הטופס שאליו מדביקים אותו, ורק אז ללחוץ.", "להציג את המפתח",
+           "זה המפתח. מעתיקים אותו ומדביקים בטופס:", "להעתיק", "הועתק", "הקישור הזה כבר לא פעיל. אם המפתח לא הוצג אצלך, מבקשים קישור חדש."),
+    "en": ("ltr", "Key for the task list", "The key is shown once only. Open the form you will paste it into first, then press.", "Show the key",
+           "This is the key. Copy it into the form:", "Copy", "Copied", "This link no longer works. If you did not see the key, ask for a new link."),
+}
 
 
 class Guard:
@@ -58,7 +68,7 @@ class Guard:
                 del self.wrong[who]
 
 
-GUARD, LOG_LOCK = Guard(), threading.Lock()
+GUARD, LOG_LOCK, LINKS = Guard(), threading.Lock(), threading.Lock()
 
 
 def log(**row) -> None:
@@ -74,6 +84,22 @@ def log(**row) -> None:
 
 def digest(key: str) -> str:
     return hashlib.sha256(key.encode()).hexdigest()
+
+
+def save(c: dict) -> None:
+    import backup
+    f = backup.home() / "config.json"
+    part = f.with_name(f"config.{secrets.token_hex(4)}.part")
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
+        out.write(json.dumps(c, indent=2) + "\n")
+    part.replace(f)
+
+
+def new_key(c: dict, name: str, channels: list) -> str:
+    key = "mp_" + secrets.token_urlsafe(32)
+    c.setdefault("keys", {})[name] = {"sha256": digest(key), "channels": channels}
+    return key
 
 
 def key_for(auth: str) -> tuple | None:
@@ -153,7 +179,7 @@ class Door(BaseHTTPRequestHandler):
         pass
 
     def answer(self, code: int, body: dict) -> None:
-        log(**{"from": self.who(), "key": self.key, "do": f"{self.command} {self.path[:40]}", **self.what, "answer": code})
+        log(**{"from": self.who(), "key": self.key, "do": f"{self.command} {'/key/' if self.path.startswith('/key/') else self.path[:40]}", **self.what, "answer": code})
         data = json.dumps(body, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -166,6 +192,47 @@ class Door(BaseHTTPRequestHandler):
     def who(self) -> str:
         """The caller's address: the last one written by the tunnel or proxy in front, which is the only thing that can reach this port."""
         return self.headers.get("X-Forwarded-For", "").split(",")[-1].strip()[:60] or self.client_address[0]
+
+    def key_page(self) -> None:
+        """The one page: makes a key and shows it once. Its address is as secret as a key until the button is pressed, and worth nothing after."""
+        import master_plan
+        self.key, self.what, w = None, {}, PAGE["he" if "he" in self.headers.get("Accept-Language", "he") else "en"]
+        if self.headers.get("X-Forwarded-Proto", "https").split(",")[-1].strip().lower() != "https":
+            return self.answer(403, {"error": "https only"})
+        if GUARD.shut(self.who()):
+            return self.answer(429, {"error": "wait"})
+        token, key = digest(self.path[len("/key/"):]), None
+        with LINKS:
+            c = master_plan.config()
+            link = (c.get("links") or {}).get(token)
+            if link and link["until"] < time.time():
+                link = None
+            if link and self.command == "POST":
+                del c["links"][token]
+                key = new_key(c, link["name"], link["channels"])
+                save(c)
+        if not link:
+            GUARD.miss(self.who())
+            code, body = 404, f"<p>{w[7]}</p>"
+        elif not key:
+            code, body = 200, f'<p>{w[2]}</p><form method="post"><button>{w[3]}</button></form>'
+        else:
+            self.key = link["name"]
+            code, body = 200, (f'<p><label for="k">{w[4]}</label></p><textarea id="k" readonly dir="ltr" rows="3">{html.escape(key)}</textarea>'
+                               f"<p><button onclick=\"navigator.clipboard.writeText(document.getElementById('k').value);this.textContent='{w[6]}'\">{w[5]}</button></p>")
+        log(**{"from": self.who(), "key": self.key, "do": f"{self.command} /key/", "what": "key shown" if key else "key page", "answer": code})
+        data = (f'<!doctype html><html dir="{w[0]}"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="robots" content="noindex"><title>{w[1]}</title>'
+                "<style>body{font:18px/1.6 system-ui;max-width:32rem;margin:2rem auto;padding:0 1rem;color:#111;background:#fff}h1{font-size:1.4rem}"
+                "button{font:inherit;padding:.8rem 1.4rem}textarea{width:100%;box-sizing:border-box;font:16px monospace}</style>"
+                f"<h1>{w[1]}</h1>{body}</html>").encode()
+        self.send_response(code)
+        for k, v in (("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(data))), ("Cache-Control", "no-store"), ("Referrer-Policy", "no-referrer"),
+                     ("X-Frame-Options", "DENY"), ("Connection", "close")):
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+        self.close_connection = True
 
     def allowed(self) -> list | None:
         """The projects this request may touch; None when it was already refused."""
@@ -189,9 +256,16 @@ class Door(BaseHTTPRequestHandler):
         if self.allowed() is not None:
             self.answer(405, {"error": "no"})
 
-    do_GET = do_HEAD = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = refuse
+    do_PUT = do_PATCH = do_DELETE = do_OPTIONS = refuse
+
+    def do_GET(self):
+        self.key_page() if self.path.startswith("/key/") else self.refuse()
+
+    do_HEAD = do_GET
 
     def do_POST(self):
+        if self.path.startswith("/key/"):
+            return self.key_page()
         allowed = self.allowed()
         if allowed is None:
             return
@@ -220,24 +294,26 @@ class Door(BaseHTTPRequestHandler):
 
 
 def cmd_door(args, root: Path) -> int:
-    import backup
     import master_plan
     from rules import Refused
     c = master_plan.config()
-    if args.new_key or args.remove_key:
+    if args.new_key or args.remove_key or args.key_link:
         keys = c.setdefault("keys", {})
         if args.remove_key and not keys.pop(args.remove_key, None):
             raise Refused(f"refused: there is no key named {args.remove_key}")
         out = {"ok": True}
-        if args.new_key:
-            missing = [x for x in args.channel if x not in (c.get("channels") or {})]
-            if not args.channel or missing:
+        if args.new_key or args.key_link:
+            channels = args.channel or (keys.get(args.key_link) or {}).get("channels") or []
+            if not channels or [x for x in channels if x not in (c.get("channels") or {})]:
                 raise Refused("refused: name the claude.ai projects this key opens (--channel chan_...), each connected with `setup --channel` first")
-            key = "mp_" + secrets.token_urlsafe(32)
-            keys[args.new_key] = {"sha256": digest(key), "channels": args.channel}
-            out["key"] = key
-        f = backup.home() / "config.json"
-        f.write_text(json.dumps(c, indent=2) + "\n", encoding="utf-8")
+            if args.new_key:
+                out["key"] = new_key(c, args.new_key, channels)
+            else:
+                token = secrets.token_urlsafe(32)
+                live = {t: k for t, k in (c.get("links") or {}).items() if k["until"] > time.time() and k["name"] != args.key_link}
+                c["links"] = {**live, digest(token): {"name": args.key_link, "channels": channels, "until": int(time.time()) + LINK_HOURS * 3600}}
+                out["page"] = f"/key/{token}"
+        save(c)
         print(json.dumps({**out, "keys": {k: v["channels"] for k, v in keys.items()}}))
         return 0
     if not args.port:
@@ -253,6 +329,7 @@ def add_command(sub) -> None:
     p = sub.add_parser("door", help="Let conversations that run elsewhere (claude.ai cloud threads) use this computer's tasks")
     p.add_argument("--port", type=int)
     p.add_argument("--new-key", metavar="NAME")
+    p.add_argument("--key-link", metavar="NAME", help="a page that makes this key and shows it once, for pasting from a phone")
     p.add_argument("--remove-key", metavar="NAME")
     p.add_argument("--channel", action="append", default=[], help="a claude.ai project the key opens (repeat)")
     p.set_defaults(fn=cmd_door)

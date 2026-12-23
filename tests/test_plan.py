@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -605,6 +607,27 @@ class Elsewhere(Case):
         for bad in (["restore", "--why", "x"], ["rule", "proof", "off"], ["start"], ["--cwd", "/", "today"], ["door", "--port", "1"]):
             self.no(*bad, says="from here you can use", env=self.far, cwd=self.away)
 
+    def test_a_key_is_replaced_from_a_page_that_shows_it_once(self):
+        page = self.mp("door", "--key-link", "cloud")["page"]
+        def go(method, path=page, proto="https"):
+            r = urllib.request.Request(self.url + path, data=b"" if method == "POST" else None, method=method, headers={"X-Forwarded-Proto": proto})
+            try:
+                with urllib.request.urlopen(r, timeout=20) as got:
+                    return got.status, got.read().decode()
+            except urllib.error.HTTPError as e:
+                return e.code, e.read().decode()
+        self.assertEqual(go("POST", proto="http")[0], 403)
+        self.assertEqual((go("GET")[0], go("GET")[0]), (200, 200))  # a preview or a look uses nothing up
+        self.there("UserPromptSubmit", prompt=wake("with the old key"))
+        code, body = go("POST")
+        new = re.search(r"mp_[\w-]{40,}", body).group()
+        self.assertEqual((code, go("POST")[0], go("GET")[0], go("GET", "/key/")[0]), (200, 404, 404, 404))
+        self.no("today", says="", env=self.far, cwd=self.away)
+        self.assertEqual(self.mp("requests", env={**self.far, "MASTER_PLAN_KEY": new}, cwd=self.away)["requests"][0]["text"], "with the old key")
+        saved = (self.tmp / "home" / "door.log").read_text() + (self.tmp / "home" / "config.json").read_text()
+        self.assertNotIn(new, saved)
+        self.assertNotIn(page.rsplit("/", 1)[-1], saved)
+
     def test_a_key_opens_only_its_own_project_even_for_a_known_conversation(self):
         other = self.tmp / "other"
         other.mkdir()
@@ -619,8 +642,6 @@ class Elsewhere(Case):
         self.no("today", says="key was refused", env=self.far, cwd=self.away)
 
     def ask(self, method="POST", path="/run", key=None, came_from="203.0.113.5", proto="https", **body):
-        import urllib.error
-        import urllib.request
         head = {"X-Forwarded-For": came_from, "X-Forwarded-Proto": proto, **({"Authorization": f"Bearer {key}"} if key else {})}
         req = urllib.request.Request(self.url + path, json.dumps(body).encode() if method == "POST" else None, head, method=method)
         try:

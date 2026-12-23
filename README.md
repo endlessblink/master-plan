@@ -68,6 +68,8 @@ became of it, and sees what the other wrote. Settling it in one place does not h
 
 The door answers nothing without a key. Twenty wrong keys from one address within ten minutes shut that address out for a quarter of an
 hour. Every request is written to `door.log` beside the settings, without the words. `door --remove-key` closes a key at once.
+`door --key-link <name>` prints the address of a page that makes a new key and shows it once, so a key can be replaced from a phone
+without passing through a chat; the old key stops when the new one is shown.
 
 When the door does not answer, the message is kept in the thread and sent again at every step, and the agent has to tell the owner once at most, at the end of the turn in which the connection dropped. When it is back, only the agent hears what was stored late.
 A real claude.ai cloud thread has not been tried yet; the tests use the real command and hook, and Claude Code itself with no project on its side.
