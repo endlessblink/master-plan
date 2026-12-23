@@ -618,10 +618,10 @@ class Elsewhere(Case):
         self.mp("door", "--remove-key", "cloud")
         self.no("today", says="key was refused", env=self.far, cwd=self.away)
 
-    def ask(self, method="POST", path="/run", key=None, came_from="203.0.113.5", **body):
+    def ask(self, method="POST", path="/run", key=None, came_from="203.0.113.5", proto="https", **body):
         import urllib.error
         import urllib.request
-        head = {"X-Forwarded-For": came_from, **({"Authorization": f"Bearer {key}"} if key else {})}
+        head = {"X-Forwarded-For": came_from, "X-Forwarded-Proto": proto, **({"Authorization": f"Bearer {key}"} if key else {})}
         req = urllib.request.Request(self.url + path, json.dumps(body).encode() if method == "POST" else None, head, method=method)
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
@@ -635,6 +635,7 @@ class Elsewhere(Case):
             for path in ("/", "/run", "/hook", "/../../etc/passwd", "/config.json"):
                 self.assertEqual(self.ask(method, path), (401, '{"error": "no"}'), (method, path))
         self.assertEqual(self.ask("GET", "/run", self.key)[0], 405)
+        self.assertEqual(self.ask(key=self.key, proto="http", argv=["today"], session=A)[0], 403)
         self.assertEqual(self.ask("POST", "/config.json", self.key, x=1)[0], 404)
         self.assertEqual([self.ask(key="mp_guess")[0] for _ in range(21)], [401] * 20 + [429])
         self.assertEqual(self.ask(key=self.key)[0], 429)

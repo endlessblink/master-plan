@@ -170,6 +170,9 @@ class Door(BaseHTTPRequestHandler):
     def allowed(self) -> list | None:
         """The projects this request may touch; None when it was already refused."""
         self.key, self.what, auth = None, {}, self.headers.get("Authorization", "")
+        if self.headers.get("X-Forwarded-Proto", "https").split(",")[-1].strip().lower() != "https":
+            self.answer(403, {"error": "https only"})  # the key would travel in the open
+            return None
         if GUARD.shut(self.who()):
             self.answer(429, {"error": "wait"})
             return None
