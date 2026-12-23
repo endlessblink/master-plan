@@ -26,6 +26,7 @@ AUTOMATED_START = re.compile(
     r"\s*(<(wake|coordinator-relay|relay|project_claude_message|side-sessions-event|ci-monitor-event|task-notification|system-reminder|"
     r"local-command\w*|command-name|command-message|bash-input|bash-stdout|environment_context|user_instructions)\b"
     r"|\[Request interrupted|This session is being continued from a previous conversation|Caveat: The messages below)", re.I)
+BETWEEN_AGENTS = re.compile(r"\s*<(cross-session-message|teammate-message)\b", re.I)  # whatever it quotes, the owner did not send it
 UPLOADS = re.compile(r"(?:\s*@\"[^\"\n]+\")*\s*")
 CHANNEL = re.compile(r"<project\b[^>]*(?<![\w-])id=\"(chan_\w+)\"")
 THREAD = re.compile(r"\s*<project_claude_message\b[^>]*(?<![\w-])thread_id=\"cmsg_(\w+)\"")
@@ -73,7 +74,12 @@ def messages(p: dict, since: str = "") -> list:
 
 
 def sort_out(p: dict, text: str, since: str = "") -> list:
-    """Who wrote it, by its form alone: the owner's own words, or a program's and another agent's."""
+    """Who wrote it, by its form alone: the owner's own words, or a program's and another agent's.
+
+    Away from the computer every message of the owner comes in the project's own envelope, with who wrote it. So there a form that
+    is not known is never taken for his, which a list of known forms alone cannot promise."""
+    if BETWEEN_AGENTS.match(text):
+        return [(text, "automated", None)]
     files = UPLOADS.match(text).group(0)
     if AUTOMATED_START.match(text[len(files):]):
         found, old = [], False
@@ -85,6 +91,8 @@ def sort_out(p: dict, text: str, since: str = "") -> list:
                 body = html.unescape(body.strip()) + (f"\n{files.strip()}" if files.strip() else "")
                 found.append((body, "typed", attr(attrs, "id") or body))
         return found or ([] if old else [(text, "automated", None)])
+    if os.environ.get("MASTER_PLAN_URL") or os.environ.get("MASTER_PLAN_ONLY_CHANNELS"):
+        return [(text, "automated", None)]
     return [(re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.S), "typed", p.get("delivery"))]
 
 
