@@ -86,17 +86,46 @@ def cmd_start(args, root: Path) -> int:
         with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=15)) as c:
             try:
                 n = c.execute("select count(*) from tasks").fetchone()[0]
+                other = [r[0] for r in c.execute("select distinct status from tasks") if r[0] not in plan_db.VALID_STATUSES]
             except sqlite3.OperationalError:
-                n = 0
+                n, other = 0, []
         if n and not args.adopt:
             raise Refused(f"refused: this project already has a task database with {n} tasks (Watchpost or plan-db). Moving it is a step "
                           "of its own, with a backup and the owner's yes; then add --adopt.")
+        if other:
+            raise Refused(f"refused: tasks here have the status {', '.join(sorted(other))}, which this version does not list as open work, so they "
+                          "would drop out of sight. Nothing was changed.")
     src = Path(args.from_file) if args.from_file else next((root / x for x in ("MASTER_PLAN.md", "docs/MASTER_PLAN.md") if (root / x).exists()), None)
     if src and not src.is_absolute():
         src = root / src
     if args.from_file and not (src and src.exists()):
         raise Refused(f"refused: {src} does not exist")
     out: dict = {"ok": True, "root": str(root)}
+    plan, was = root / "MASTER_PLAN.md", None
+    plan_was = plan.read_bytes() if plan.exists() else None
+    if db.exists():
+        was = sqlite3.connect(":memory:")
+        with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=15)) as c:
+            c.backup(was)
+    try:
+        start_in(args, root, src, out)
+    except Exception:  # all or nothing: a start that failed leaves the project as it was
+        if was:
+            with closing(sqlite3.connect(db, timeout=15)) as c:
+                was.backup(c)
+        if plan_was is not None:
+            plan.write_bytes(plan_was)
+        raise
+    finally:
+        if was:
+            was.close()
+    if src and src != plan:
+        out["old_plan_file"] = f"{src} is no longer read; tell the owner, so nobody edits a stale copy"
+    out["plan"] = str(plan)
+    return say(out)
+
+
+def start_in(args, root: Path, src: Path | None, out: dict) -> None:
     with plan_db.open_db(root) as conn:
         already = rules.rules_on(conn)
         rules.ensure(conn)
@@ -121,10 +150,6 @@ def cmd_start(args, root: Path) -> int:
         out["outside_git"] = keep_out_of_git(root)
         plan_db.render_markdown(conn, root)
         out["tasks"] = conn.execute("select count(*) from tasks").fetchone()[0]
-    if src and src != root / "MASTER_PLAN.md":
-        out["old_plan_file"] = f"{src} is no longer read; tell the owner, so nobody edits a stale copy"
-    out["plan"] = str(root / "MASTER_PLAN.md")
-    return say(out)
 
 
 def import_plan(conn: sqlite3.Connection, src: Path, by: str, dry: bool = False) -> dict:

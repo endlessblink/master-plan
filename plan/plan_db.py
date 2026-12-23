@@ -677,6 +677,8 @@ def render_markdown(conn: sqlite3.Connection, root: Path) -> Path:
     holders = {}
     for r in conn.execute("select task_id from leases where holder is not null"):
         l = lease_of(conn, r["task_id"])
+        if not l["holder"]:  # its status was changed by another tool, so nobody holds it any more
+            continue
         holders[r["task_id"]] = f"{l['holder']} ({'lease ran out' if l['state'] == 'expired' else str(int(l['seconds_left'] // 60)) + ' min left'})"
 
     by_status = {s: [r for r in rows if r["status"] == s] for s in VALID_STATUSES}

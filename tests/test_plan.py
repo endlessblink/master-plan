@@ -393,6 +393,37 @@ Why it matters.
         self.mp("start", "--adopt")
         self.assertEqual(self.db("select title from tasks"), [("Old one",)])
 
+    def sql(self, q, *a):
+        c = sqlite3.connect(self.root / ".watchpost" / "db.sqlite")
+        with c:
+            c.execute(q, a)
+        c.close()
+
+    def test_a_task_that_is_held_but_no_longer_in_progress_does_not_stop_the_plan_file(self):
+        self.mp("start")
+        t = self.ready_task()
+        self.mp("claim", t, "--by", A)
+        self.sql("update tasks set status = 'blocked' where id = ?", t)
+        self.mp("task", "Another", "--done-when", "it is seen", "--by", A)
+        self.assertIn("Another", self.plan())
+
+    def test_a_start_that_fails_or_is_refused_leaves_everything_as_it_was(self):
+        self.run_mp("init")
+        t = json.loads(self.run_mp("add", "Old one", "--by", A).stdout)["id"]
+        (self.root / "MASTER_PLAN.md").write_text(self.PLAN_FILE, encoding="utf-8")
+        state = lambda: (self.db("select id, title, status from tasks"), self.db("select value from plan_meta where key = 'mode'"), self.plan())
+        before = state()
+        last = self.root / ".watchpost" / "last-render.md"
+        last.unlink(missing_ok=True)
+        last.mkdir()  # the plan file cannot be written out after the import
+        self.assertNotEqual(self.run_mp("start", "--adopt", "--by", A).returncode, 0)
+        self.assertEqual(state(), before)
+        last.rmdir()
+        self.sql("update tasks set status = 'planned' where id = ?", t)
+        before = state()
+        self.no("start", "--adopt", says="drop out of sight")
+        self.assertEqual(state(), before)
+
     def test_start_with_only_some_rules(self):
         self.mp("start", "--only", "capture", "stop_gate", "session_start", "backup", "--how-to-work", "Claim with other-tool.")
         t = self.ready_task()
