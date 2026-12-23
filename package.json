@@ -16,9 +16,9 @@
     "master-plan": "./scripts/master-plan"
   },
   "scripts": {
-    "test": "node --test tests/master-plan-*.test.mjs && python3 -m unittest tests/test_plan.py",
+    "test": "node --test tests/master-plan-*.test.mjs && python3 -m unittest tests/test_plan.py tests/test_shared.py",
     "board": "node ./board/door.mjs",
-    "test:plan": "python3 -m unittest tests/test_plan.py"
+    "test:plan": "python3 -m unittest tests/test_plan.py tests/test_shared.py"
   },
   "keywords": [
     "master-plan",

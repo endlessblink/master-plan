@@ -171,7 +171,9 @@ def hook(p: dict, tool: str) -> None:
 
 def command(argv: list, me: str) -> int:
     try:
-        r = post("/run", {"argv": argv, "session": me})
+        import master_plan
+        import shared
+        r = post("/run", {"argv": argv, "session": me, "commits": shared.seen_commits(argv, Path.cwd()), "tasks": master_plan.seen_tasks(argv, Path.cwd()) if argv[:1] == ["settle"] else ""})
     except Unreachable as e:
         print(f"refused: {e}. Nothing was changed; try again, and tell the owner if it stays this way.", file=sys.stderr)
         return 4

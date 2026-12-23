@@ -42,6 +42,83 @@ def config() -> dict:
         return {}
 
 
+# ---------- messages only: the project keeps its tasks where they are ----------
+
+MESSAGE_COMMANDS = {"settle", "requests", "today", "report", "conflict"}
+OWN_LIST = ("MASTER_PLAN.md", "docs/MASTER_PLAN.md")
+
+
+def store(root: Path) -> Path:
+    """Where this project's list is kept: the project itself, or, when only messages are recorded, a folder of its own outside it."""
+    return Path((config().get("messages") or {}).get(str(root), root))
+
+
+def messages_only(root: Path) -> bool:
+    db = root / ".watchpost" / "db.sqlite"
+    if not db.exists():
+        return False
+    try:
+        with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=5)) as c:
+            return rules.meta(c, "messages_only") == "on"
+    except sqlite3.Error:
+        return False
+
+
+def own_task(project: Path, tid: str) -> str | None:
+    """The line of this task in the project's own list (its plan file, or the task database another tool keeps there). Only read."""
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*[-.]?[A-Za-z0-9.-]*\d[A-Za-z0-9.-]*", tid):
+        return None
+    for name in OWN_LIST:
+        try:
+            text = (project / name).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        m = re.search(rf"(?m)^.*(?<![\w.-]){re.escape(tid)}(?![\w-]|\.\d).*$", text)
+        if m:
+            return plan_db.one_line(m.group().strip(" |#*-"), 160)
+    db = project / ".watchpost" / "db.sqlite"
+    if db.exists() and db.parent.parent != store(project):
+        try:
+            with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=5)) as c:
+                r = c.execute("select id, title from tasks where id = ?", (tid,)).fetchone()
+                return plan_db.one_line(f"{r[0]} {r[1]}") if r else None
+        except sqlite3.Error:
+            return None
+    return None
+
+
+def seen_tasks(argv: list, project: Path) -> str:
+    """The tasks a `settle --link` names, as they stand in the project's own list. The server does not have that list, so this is read here."""
+    ids = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--link"] + [a.split("=", 1)[1] for a in argv if a.startswith("--link=")]
+    found = {x: line for x in ids if (line := own_task(project, x))}
+    return json.dumps(found, ensure_ascii=False) if found else ""
+
+
+def start_messages(root: Path) -> Path:
+    """Record and settle the owner's messages; the project's folder is not written at all."""
+    if store(root) != root:
+        raise Refused("refused: messages are recorded for this project already")
+    if is_on(root):
+        raise Refused("refused: this project's tasks are on master-plan already, and its messages with them")
+    place = backup.home() / "messages" / backup.folder(root).name
+    place.mkdir(parents=True, exist_ok=True)
+    with plan_db.open_db(place) as conn:
+        rules.ensure(conn)
+        with conn:
+            for k, v in (("mode", "db_first"), ("rules", "on"), ("messages_only", "on"), ("how_to_work",
+                         "Work and tasks: exactly as this project already does, in its own list; nothing about that changed. Here you only say what became of each message.")):
+                rules.set_meta(conn, k, v)
+            conn.execute("insert or ignore into plan_meta (key, value) values ('rules_since', ?)", (rules.now_iso(),))
+            for k in rules.RULES:
+                rules.set_meta(conn, f"rule.{k}", "on" if k in ("capture", "stop_gate", "session_start", "backup") else "off")
+        plan_db.render_markdown(conn, place)
+    c = config()
+    c.setdefault("messages", {})[str(root)] = str(place)
+    import door
+    door.save(c)
+    return place
+
+
 # ---------- turning a project on ----------
 
 def git(root: Path, *args: str) -> str | None:
@@ -67,6 +144,7 @@ def keep_out_of_git(root: Path) -> bool:
 
 
 def is_on(root: Path) -> bool:
+    root = store(root)
     db = root / ".watchpost" / "db.sqlite"
     if not db.exists():
         return (backup.folder(root) / "latest.sqlite").exists()
@@ -78,6 +156,9 @@ def is_on(root: Path) -> bool:
 
 
 def cmd_start(args, root: Path) -> int:
+    if args.messages_only:
+        start_messages(root)
+        return say({"ok": True, "root": str(root), "messages_only": True, "back": "setup --messages off"})
     db = root / ".watchpost" / "db.sqlite"
     if git(root, "ls-files", "--error-unmatch", "MASTER_PLAN.md") is not None:
         raise Refused("refused: MASTER_PLAN.md is committed in this project's git, and this version keeps tasks outside git. "
@@ -356,8 +437,17 @@ def cmd_settle(args, root: Path) -> int:
         r = rules.request(conn, args.id)
         with conn:
             ids = []
+            own = rules.meta(conn, "messages_only") == "on"
+            if own and args.task:
+                raise Refused("refused: this project keeps its tasks in its own list. Write the task there as usual, then settle with --link <its id>")
+            lines = []
             for x in args.link:
-                if not conn.execute("select 1 from tasks where id = ?", (x,)).fetchone():
+                if own:
+                    line = json.loads(os.environ.get("MASTER_PLAN_SEEN_TASKS") or "{}").get(x)
+                    if not line:
+                        raise Refused(f"refused: {x} is not in this project's own list")
+                    lines.append(line)
+                elif not conn.execute("select 1 from tasks where id = ?", (x,)).fetchone():
                     raise Refused(f"refused: {x} does not exist")
                 ids.append(x)
             for spec in args.task:
@@ -365,7 +455,7 @@ def cmd_settle(args, root: Path) -> int:
                 if not rules.says_something(done):
                     raise Refused(f"refused: write the task as \"title :: how we know it is done\"; \"{title.strip()}\" has no done line")
                 ids.append(create_task(conn, title, args.by, f"from {r['id']}", done_when=done.strip(), priority=args.priority))
-            out = rules.settle_request(conn, r["id"], args.by, ids, args.answered, args.nothing, args.covers)
+            out = rules.settle_request(conn, r["id"], args.by, ids, args.answered, args.nothing, args.covers, "; ".join(lines))
         plan_db.render_markdown(conn, root)
     return say({"ok": True, **out})
 
@@ -376,6 +466,12 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
     """What a new conversation has to know, most urgent first. Short: the full list is in MASTER_PLAN.md."""
     out = []
     line = plan_db.one_line
+    import shared
+    clashes = shared.open_conflicts(conn)
+    if clashes:
+        out.append(f"Changes made without connection that were NOT applied, because someone else changed the same thing ({len(clashes)}). Decide each: "
+                   "`conflict C-… --apply` or `--drop`, with --why:")
+        out += [f"- {shared.conflict_line(c, 200)}" for c in clashes[:limit]]
     reqs = rules.open_requests(conn)
     if reqs:
         out.append(f"Messages from the owner that nobody settled ({len(reqs)}), handle these first:")
@@ -475,7 +571,14 @@ def cmd_setup(args, root: Path) -> int:
         shutil.rmtree(backup.home() / "sessions", ignore_errors=True)
     if args.auto:
         c["auto_start"] = args.auto == "on"
-    if args.auto or args.channel:
+    if args.messages:
+        here = Path(args.root or root).resolve()
+        import shared
+        if store(here) != here and shared.link(store(here)):
+            raise Refused("refused: these messages are on the server; `unshare` first")
+        if not (c.get("messages") or {}).pop(str(here), None):
+            raise Refused("refused: this project does not record messages only")
+    if args.auto or args.channel or args.messages:
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(json.dumps(c, indent=2) + "\n", encoding="utf-8")
     return say({"ok": True, "auto_start": bool(c.get("auto_start")), "channels": c.get("channels", {}), "what": "on: every git project without a plan gets one in its first conversation"})
@@ -548,6 +651,7 @@ def add_commands(sub) -> None:
     p = sub.add_parser("start", help="Turn master-plan on for this project, bringing in the MASTER_PLAN.md that is there")
     p.add_argument("--from", dest="from_file")
     p.add_argument("--only", nargs="+", choices=tuple(rules.RULES), help="start with only these rules; the rest stay off")
+    p.add_argument("--messages-only", action="store_true", help="only record and settle the owner's messages; the project keeps its tasks where they are and is not written")
     p.add_argument("--how-to-work", help="the line agents get about claiming and closing, when another tool does that here")
     p.add_argument("--adopt", action="store_true", help="the project already has a plan-db database (only with the owner's yes)")
     by(p, False)
@@ -595,7 +699,9 @@ def add_commands(sub) -> None:
     p.set_defaults(fn=cmd_report)
 
     import door
+    import shared
     door.add_command(sub)
+    shared.add_commands(sub)
 
     p = sub.add_parser("settle", help="Say what became of a message: tasks, an answer, or nothing to do and why")
     p.add_argument("id")
@@ -639,6 +745,7 @@ def add_commands(sub) -> None:
     p.add_argument("--channel", help="a claude.ai project (chan_...) whose sessions work on one project from another folder")
     p.add_argument("--root", help="that project's folder")
     p.add_argument("--forget", action="store_true", help="disconnect the channel")
+    p.add_argument("--messages", choices=("off",), help="stop recording messages for a project that was started with --messages-only; what was recorded is kept")
     p.set_defaults(fn=cmd_setup)
 
     p = sub.add_parser("doctor", help="Is it really working here: hooks, database, backup")

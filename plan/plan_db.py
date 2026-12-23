@@ -115,6 +115,8 @@ create table if not exists plan_events (
 
 
 def now_iso() -> str:
+    if os.environ.get("MASTER_PLAN_AT"):
+        return os.environ["MASTER_PLAN_AT"]
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -175,6 +177,7 @@ def open_db(root: Path):
             migrate_claims(conn)
             if rules.rules_on(conn):
                 rules.ensure(conn)
+                shared.on_open(conn, root)
         if back:
             with conn:
                 rules.event(conn, "-", "restore", None, None, "master-plan", f"database was missing; {back['tasks']} tasks from {back['from']}")
@@ -199,6 +202,8 @@ def is_db_first(conn: sqlite3.Connection) -> bool:
 
 
 def next_id(conn: sqlite3.Connection, prefix: str = "T") -> str:
+    if os.environ.get("MASTER_PLAN_OFFLINE"):
+        return shared.temp_id(prefix)
     nums = []
     for r in conn.execute("select id from tasks"):
         m = re.match(rf"^{re.escape(prefix)}-(\d+)$", str(r["id"]))
@@ -1728,6 +1733,10 @@ def main(argv: list[str] | None = None) -> int:
                 canonical_snapshot(canonical)  # Fail before creating a lease store on unreadable authority.
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         return refuse({}, str(error), 2)
+    if args.cmd in ("task", "add", "edit", "approve", "claim", "next", "touch", "release", "handoff", "status", "done", "drop", "import", "init", "start") \
+            and master_plan.messages_only(root):
+        return refuse({}, "refused: only messages are recorded for this project. Its tasks are in its own list; work there as usual. "
+                          f"From here: {', '.join(sorted(master_plan.MESSAGE_COMMANDS))}", 2)
     if getattr(args, "token", "") is None and getattr(args, "id", None):
         args.token = master_plan.saved_token(root, args.by, args.id)
     if args.cmd in WRITE_COMMANDS and plan_file_owns_tasks(root):
@@ -1747,7 +1756,7 @@ def main(argv: list[str] | None = None) -> int:
 # Writes that a project whose plan file is the source would undo on Watchpost's next sync (14.12.2026: two tasks lost).
 # Since 15.12.2026 claims, leases and statuses work in markdown mode too (the lease in the database, the status in the
 # plan file); only adding a task must go through the plan file.
-WRITE_COMMANDS = {"add", "task", "edit", "settle", "approve"}
+WRITE_COMMANDS = {"add", "task", "edit", "settle", "approve", "conflict"}
 
 
 def plan_file_owns_tasks(root: Path) -> bool:
@@ -1768,3 +1777,4 @@ def plan_file_owns_tasks(root: Path) -> bool:
 
 
 import master_plan  # noqa: E402  (its commands use this module)
+import shared  # noqa: E402

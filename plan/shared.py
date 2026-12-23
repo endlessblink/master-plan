@@ -1,0 +1,865 @@
+"""One project, one list on the server, and a whole copy of it on this computer, so that work goes on when the server cannot be reached.
+
+The server's database is the one that counts. Every write is an operation with a number of its own:
+  connected      it runs on the server, and the copy here is replaced by what the server has now
+  not connected  the same command runs on the copy here, and the operation waits in line (the outbox, inside the same database file)
+  connected again  the line is sent in order, each operation once: the server remembers the numbers it has seen
+
+An operation carries what this computer had last seen. When someone else changed that task or message since, it is not applied: it
+becomes a conflict (C-1) that stays open until someone decides, with `conflict C-1 --apply` or `--drop`, and what came after it on the
+same task waits with it. An id made without connection is temporary (T-9010001); it keeps working after the server gave the real one.
+
+  share --name <n> --url https://... --admin "ssh <host> <admin command>"   connect this project (one step; undone if anything differs)
+  unshare        take the list back to this computer only
+  sync [--all]   send what waits and fetch what is new
+  host <n>       (on the server) take in a project from standard input
+"""
+from __future__ import annotations
+
+import base64
+import contextlib
+import gzip
+import hashlib
+import io
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from contextlib import closing
+from pathlib import Path
+
+import backup
+
+READS = {"today", "requests", "show", "list"}
+HERE_ONLY = {"setup", "door", "doctor", "backup", "check-file", "share", "unshare", "sync", "host"}
+CHECKED = {"edit", "done", "drop", "approve", "settle"}  # the rest is guarded by the lease itself
+CHANGES = ("status", "edit", "approve", "take", "handoff", "release", "override", "unheld", "request")
+TEMP_ID = re.compile(r"\b[TR]-9\d{6,}\b")
+NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,40}")
+QUIET = 20  # seconds without a new try after the server did not answer, so that offline work is not slow
+BATCH, KEEP_OUT = 40, 20_000
+WORK = 4  # seconds the server works on one request; the rest of a long line goes with the next one
+
+SCHEMA = """
+create table if not exists replicas (name text primary key, n integer not null);
+create table if not exists ops (
+  id text primary key, replica text not null, session text not null, what text not null, at text not null,
+  state text not null, code integer, out text not null default '', err text not null default ''
+);
+create table if not exists op_events (event_id integer primary key, op_id text not null);
+create table if not exists op_made (seq integer primary key autoincrement, op_id text not null, id text not null);
+create table if not exists aliases (old text primary key, new text not null);
+create table if not exists conflicts (
+  id integer primary key autoincrement, op_id text not null, replica text not null, session text not null, op text not null,
+  names text not null, why text not null, at text not null, state text not null default 'open', decided text not null default ''
+);
+"""
+OUTBOX = """
+create table if not exists outbox (seq integer primary key autoincrement, op_id text not null unique, op text not null, state text not null);
+"""
+GUARD = "".join(f"""
+create trigger if not exists only_master_plan_{t}_{w} before {w} on {t} when master_plan_here() = 0
+begin select raise(abort, 'this list is a copy of the one on the server; use the master-plan command'); end;
+""" for t, w in (("tasks", "insert"), ("tasks", "update"), ("tasks", "delete"), ("plan_events", "insert")))
+
+
+class Unreachable(Exception):
+    pass
+
+
+# ---------- which projects are shared ----------
+
+def link(root: Path) -> dict | None:
+    """How this project reaches the server; None for a project that lives only here."""
+    import master_plan
+    return (master_plan.config().get("shared") or {}).get(str(root))
+
+
+def state_file(root: Path) -> Path:
+    return backup.home() / "replicas" / f"{backup.folder(root).name}.json"
+
+
+def state(root: Path) -> dict:
+    try:
+        return json.loads(state_file(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def set_state(root: Path, **new) -> dict:
+    f = state_file(root)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    s = {**state(root), **new}
+    part = f.with_name(f"{f.name}.{os.getpid()}.{threading.get_ident()}.part")
+    part.write_text(json.dumps(s), encoding="utf-8")
+    part.replace(f)
+    return s
+
+
+def temp_id(prefix: str) -> str:
+    """An id nobody else can give: this computer's number and a counter that never goes back."""
+    f = Path(os.environ["MASTER_PLAN_OFFLINE"])
+    s = json.loads(f.read_text(encoding="utf-8"))
+    s["seq"] = s.get("seq", 0) + 1
+    f.write_text(json.dumps(s), encoding="utf-8")
+    return f"{prefix}-9{s['n']:02d}{s['seq']:04d}"
+
+
+def on_open(conn, root: Path) -> None:
+    """Called for every opened database: what one operation writes is marked with its number, in the same transaction."""
+    op = os.environ.get("MASTER_PLAN_OP")
+    if op:
+        op = re.sub(r"[^A-Za-z0-9-]", "", op)
+        conn.executescript(f"""
+create temp trigger mark_event after insert on main.plan_events begin insert into op_events (event_id, op_id) values (new.id, '{op}'); end;
+create temp trigger mark_task after insert on main.tasks begin insert into op_made (op_id, id) values ('{op}', new.id); end;
+create temp trigger mark_request after insert on main.requests begin insert into op_made (op_id, id) values ('{op}', new.id); end;
+""")
+    if link(root) and not os.environ.get("MASTER_PLAN_ROOT"):
+        conn.create_function("master_plan_here", 0, lambda: 1)
+        conn.executescript(OUTBOX + GUARD)
+
+
+# ---------- this computer ----------
+
+@contextlib.contextmanager
+def one_at_a_time(root: Path, wait: float):
+    """Operations of this project leave this computer one after the other."""
+    f = state_file(root).with_suffix(".lock")
+    f.parent.mkdir(parents=True, exist_ok=True)
+    end = time.monotonic() + wait
+    with f.open("a+") as lf:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    lf.seek(0)
+                    msvcrt.locking(lf.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > end:
+                    raise Unreachable("another conversation here is still busy with the list") from None
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                lf.seek(0)
+                msvcrt.locking(lf.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lf, fcntl.LOCK_UN)
+
+
+def post(l: dict, body: dict, timeout: float) -> dict:
+    import remote
+    import urllib.error
+    import urllib.request
+    head = {"Content-Type": "application/json", "User-Agent": "master-plan", "Authorization": f"Bearer {l['key']}"}
+    try:
+        req = urllib.request.Request(l["url"].rstrip("/") + "/sync", json.dumps(body, ensure_ascii=False).encode(), head)
+        with urllib.request.build_opener(remote.NoRedirect).open(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        raise Unreachable("the key was refused" if e.code in (401, 403) else f"the task server answered {e.code}") from None
+    except (OSError, ValueError) as e:
+        raise Unreachable(f"no answer from the task server ({type(e).__name__})") from None
+
+
+def new_op(kind: str, session: str, **more) -> dict:
+    import rules
+    return {"id": uuid.uuid4().hex, "kind": kind, "session": session, "at": rules.now_iso(), **more}
+
+
+def waiting(root: Path) -> list[dict]:
+    """What stands in line, oldest first. An operation that was cut off in the middle: a message is always sent, a command only when
+    it took effect here, because whoever gave it got no answer."""
+    import hook as h
+    import plan_db
+    with plan_db.open_db(root) as conn:
+        h.drain(conn, root)  # a message that was saved aside, because the list was busy
+        with conn:
+            for r in conn.execute("select seq, op_id, op from outbox where state = 'started'").fetchall():
+                took = conn.execute("select 1 from op_events where op_id = ? union select 1 from op_made where op_id = ?", (r["op_id"],) * 2).fetchone()
+                if json.loads(r["op"])["kind"] == "command" and not took:
+                    conn.execute("delete from outbox where seq = ?", (r["seq"],))
+            conn.execute("update outbox set state = 'waits'")
+        out = []
+        for r in conn.execute("select op_id, op from outbox order by seq"):
+            made = [x[0] for x in conn.execute("select id from op_made where op_id = ? order by seq", (r["op_id"],))]
+            out.append({**json.loads(r["op"]), "late": True, "made": made})
+    return out
+
+
+def exchange(root: Path, l: dict, ops: list[dict], timeout: float = 40, always: bool = False) -> list[dict]:
+    """Send what waits and then `ops`; bring the copy here up to date. Returns the answers to `ops`. Raises Unreachable."""
+    import plan_db
+    s = state(root)
+    if not always and s.get("quiet_until", 0) > time.time():
+        raise Unreachable(s.get("why") or "no answer from the task server")
+    end, answers = time.monotonic() + timeout, []
+    try:
+        for _ in range(3):  # a line changed by hand in MASTER_PLAN.md shows up while the new state is written, and goes right after
+            line = waiting(root)
+            todo = line + ops
+            while True:
+                if not always and time.monotonic() > end:
+                    raise Unreachable(f"the changes that waited are still on their way ({len(todo)} left)")
+                part = todo[:BATCH]
+                got = post(l, {"project": l["project"], "replica": l["replica"], "ops": part, "have": s.get("rev", ""), "more": len(todo) > len(part)},
+                           timeout if always else max(2.0, end - time.monotonic()))
+                todo = todo[len(got["results"]):]
+                answers += [r for r in got["results"] if r["id"] in {o["id"] for o in ops}]
+                with plan_db.open_db(root) as conn:
+                    with conn:
+                        conn.executemany("delete from outbox where op_id = ?", [(r["id"],) for r in got["results"]])
+                if not todo:
+                    break
+            ops = []
+            if got.get("db"):
+                take(root, base64.b64decode(got["db"]), got)
+            s = set_state(root, n=got["n"], quiet_until=0, why="")
+            with plan_db.open_db(root) as conn:
+                if not conn.execute("select 1 from outbox").fetchone():
+                    break
+        return answers
+    except Unreachable as e:
+        set_state(root, quiet_until=time.time() + QUIET, why=str(e))
+        raise
+
+
+def take(root: Path, packed: bytes, got: dict) -> None:
+    """The server's state replaces the copy here, unless something new was written here meanwhile; then it comes with the next exchange."""
+    import plan_db
+    data = gzip.decompress(packed)
+    if hashlib.sha256(data).hexdigest() != got["rev"]:
+        raise Unreachable("the answer of the task server was damaged on the way")
+    with tempfile.TemporaryDirectory(prefix="master-plan-") as d:
+        f = Path(d) / "new.sqlite"
+        f.write_bytes(data)
+        backup.count(f)  # a whole, readable task database, or it raises
+        with plan_db.open_db(root) as conn, closing(sqlite3.connect(f)) as new:
+            if conn.execute("select 1 from outbox").fetchone():
+                return
+            new.backup(conn)
+            base = conn.execute("select coalesce(max(id), 0) from plan_events").fetchone()[0]
+            set_state(root, rev=got["rev"], base=base)
+        with plan_db.open_db(root) as conn:
+            plan_db.render_markdown(conn, root)
+
+
+def queue(conn, op: dict, how: str = "waits") -> None:
+    conn.execute("insert or ignore into outbox (op_id, op, state) values (?, ?, ?)", (op["id"], json.dumps(op, ensure_ascii=False), how))
+
+
+def queue_request(conn, root: Path, r: dict, session: str, source: str, key: str | None) -> None:
+    """A message that was written into the copy here outside an operation (a hand edit, a message saved aside): it has to reach the server."""
+    if link(root) and not os.environ.get("MASTER_PLAN_ROOT"):
+        op = new_op("request", session, text=r["text"], source=source, key=key)
+        queue(conn, op)
+        conn.execute("insert into op_made (op_id, id) values (?, ?)", (op["id"], r["id"]))
+
+
+@contextlib.contextmanager
+def locally(root: Path, op: dict):
+    """Run something on the copy here as the operation `op`, which then waits in line. Yields a dict: set keep=False when it was refused."""
+    import plan_db
+    s = state(root)
+    if not s.get("n"):
+        raise Unreachable("this computer never reached the task server for this project")
+    op = {**op, "base": s.get("base", 0)}
+    with plan_db.open_db(root) as conn:
+        with conn:
+            queue(conn, op, "started")
+    was = {k: os.environ.get(k) for k in ("MASTER_PLAN_OP", "MASTER_PLAN_OFFLINE", "MASTER_PLAN_AT")}
+    os.environ.update(MASTER_PLAN_OP=op["id"], MASTER_PLAN_AT=op["at"], MASTER_PLAN_OFFLINE=str(state_file(root)))
+    out = {"keep": True, "op": op}
+    try:
+        yield out
+    except BaseException:
+        out["keep"] = op["kind"] != "command"
+        raise
+    finally:
+        for k, v in was.items():
+            os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
+        with plan_db.open_db(root) as conn:
+            with conn:
+                if out["keep"]:
+                    conn.execute("update outbox set state = 'waits', op = ? where op_id = ?", (json.dumps(out["op"], ensure_ascii=False), op["id"]))
+                else:
+                    conn.execute("delete from outbox where op_id = ?", (op["id"],))
+
+
+def names_of(conn, argv: list) -> list:
+    """The same words with the real ids in place of temporary ones."""
+    def real(m):
+        r = conn.execute("select new from aliases where old = ?", (m.group(),)).fetchone()
+        return r[0] if r else m.group()
+    return [TEMP_ID.sub(real, a) for a in argv]
+
+
+def spoken_for(argv: list) -> tuple[list, str]:
+    """The command without who says it and without a lease token, and the name that was given. Tokens differ between here and the server;
+    each side keeps its own."""
+    rest, by, i = [], "", 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--by", "--b", "--token"):
+            by = argv[i + 1] if a != "--token" and i + 1 < len(argv) else by
+            i += 2
+            continue
+        if a.startswith(("--by=", "--b=")):
+            by = a.split("=", 1)[1]
+        elif not a.startswith("--token="):
+            rest.append(a)
+        i += 1
+    return rest, by
+
+
+def seen_commits(argv: list, where: Path) -> list:
+    """The full names of the commits in the command that exist in the code here. The server has no code, so this is checked where the code is."""
+    import rules
+    given = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--commit"] + [a.split("=", 1)[1] for a in argv if a.startswith("--commit=")]
+    return [full for g in given if (full := rules.full_commit(where, g))]
+
+
+def count_waiting(root: Path) -> int:
+    import plan_db
+    with plan_db.open_db(root) as conn:
+        return conn.execute("select count(*) from outbox").fetchone()[0]
+
+
+def run_here(argv: list, root: Path, by: str) -> tuple[int, str]:
+    import mp
+    import plan_db
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = plan_db.main(["--cwd", str(root), *argv, *(["--by", by] if by and argv[0] in mp.NAMED else [])])
+    return code, out.getvalue()
+
+
+def command(argv: list, root: Path, l: dict, me: str) -> int:
+    """One command of an agent on this computer, for a project whose list is on the server."""
+    import door
+    import plan_db
+    name = argv[0] if argv else ""
+    if name in HERE_ONLY or name.startswith("-") or not name:
+        return plan_db.main(["--cwd", str(root), *argv])
+    if name not in door.COMMANDS:
+        print(f"refused: this project's list is on the server; from here you can use: {', '.join(sorted(door.COMMANDS))}", file=sys.stderr)
+        return 2
+    argv, given = spoken_for(argv)
+    by = given or me
+    try:
+        with one_at_a_time(root, 60):
+            if name in READS:
+                try:
+                    exchange(root, l, [], timeout=8)
+                except Unreachable as e:
+                    print(f"master-plan: {e}; this is the copy on this computer, {count_waiting(root)} change(s) wait here", file=sys.stderr)
+                with plan_db.open_db(root) as conn:
+                    argv = names_of(conn, argv)
+                code, out = run_here(argv, root, by)
+                sys.stdout.write(out)
+                return code
+            op = new_op("command", by, argv=argv, commits=seen_commits(argv, root), tasks=os.environ.get("MASTER_PLAN_SEEN_TASKS", ""))
+            why = ""
+            try:
+                r = exchange(root, l, [op])[0]
+                sys.stdout.write(r["out"])
+                sys.stderr.write(r["err"])
+                return r["code"]
+            except Unreachable as e:
+                why = str(e)
+            with plan_db.open_db(root) as conn:
+                here = names_of(conn, argv)
+            with locally(root, op) as ran:
+                code, out = run_here(here, root, by)
+                ran["keep"] = code == 0
+                if code == 0 and name == "next":  # the same task there, not whichever is first by then
+                    ran["op"] = {**ran["op"], "argv": ["claim", json.loads(out)["id"], "--why", "next free task, taken without connection"]}
+            sys.stdout.write(out)
+            if code == 0:
+                print(f"master-plan: {why}. Done on the copy here; {count_waiting(root)} change(s) wait and go to the server by themselves."
+                      + (" Taking a task is certain only after that: someone may have taken it there first." if name in ("claim", "next") else ""), file=sys.stderr)
+            return code
+    except Unreachable as e:
+        print(f"refused: {e}. Nothing was changed; try again.", file=sys.stderr)
+        return 4
+
+
+def hook(p: dict, root: Path, l: dict, tool: str, first: bool, run) -> None:
+    """One hook event for a shared project: answered by the server, or from the copy here (`run`), and then a message waits in line."""
+    import hook as h
+    import remote
+    event, me = p.get("hook_event_name"), h.agent_of(p)
+    p.setdefault("delivery", uuid.uuid4().hex)
+    log = backup.home() / "sent" / f"{re.sub(r'[^A-Za-z0-9._-]', '_', me)}.jsonl"
+    known = {x["id"] for x in remote.read(log)}
+    automated = h.is_automated_run(p)
+    missed = [] if automated or event not in ("UserPromptSubmit", "Stop") else [(i, t) for i, t in h.from_the_conversation(p) if i not in known]
+    sent = {k: p[k] for k in ("hook_event_name", "session_id", "prompt", "user_prompt", "agent_id", "delivery", "source", "turn_id", "stop_hook_active") if k in p}
+    op = new_op("hook", me, event={**sent, "first": first, "missed": list(dict.fromkeys(t for _, t in missed)), "codex": me.startswith("codex:")}, tool=tool, automated=automated)
+    p["missed"] = op["event"]["missed"]
+    with one_at_a_time(root, 9):
+        try:
+            r = exchange(root, l, [op], timeout=8)[0]
+            if r["code"] == 0:
+                sys.stdout.write(r["out"])
+            else:
+                raise Unreachable("the task server could not store the message")
+        except Unreachable:
+            if event == "UserPromptSubmit":
+                with locally(root, op):
+                    run()
+            else:
+                was = os.environ.get("MASTER_PLAN_OFFLINE")
+                os.environ["MASTER_PLAN_OFFLINE"] = str(state_file(root))
+                try:
+                    run()
+                finally:
+                    os.environ.pop("MASTER_PLAN_OFFLINE") if was is None else None
+        if missed:
+            remote.keep(log, [{"id": i} for i in known | {i for i, _ in missed}])
+
+
+# ---------- the server ----------
+
+LOCKS: dict = {}
+LOCKS_LOCK = threading.Lock()
+
+
+def packed(root: Path) -> bytes:
+    with tempfile.TemporaryDirectory(prefix="master-plan-") as d:
+        f = Path(d) / "copy.sqlite"
+        with closing(sqlite3.connect(f"{(root / '.watchpost' / 'db.sqlite').as_uri()}?mode=ro", uri=True, timeout=15)) as c, closing(sqlite3.connect(f)) as out:
+            c.backup(out)
+            out.execute("pragma journal_mode=delete")
+        return f.read_bytes()
+
+
+def do_sync(p: dict, root: Path) -> dict:
+    """The operations of one computer, in order, each once; then the state, when that computer does not have it yet."""
+    import plan_db
+    replica, ops = str(p.get("replica") or ""), p.get("ops")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{4,80}", replica) or not isinstance(ops, list) or len(ops) > BATCH + 1:
+        raise ValueError("sync")
+    with LOCKS_LOCK:
+        lock = LOCKS.setdefault(str(root), threading.Lock())
+    with lock:
+        with plan_db.open_db(root) as conn:
+            with conn:
+                conn.execute("insert or ignore into replicas (name, n) values (?, (select coalesce(max(n), 0) + 1 from replicas))", (replica,))
+                conn.execute("update ops set out = '', err = '' where at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-7 days') and out || err != ''")
+            n = conn.execute("select n from replicas where name = ?", (replica,)).fetchone()[0]
+        end, results = time.monotonic() + WORK, []
+        for op in ops:
+            if results and time.monotonic() > end:
+                break
+            results.append(apply(root, replica, op))
+        if p.get("more") or len(results) < len(ops):
+            return {"results": results, "n": n}
+        data = packed(root)
+    rev = hashlib.sha256(data).hexdigest()
+    return {"results": results, "n": n, "rev": rev, **({} if rev == p.get("have") else {"db": base64.b64encode(gzip.compress(data, 5)).decode()})}
+
+
+def clash(conn, replica: str, op: dict, argv: list, names: list) -> str:
+    """Why an operation that waited cannot simply be applied now; empty when it can."""
+    for c in conn.execute("select id, names from conflicts where replica = ? and state = 'open' order by id", (replica,)):
+        if set(json.loads(c["names"])) & set(names):
+            return f"it follows C-{c['id']}, which is not decided"
+    if argv[0] not in CHECKED or len(argv) < 2:
+        return ""
+    e = conn.execute(f"select e.agent, e.action, e.reason, e.at from plan_events e left join op_events m on m.event_id = e.id left join ops o on o.id = m.op_id "
+                     f"where e.task_id = ? and e.id > ? and e.action in ({','.join('?' * len(CHANGES))}) and coalesce(o.replica, '') != ? order by e.id desc limit 1",
+                     (argv[1].upper(), int(op.get("base") or 0), *CHANGES, replica)).fetchone()
+    return f"{e['agent']} changed {argv[1]} at {e['at']} ({e['action']}: {(e['reason'] or '')[:300]}), after this computer lost the connection" if e else ""
+
+
+def apply(root: Path, replica: str, op: dict) -> dict:
+    import door
+    import plan_db
+    import rules
+    oid, kind, session = str(op.get("id") or ""), op.get("kind"), str(op.get("session") or "")[:140]
+    if not re.fullmatch(r"[a-f0-9]{32}", oid):
+        raise ValueError("op")
+    made = [x for x in op.get("made") or [] if isinstance(x, str) and TEMP_ID.fullmatch(x)]
+    late, at = bool(op.get("late")), min(str(op.get("at") or rules.now_iso())[:20], rules.now_iso())
+    argv = [str(a) for a in op.get("argv") or []]
+    if kind == "command" and (not argv or argv[0] not in door.COMMANDS):
+        return {"id": oid, "code": 2, "out": "", "err": "refused: not a command for here\n"}
+
+    def finish(conn, code: int, out: str, err: str) -> dict:
+        conn.execute("update ops set state = 'done', code = ?, out = ?, err = ? where id = ?", (code, out[:KEEP_OUT], err[:KEEP_OUT], oid))
+        return {"id": oid, "code": code, "out": out, "err": err}
+
+    def pair(conn) -> None:
+        real = [r[0] for r in conn.execute("select id from op_made where op_id = ? order by seq", (oid,))]
+        conn.executemany("insert or ignore into aliases (old, new) values (?, ?)", list(zip(made, real)))
+
+    def conflict(conn, why: str) -> dict:
+        names = sorted(set(re.findall(r"\b[TR]-\d+\b", " ".join(argv[1:2]).upper())) | set(made))
+        conn.execute("insert into conflicts (op_id, replica, session, op, names, why, at) values (?, ?, ?, ?, ?, ?, ?)",
+                     (oid, replica, session, json.dumps({"argv": argv, "commits": op.get("commits") or [], "made": made, "tasks": str(op.get("tasks") or "")[:20000]}, ensure_ascii=False), json.dumps(names), why, at))
+        return finish(conn, 9, "", f"not applied: {why}\n")
+
+    with plan_db.open_db(root) as conn:
+        with conn:
+            had = conn.execute("select * from ops where id = ?", (oid,)).fetchone()
+            argv = names_of(conn, argv)
+            if had:
+                pair(conn)
+                if had["state"] == "done":
+                    return {"id": oid, "code": had["code"], "out": had["out"], "err": had["err"]}
+                if conn.execute("select 1 from op_events where op_id = ? union select 1 from op_made where op_id = ?", (oid, oid)).fetchone():
+                    return finish(conn, 0, "", "this was applied before the server stopped in the middle; look at the task to be sure\n")
+            else:
+                conn.execute("insert into ops (id, replica, session, what, at, state) values (?, ?, ?, ?, ?, 'started')", (oid, replica, session, argv[0] if argv else kind, at))
+            if late and kind == "command":
+                why = clash(conn, replica, op, argv, argv[1:2] + made)
+                if why:
+                    return conflict(conn, why)
+    env = {"MASTER_PLAN_OP": oid, "MASTER_PLAN_AT": at, "MASTER_PLAN_ROOT": str(root)}
+    if kind == "command":
+        r = door.child("mp.py", ["--cwd", str(root), *argv], "", {**env, "MASTER_PLAN_BY": session, "MASTER_PLAN_SEEN_COMMITS": seen(op), "MASTER_PLAN_SEEN_TASKS": str(op.get("tasks") or "")[:20000]})
+    elif kind == "hook" and isinstance(op.get("event"), dict) and op["event"].get("hook_event_name") in door.EVENTS:
+        event = {**op["event"], "cwd": str(root)}
+        event.pop("transcript_path", None)
+        r = door.child("hook.py", [], json.dumps(event, ensure_ascii=False), {**env, "MASTER_PLAN_TOOL_LINE": str(op.get("tool") or "")[:400],
+                                                                             **({"MASTER_PLAN_CAPTURE": "off"} if op.get("automated") else {})})
+        if r.stderr.strip():
+            print(f"hook: {r.stderr.strip()[:300]}", file=sys.stderr, flush=True)
+            if event["hook_event_name"] == "UserPromptSubmit":
+                r.returncode = 1
+    elif kind == "request":
+        r = door.child("mp.py", ["--cwd", str(root), "take-message"], json.dumps({k: op.get(k) for k in ("text", "source", "key")}, ensure_ascii=False), {**env, "MASTER_PLAN_BY": session})
+    else:
+        raise ValueError("op")
+    with plan_db.open_db(root) as conn:
+        with conn:
+            if r.returncode == 0:
+                pair(conn)
+            elif late and kind == "command":
+                return conflict(conn, " ".join((r.stderr or r.stdout).split())[:600] or "the server refused it")
+            elif kind != "command":  # not stored: the other side keeps it and sends it again
+                conn.execute("delete from ops where id = ?", (oid,))
+                return {"id": oid, "code": 1, "out": "", "err": ""}
+            return finish(conn, r.returncode, r.stdout, r.stderr)
+
+
+def seen(op: dict) -> str:
+    return ",".join(c for c in op.get("commits") or [] if isinstance(c, str) and re.fullmatch(r"[a-f0-9]{40,64}", c))
+
+
+# ---------- conflicts ----------
+
+def open_conflicts(conn, session: str | None = None) -> list[dict]:
+    try:
+        rows = conn.execute("select * from conflicts where state = 'open'" + (" and session = ?" if session is not None else "") + " order by id",
+                            (session,) if session is not None else ()).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [{**dict(r), "id": f"C-{r['id']}", "op": json.loads(r["op"])} for r in rows]
+
+
+def conflict_line(c: dict, n: int = 400) -> str:
+    said = " ".join(shlex.quote(a) for a in c["op"]["argv"])
+    return f"{c['id']}: {said[:n]} ({c['session']}, {c['at'][:16]}). Not applied: {c['why'][:n]}"
+
+
+def cmd_conflict(args, root: Path) -> int:
+    import plan_db
+    import rules
+    with plan_db.open_db(root) as conn:
+        all_open = open_conflicts(conn)
+        if not args.id:
+            print("\n".join(conflict_line(c) for c in all_open) or "No conflicts.")
+            return 0
+        c = next((c for c in all_open if c["id"] == args.id.upper()), None)
+        if not c:
+            raise rules.Refused(f"refused: there is no open conflict {args.id}")
+        if args.apply == args.drop or not rules.says_something(args.why):
+            raise rules.Refused("refused: say --apply (do it now, on top of what is there) or --drop (leave what is there), with a real --why")
+        first = next(x for x in all_open if x["replica"] == c["replica"] and set(json.loads(x["names"])) & set(json.loads(c["names"])))
+        if args.apply and first["id"] != c["id"]:
+            raise rules.Refused(f"refused: {first['id']} came before it on the same task; decide that one first")
+        argv = names_of(conn, c["op"]["argv"])
+        before = conn.execute("select coalesce(max(seq), 0) from op_made").fetchone()[0]
+    out = ""
+    if args.apply:
+        os.environ.update(MASTER_PLAN_SEEN_COMMITS=seen(c["op"]), MASTER_PLAN_SEEN_TASKS=c["op"].get("tasks") or "")
+        code, out = run_here(argv, root, c["session"])
+        if code:
+            return code
+    with plan_db.open_db(root) as conn:
+        with conn:
+            if args.apply:
+                real = [r[0] for r in conn.execute("select id from op_made where seq > ? and op_id = ? order by seq", (before, os.environ.get("MASTER_PLAN_OP", "")))]
+                conn.executemany("insert or ignore into aliases (old, new) values (?, ?)", list(zip(c["op"].get("made") or [], real)))
+            conn.execute("update conflicts set state = ?, decided = ? where id = ?", ("applied" if args.apply else "dropped", f"{args.by}: {args.why}", int(c["id"][2:])))
+            rules.event(conn, (json.loads(c["names"]) or ["-"])[0], "conflict", None, None, args.by, f"{c['id']} {'applied' if args.apply else 'dropped'}: {args.why}")
+        plan_db.render_markdown(conn, root)
+    print(json.dumps({"ok": True, "id": c["id"], "decided": "applied" if args.apply else "dropped", "answer": out.strip()[:2000]}, ensure_ascii=False))
+    return 0
+
+
+def cmd_take_message(args, root: Path) -> int:
+    import plan_db
+    import rules
+    p = json.loads(sys.stdin.read())
+    with plan_db.open_db(root) as conn:
+        with conn:
+            r = rules.record_request(conn, str(p["text"]), os.environ.get("MASTER_PLAN_BY", ""), "hand-edit" if p.get("source") == "hand-edit" else str(p.get("source") or "typed"), p.get("key"))
+        plan_db.render_markdown(conn, root)
+    print(json.dumps({"ok": True, "id": r["id"] if r else None}))
+    return 0
+
+
+# ---------- connecting a project ----------
+
+def contents(conn) -> dict:
+    """What must be the same on both sides after a move."""
+    out = {}
+    for t in ("tasks", "task_details", "deps", "requests", "request_tasks", "receipts", "approvals", "comments", "plan_events"):
+        rows = sorted(json.dumps([x for x in r], ensure_ascii=False, default=str) for r in conn.execute(f"select * from {t}"))
+        out[t] = [len(rows), hashlib.sha256("\n".join(rows).encode()).hexdigest()]
+    return out
+
+
+def cmd_host(args, root: Path) -> int:
+    """On the server: take a project in (its database on standard input) or put it aside. Never deletes a list."""
+    import door
+    import master_plan
+    from rules import Refused
+    if not NAME.fullmatch(args.name):
+        raise Refused("refused: a project's name here is small letters, digits and -")
+    c = master_plan.config()
+    known, keys, place = c.setdefault("channels", {}), c.setdefault("keys", {}), backup.home() / "projects" / args.name
+    if args.remove:
+        if known.get(args.name) != str(place):
+            raise Refused(f"refused: there is no project {args.name} here")
+        gone = {k for k, r in known.items() if r == str(place)}
+        c["channels"] = {k: r for k, r in known.items() if k not in gone}
+        for k in keys.values():
+            k["channels"] = [x for x in k["channels"] if x not in gone]
+        door.save(c)
+        aside = place.with_name(f"{args.name}.removed-{time.strftime('%Y%m%dT%H%M%S')}-{secrets.token_hex(2)}")
+        place.rename(aside)
+        print(json.dumps({"ok": True, "kept_as": str(aside)}))
+        return 0
+    names = [args.name, *args.channel]
+    taken = [x for x in names if x in known]
+    if taken or place.exists():
+        raise Refused(f"refused: {', '.join(taken) or args.name} is already connected here")
+    absent = [k for k in args.open_to if k not in keys]
+    if absent:
+        raise Refused(f"refused: there is no key named {', '.join(absent)}")
+    data = sys.stdin.buffer.read()
+    place.mkdir(parents=True)
+    try:
+        db = place / ".watchpost" / "db.sqlite"
+        db.parent.mkdir()
+        db.write_bytes(data)
+        if os.name != "nt":
+            os.chmod(db, 0o600)
+        with closing(sqlite3.connect(db)) as conn:
+            import rules
+            if conn.execute("pragma integrity_check").fetchone()[0] != "ok" or not rules.rules_on(conn):
+                raise Refused("refused: this is not a whole list of a project that is on master-plan")
+            what = contents(conn)
+        import plan_db
+        with plan_db.open_db(place) as conn:
+            plan_db.render_markdown(conn, place)
+    except Exception as e:
+        shutil.rmtree(place)
+        raise e if isinstance(e, Refused) else Refused(f"refused: the list did not arrive whole ({type(e).__name__})") from None
+    for x in names:
+        known[x] = str(place)
+    out: dict = {"ok": True, "contents": what}
+    if args.computer in keys:
+        if not keys[args.computer].get("computer"):
+            raise Refused(f"refused: {args.computer} is a key for conversations, not for a computer")
+    else:
+        out["key"] = door.new_key(c, args.computer, [])
+        keys[args.computer]["computer"] = True
+    for k in {args.computer, *args.open_to}:
+        keys[k]["channels"] = sorted({*keys[k]["channels"], *names})
+    door.save(c)
+    print(json.dumps(out))
+    return 0
+
+
+def ask_admin(admin: str, args: list, data: bytes = b"") -> dict:
+    from rules import Refused
+    try:
+        r = subprocess.run([*shlex.split(admin), *args], input=data, capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Refused(f"refused: the server could not be reached to connect the project ({type(e).__name__}). Nothing was changed.") from None
+    if r.returncode:
+        raise Refused(f"refused by the server: {r.stderr.decode(errors='replace').strip()[-400:]}. Nothing was changed here.")
+    return json.loads(r.stdout)
+
+
+def cmd_share(args, root: Path) -> int:
+    """One step: the project is on master-plan, its list is on the server, this computer has the copy, and both are the same."""
+    import door
+    import master_plan
+    import plan_db
+    from rules import Refused
+    c = master_plan.config()
+    server = c.get("server") or {}
+    url, admin = args.url or server.get("url"), args.admin or server.get("admin")
+    if link(root):
+        raise Refused("refused: this project is connected already")
+    if not url or not admin or not (url.startswith("https://") or url.startswith("http://127.0.0.1:")):
+        raise Refused("refused: the first project needs --url https://... and --admin \"<command that reaches the server's master-plan>\"")
+    if not NAME.fullmatch(args.name):
+        raise Refused("refused: a project's name is small letters, digits and -")
+    if args.messages_only and not master_plan.is_on(root):
+        root = master_plan.start_messages(root)
+    if not master_plan.is_on(root):
+        code, _ = run_here(["start"], root, args.by or "")
+        if code or not master_plan.is_on(root):
+            raise Refused("refused: this project could not be turned on, so it was not connected")
+    computer = server.get("computer") or f"computer-{secrets.token_hex(3)}"
+    hosted = False
+    try:
+        with plan_db.open_db(root) as conn:  # nobody writes here until the list has moved
+            backup.after_write(conn, root)
+            kept = backup.folder(root) / f"before-share-{time.strftime('%Y%m%dT%H%M%S')}.sqlite"
+            backup.copy(conn, kept)
+            was = contents(conn)
+            got = ask_admin(admin, ["host", args.name, "--computer", computer, *(x for ch in args.channel for x in ("--channel", ch)), *(x for k in args.open_to for x in ("--open-to", k))],
+                            kept.read_bytes())
+            hosted = True
+            if got["contents"] != was:
+                raise Refused("refused: the list on the server is not the same as here")
+            key = got.get("key") or server.get("key")
+            if not key:
+                raise Refused("refused: the server knows this computer, but its key is not here")
+            c = master_plan.config()
+            c["server"] = {"url": url, "admin": admin, "computer": computer, "key": key}
+            c.setdefault("shared", {})[str(root)] = {"url": url, "key": key, "project": args.name, "replica": f"{computer}-{secrets.token_hex(4)}"}
+            door.save(c)
+            set_state(root, rev="", base=0, quiet_until=0)
+        exchange(root, link(root), [], always=True)
+        with plan_db.open_db(root) as conn:
+            if contents(conn) != was:
+                raise Refused("refused: the list that came back is not the same")
+    except BaseException as e:
+        cut(root)
+        if hosted:
+            with contextlib.suppress(Refused):
+                ask_admin(admin, ["host", args.name, "--remove"])
+        raise Refused(f"{e} The project works only on this computer, as before.") from None if isinstance(e, (Refused, Unreachable)) else e
+    print(json.dumps({"ok": True, "project": args.name, "tasks": was["tasks"][0], "messages": was["requests"][0], "copy_from_before": str(kept)}, ensure_ascii=False))
+    return 0
+
+
+def cut(root: Path) -> None:
+    """This project's list lives here again: no link, no guard, nothing in line."""
+    import door
+    import master_plan
+    import plan_db
+    c = master_plan.config()
+    if (c.get("shared") or {}).pop(str(root), None):
+        door.save(c)
+    with plan_db.open_db(root) as conn:
+        conn.create_function("master_plan_here", 0, lambda: 1)
+        for r in conn.execute("select name from sqlite_master where type = 'trigger' and name like 'only_master_plan_%'").fetchall():
+            conn.execute(f"drop trigger {r[0]}")
+        conn.execute("drop table if exists outbox")
+
+
+def cmd_unshare(args, root: Path) -> int:
+    import plan_db
+    from rules import Refused
+    l = link(root)
+    if not l:
+        raise Refused("refused: this project's list is only here")
+    import master_plan
+    try:
+        with one_at_a_time(root, 60):
+            exchange(root, l, [], always=True)
+            ask_admin((master_plan.config().get("server") or {}).get("admin") or "false", ["host", l["project"], "--remove"])
+            cut(root)
+    except Unreachable as e:
+        raise Refused(f"refused: {e}. The newest state is on the server, so this waits for the connection.") from None
+    with plan_db.open_db(root) as conn:
+        n = conn.execute("select count(*) from tasks").fetchone()[0]
+    print(json.dumps({"ok": True, "tasks": n}))
+    return 0
+
+
+def cmd_sync(args, root: Path) -> int:
+    import master_plan
+    roots = [Path(r) for r in master_plan.config().get("shared") or {}] if args.all else [root]
+    bad, out = 0, {}
+    for r in roots:
+        l = link(r)
+        if not l:
+            out[r.name] = "not shared"
+            continue
+        try:
+            with one_at_a_time(r, 30):
+                exchange(r, l, [], always=True)
+            import plan_db
+            with plan_db.open_db(r) as conn:
+                out[r.name] = {"waiting": conn.execute("select count(*) from outbox").fetchone()[0], "conflicts": [c["id"] for c in open_conflicts(conn)]}
+        except (Unreachable, OSError, sqlite3.Error) as e:
+            bad, out[r.name] = 1, f"{e}; {count_waiting(r)} change(s) wait here"
+    print(json.dumps({"ok": not bad, **out}, ensure_ascii=False))
+    return bad
+
+
+def add_commands(sub) -> None:
+    p = sub.add_parser("conflict", help="Changes made without connection that someone else's change got ahead of: list them, or decide one")
+    p.add_argument("id", nargs="?")
+    p.add_argument("--apply", action="store_true", help="do it now, on top of what is there")
+    p.add_argument("--drop", action="store_true", help="leave what is there")
+    p.add_argument("--by", default="")
+    p.add_argument("--why", default="")
+    p.set_defaults(fn=cmd_conflict)
+
+    p = sub.add_parser("take-message", help=argparse_hidden)
+    p.set_defaults(fn=cmd_take_message)
+
+    p = sub.add_parser("share", help="Move this project's list to the server and keep a whole copy here (one step)")
+    p.add_argument("--name", required=True)
+    p.add_argument("--url")
+    p.add_argument("--admin", help="the command that reaches master-plan on the server, such as \"ssh host master-plan-admin\"; kept for the next project")
+    p.add_argument("--channel", action="append", default=[], help="its claude.ai project (chan_...)")
+    p.add_argument("--open-to", action="append", default=[], metavar="KEY", help="a key on the server that may use it too, such as the one of the cloud conversations")
+    p.add_argument("--messages-only", action="store_true", help="a project that keeps its tasks where they are: only the owner's messages are recorded")
+    p.add_argument("--by", default="")
+    p.set_defaults(fn=cmd_share)
+
+    p = sub.add_parser("unshare", help="Bring the list back to this computer only")
+    p.set_defaults(fn=cmd_unshare)
+
+    p = sub.add_parser("sync", help="Send what waits here and fetch what is new")
+    p.add_argument("--all", action="store_true", help="every shared project on this computer")
+    p.set_defaults(fn=cmd_sync)
+
+    p = sub.add_parser("host", help="On the server: take in a project's list from standard input")
+    p.add_argument("name")
+    p.add_argument("--computer", default="")
+    p.add_argument("--channel", action="append", default=[])
+    p.add_argument("--open-to", action="append", default=[])
+    p.add_argument("--remove", action="store_true", help="disconnect it; its list is kept aside")
+    p.set_defaults(fn=cmd_host)
+
+
+argparse_hidden = "(used between a computer and the server)"

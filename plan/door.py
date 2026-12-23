@@ -32,7 +32,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-COMMANDS = {"task", "edit", "settle", "approve", "claim", "next", "touch", "release", "handoff", "done", "drop", "today", "requests", "show", "list", "report"}
+COMMANDS = {"task", "edit", "settle", "approve", "claim", "next", "touch", "release", "handoff", "done", "drop", "today", "requests", "show", "list", "report", "conflict"}
 EVENTS = {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"}
 LIMIT = 1_000_000
 WRONG, WITHIN, SHUT_OUT = 20, 600, 900  # so many wrong keys in so many seconds, and the address waits this long
@@ -97,8 +97,8 @@ def save(c: dict) -> None:
 
 
 def new_key(c: dict, name: str, channels: list) -> str:
-    key = "mp_" + secrets.token_urlsafe(32)
-    c.setdefault("keys", {})[name] = {"sha256": digest(key), "channels": channels}
+    key, was = "mp_" + secrets.token_urlsafe(32), c.setdefault("keys", {}).get(name) or {}
+    c["keys"][name] = {**was, "sha256": digest(key), "channels": channels}
     return key
 
 
@@ -109,7 +109,7 @@ def key_for(auth: str) -> tuple | None:
     found = None
     for name, k in (master_plan.config().get("keys") or {}).items():
         if hmac.compare_digest(got, k["sha256"]):
-            found = (name, k["channels"])
+            found = (name, k["channels"], bool(k.get("computer")))
     return found
 
 
@@ -118,7 +118,7 @@ def child(script: str, argv: list, stdin: str, extra: dict) -> subprocess.Comple
     import backup
     empty = backup.home() / "door"  # not a project, so only the channel decides where a message goes
     empty.mkdir(parents=True, exist_ok=True)
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "MASTER_PLAN_BY", "MASTER_PLAN_URL", "MASTER_PLAN_KEY", "MASTER_PLAN_TOOL"))}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX")) and (not k.startswith("MASTER_PLAN") or k in ("MASTER_PLAN_HOME", "MASTER_PLAN_TEST_ROOT"))}
     return subprocess.run([sys.executable, str(HERE / script), *argv], input=stdin, capture_output=True, text=True, encoding="utf-8",
                           cwd=empty, env={**env, **extra}, timeout=35)
 
@@ -151,6 +151,16 @@ def do_hook(p: dict, allowed: list) -> dict:
     return {"out": r.stdout.strip()}
 
 
+def sync(p: dict, allowed: list) -> dict:
+    """The operations of a computer that has a copy of the list; only for a key that was made for a computer."""
+    import master_plan
+    import shared
+    root = (master_plan.config().get("channels") or {}).get(p.get("project")) if p.get("project") in allowed else None
+    if not root:
+        raise ValueError("project")
+    return shared.do_sync(p, Path(root))
+
+
 def do_run(p: dict, allowed: list) -> dict:
     argv, me = p.get("argv"), str(p.get("session") or "")
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv) or argv[0] not in COMMANDS:
@@ -168,7 +178,8 @@ def do_run(p: dict, allowed: list) -> dict:
         i += 1
     if "--commit" in rest and rest[0] == "done":  # work pushed from elsewhere is not in this copy yet
         subprocess.run(["git", "-C", str(root), "fetch", "--quiet", "origin"], capture_output=True, timeout=25)
-    r = child("mp.py", ["--cwd", str(root), *rest], "", {"MASTER_PLAN_BY": me})
+    import shared
+    r = child("mp.py", ["--cwd", str(root), *rest], "", {"MASTER_PLAN_BY": me, "MASTER_PLAN_SEEN_COMMITS": shared.seen(p), "MASTER_PLAN_SEEN_TASKS": str(p.get("tasks") or "")[:20000]})
     return {"code": r.returncode, "out": r.stdout, "err": r.stderr}
 
 
@@ -249,7 +260,7 @@ class Door(BaseHTTPRequestHandler):
                 GUARD.miss(self.who())
             self.answer(401, {"error": "no"})
             return None
-        self.key = found[0]
+        self.key, self.computer = found[0], found[2]
         return found[1]
 
     def refuse(self):
@@ -275,7 +286,7 @@ class Door(BaseHTTPRequestHandler):
             size = 0
         if not 0 < size <= LIMIT:
             return self.answer(413, {"error": "size"})
-        do = {"hook": do_hook, "run": do_run}.get(self.path.rsplit("/", 1)[-1])
+        do = {"hook": do_hook, "run": do_run, **({"sync": sync} if self.computer else {})}.get(self.path.rsplit("/", 1)[-1])
         if not do:
             return self.answer(404, {"error": "no"})
         try:
@@ -284,7 +295,10 @@ class Door(BaseHTTPRequestHandler):
             argv, me = p.get("argv"), str(p.get("session") or p.get("session_id") or "")
             first = argv[0] if isinstance(argv, list) and argv else None
             known = isinstance(first, str) and first in COMMANDS
-            self.what = {"what": first if known else "refused command" if argv else str(p.get("hook_event_name"))[:30], "session": me[-12:]}
+            if isinstance(p.get("ops"), list):
+                self.what = {"what": f"sync {len(p['ops'])}", "session": str(p.get("replica"))[-12:]}
+            else:
+                self.what = {"what": first if known else "refused command" if argv else str(p.get("hook_event_name"))[:30], "session": me[-12:]}
             self.answer(200, do(p, allowed))
         except ValueError:
             self.answer(400, {"error": "json"})

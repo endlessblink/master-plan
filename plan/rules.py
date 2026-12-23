@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -113,6 +114,8 @@ class Refused(Exception):
 
 
 def now_iso() -> str:
+    if os.environ.get("MASTER_PLAN_AT"):  # an operation that waited for the connection keeps the time it was really done
+        return os.environ["MASTER_PLAN_AT"]
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -138,7 +141,8 @@ def on(conn: sqlite3.Connection, rule: str) -> bool:
 
 
 def ensure(conn: sqlite3.Connection) -> None:
-    conn.executescript(SCHEMA)
+    import shared
+    conn.executescript(SCHEMA + shared.SCHEMA)
 
 
 def event(conn, tid: str, action: str, old, new, agent: str, reason: str) -> None:
@@ -159,6 +163,9 @@ def says_something(text: str | None) -> bool:
 # ---------- requests: the owner's own words ----------
 
 def next_request_id(conn) -> str:
+    if os.environ.get("MASTER_PLAN_OFFLINE"):
+        import shared
+        return shared.temp_id("R")
     row = conn.execute("select max(cast(substr(id, 3) as integer)) from requests").fetchone()
     return f"R-{(row[0] or 0) + 1:03d}"
 
@@ -231,7 +238,7 @@ def request(conn, rid: str) -> dict:
 
 
 def settle_request(conn, rid: str, by: str, task_ids: list[str], answered: str | None, nothing: str | None,
-                   covers: str | None) -> dict:
+                   covers: str | None, own: str = "") -> dict:
     """Say what became of a message: tasks, an answer, or nothing to do and why."""
     r = request(conn, rid)
     if not task_ids and not answered and not nothing:
@@ -250,7 +257,7 @@ def settle_request(conn, rid: str, by: str, task_ids: list[str], answered: str |
     for t in task_ids:
         conn.execute("insert or ignore into request_tasks (request_id, task_id) values (?, ?)", (r["id"], t))
     state = "linked" if linked else ("answered" if answered else "nothing")
-    note = " | ".join(x for x in (answered, nothing, f"covers: {covers}" if covers else None) if x)
+    note = " | ".join(x for x in (f"in the project's own list: {own}" if own else None, answered, nothing, f"covers: {covers}" if covers else None) if x)
     conn.execute("update request_also set settled_at = ? where request_id = ? and session = ? and settled_at is null", (now_iso(), r["id"], by))
     # It reached two conversations and the other one settled it already: its word stays.
     if r["state"] != "new" and conn.execute("select 1 from request_also where request_id = ?", (r["id"],)).fetchone():
@@ -303,6 +310,9 @@ def open_deps(conn, tid: str) -> list[str]:
 
 
 def full_commit(root: Path, sha: str) -> str | None:
+    for x in filter(None, os.environ.get("MASTER_PLAN_SEEN_COMMITS", "").split(",")):  # checked on the computer that has the code
+        if len(sha) >= 7 and x.startswith(sha.lower()):
+            return x
     out = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", "--end-of-options", f"{sha}^{{commit}}"],
                          capture_output=True, text=True, timeout=15)
     return out.stdout.strip() if out.returncode == 0 else None
@@ -419,6 +429,8 @@ def take_hand_edits(conn, plan_path: Path, last_path: Path, strip) -> dict | Non
     r = record_request(conn, text, "", source="hand-edit")
     if r:
         event(conn, r["id"], "hand-edit", None, "new", "owner", f"kept as {kept.name}")
+        import shared
+        shared.queue_request(conn, plan_path.parent, r, "", "hand-edit", stamp + text)
     return r
 
 

@@ -1,0 +1,470 @@
+"""Two computers and one server, each with a home of its own, and a line between them that really breaks."""
+import json
+import os
+import re
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_plan import A, B, CHAN, PLAN, Case, wake  # noqa: E402
+
+C = "claude:session-cccc"
+
+
+class Line(threading.Thread):
+    """The connection. `state`: up; cut (refused at once); silent (accepted, never answered); lost (the server gets it, the answer is lost)."""
+
+    def __init__(self, port):
+        super().__init__(daemon=True)
+        self.to, self.state, self.s = port, "up", socket.create_server(("127.0.0.1", 0))
+        self.port = self.s.getsockname()[1]
+        self.start()
+
+    def run(self):
+        while True:
+            try:
+                c, _ = self.s.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.carry, args=(c, self.state), daemon=True).start()
+
+    def carry(self, c, state):
+        with c:
+            if state == "cut":
+                return
+            if state == "silent":
+                time.sleep(12)
+                return
+            data = b""
+            while b"\r\n\r\n" not in data:
+                more = c.recv(65536)
+                if not more:
+                    return
+                data += more
+            size = int(re.search(rb"content-length: (\d+)", data, re.I).group(1))
+            while len(data) - data.index(b"\r\n\r\n") - 4 < size:
+                data += c.recv(65536)
+            try:
+                with socket.create_connection(("127.0.0.1", self.to)) as s:
+                    s.sendall(data)
+                    got = b""
+                    while more := s.recv(65536):
+                        got += more
+            except OSError:
+                return
+            if state != "lost":
+                c.sendall(got)
+
+
+class Shared(Case):
+    def setUp(self):
+        super().setUp()
+        self.server = {"MASTER_PLAN_HOME": str(self.tmp / "server")}
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.open_door()
+        self.addCleanup(self.shut)
+        self.line = Line(self.port)
+        self.addCleanup(self.line.s.close)
+        self.admin = self.tmp / "admin.sh"
+        self.admin.write_text(f'#!/bin/sh\nMASTER_PLAN_HOME="{self.tmp / "server"}" exec "{sys.executable}" "{PLAN / "mp.py"}" "$@"\n')
+        self.admin.chmod(0o700)
+        self.mp("start")
+        self.first = self.mp("task", "Export button", "--done-when", "the file downloads in Safari", "--by", A)["id"]
+        self.share(self.root, "shop")
+
+    def share(self, root, name, *more, env=None):
+        return self.mp("share", "--name", name, "--url", f"http://127.0.0.1:{self.line.port}", "--admin", str(self.admin), *more, cwd=root, env=env)
+
+    def open_door(self):
+        self.door = subprocess.Popen([sys.executable, str(PLAN / "mp.py"), "door", "--port", str(self.port)], cwd=self.tmp, env={**self.env, **self.server},
+                                     stderr=subprocess.PIPE, text=True, start_new_session=True)
+        self.assertIn("door open", self.door.stderr.readline())
+
+    def shut(self):
+        if self.door.poll() is None:
+            os.killpg(self.door.pid, signal.SIGKILL)
+        self.door.wait()
+        self.door.stderr.close()
+
+    def there(self, q, *a):
+        """Straight from the server's database."""
+        c = sqlite3.connect(self.tmp / "server" / "projects" / "shop" / ".watchpost" / "db.sqlite")
+        try:
+            return c.execute(q, a).fetchall()
+        finally:
+            c.close()
+
+    def on_server(self, *a):
+        """Someone else, working directly on the server (a cloud conversation)."""
+        root = self.tmp / "server" / "projects" / "shop"
+        return self.mp("--cwd", str(root), *a, env={**self.server, "MASTER_PLAN_ROOT": str(root)}, cwd=self.tmp)
+
+    def cut(self, how="cut"):
+        self.line.state = how
+
+    def back(self):
+        self.line.state = "up"
+        return self.mp("sync")
+
+    def same(self):
+        tables = ("select id, title, status, priority from tasks order by id", "select * from task_details order by task_id", "select id, state, text, note, session from requests order by id",
+                  "select * from request_tasks order by 1, 2", "select id, task_id, action, agent, reason, at from plan_events order by id", "select * from receipts")
+        for q in tables:
+            self.assertEqual(self.db(q), self.there(q), q)
+        self.assertEqual(self.db("select count(*) from outbox"), [(0,)])
+
+    # ---------- connected ----------
+
+    def test_connected_everything_runs_on_the_server_and_the_copy_here_is_the_same(self):
+        t = self.mp("task", "Second thing", "--done-when", "the second thing is seen", "--by", A)["id"]
+        self.assertEqual(self.there("select title from tasks where id = ?", t), [("Second thing",)])
+        self.assertIn("Second thing", self.plan())
+        text = self.hook("UserPromptSubmit", prompt="please add a print button")["hookSpecificOutput"]["additionalContext"]
+        rid = re.search(r"R-\d+", text).group()
+        self.assertEqual(self.there("select text, source, session from requests"), [("please add a print button", "typed", A)])
+        self.assertEqual(self.hook("Stop")["decision"], "block")
+        self.mp("settle", rid, "--task", "Print button :: a page prints", "--by", A)
+        self.assertEqual(self.hook("Stop"), {})
+        self.on_server("task", "From the cloud", "--done-when", "it is seen here", "--by", C)
+        self.assertIn("From the cloud", self.mp("today"))
+        self.same()
+
+    def test_a_task_closes_with_a_commit_that_only_this_computer_has(self):
+        sha = self.git("rev-parse", "HEAD")
+        self.mp("claim", self.first, "--why", "building", "--by", A)
+        self.no("done", self.first, *self.PROOF[:4], "--commit", "0" * 40, *self.HIDDEN, "--by", A, says="not in this project")
+        self.mp("done", self.first, *self.PROOF[:4], "--commit", sha[:10], *self.HIDDEN, "--by", A)
+        self.assertEqual(self.there("select commit_sha from receipts"), [(sha,)])
+        self.same()
+
+    def test_another_tool_cannot_write_into_the_copy(self):
+        c = sqlite3.connect(self.root / ".watchpost" / "db.sqlite")
+        with self.assertRaises(sqlite3.OperationalError):
+            c.execute("update tasks set title = 'x'")
+        self.assertEqual(c.execute("select count(*) from tasks").fetchone(), (1,))
+        c.close()
+        self.no("status", self.first, "done", "--by", A, "--why", "x", says="on the server")
+
+    def test_a_key_for_conversations_cannot_send_a_computers_operations(self):
+        import urllib.error
+        import urllib.request
+        key = self.mp("door", "--new-key", "talk", "--channel", "shop", env=self.server)["key"]
+        for k, body, want in ((key, {"project": "shop", "replica": "x" * 9, "ops": []}, 404), (self.key(), {"project": "other", "replica": "x" * 9, "ops": []}, 400)):
+            r = urllib.request.Request(f"http://127.0.0.1:{self.port}/sync", json.dumps(body).encode(), {"Authorization": f"Bearer {k}"})
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(r)
+            self.assertEqual(e.exception.code, want)
+            e.exception.close()
+
+    def key(self):
+        return json.loads((self.tmp / "home" / "config.json").read_text())["server"]["key"]
+
+    # ---------- not connected ----------
+
+    def test_a_whole_day_without_connection_arrives_once_and_in_order(self):
+        self.cut()
+        text = self.hook("UserPromptSubmit", prompt="add a dark theme")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("cannot be reached", text)
+        rid = re.search(r"R-\d+", text).group()
+        self.assertRegex(rid, r"^R-9\d{6}$")
+        self.assertEqual(self.hook("Stop")["decision"], "block")
+        got = self.mp("settle", rid, "--task", "Dark theme :: the screen is dark", "--by", A)
+        tid = got["tasks"][0]
+        self.assertEqual(self.hook("Stop"), {})
+        self.mp("claim", tid, "--why", "building", "--by", A)
+        self.mp("touch", tid, "--note", "half of the colours are done", "--by", A)
+        self.mp("done", tid, *self.PROOF, *self.HIDDEN, "--by", A)
+        self.assertIn("Dark theme", self.plan())
+        self.assertEqual(self.there("select count(*) from requests"), [(0,)])
+        at = self.db("select at from requests")
+        got = self.back()
+        self.assertEqual((got["project"]["waiting"], got["project"]["conflicts"]), (0, []))
+        self.assertEqual(self.there("select id, status from tasks where title = 'Dark theme'"), [("T-002", "done")])
+        self.assertEqual(self.there("select action from plan_events where task_id = 'T-002' order by id"), [(x,) for x in ("add", "claim", "note", "status")])
+        self.assertEqual(self.there("select id, state, at from requests"), [("R-001", "linked", at[0][0])])
+        self.assertEqual(self.mp("show", tid)["task"]["id"], "T-002")  # the temporary name still works
+        self.mp("edit", tid, "--priority", "P1", "--why", "it is urgent", "--by", A)
+        self.assertEqual(self.there("select priority from tasks where id = 'T-002'"), [("high",)])
+        self.back()
+        self.same()
+
+    def test_the_answer_is_lost_after_the_server_acted(self):
+        self.cut("lost")
+        t = self.mp("task", "Only once", "--done-when", "there is one of it", "--by", A)["id"]
+        self.assertEqual(self.there("select count(*) from tasks where title = 'Only once'"), [(1,)])
+        self.hook("UserPromptSubmit", prompt="write this one time")
+        self.back()
+        self.back()
+        self.assertEqual(self.there("select count(*) from tasks where title = 'Only once'"), [(1,)])
+        self.assertEqual(self.there("select count(*) from requests"), [(1,)])
+        self.assertEqual(self.mp("show", t)["task"]["title"], "Only once")
+        self.same()
+
+    def test_the_line_breaks_again_while_the_waiting_changes_go_out(self):
+        self.cut()
+        for i in range(5):
+            self.mp("task", f"Thing {i}", "--done-when", f"thing {i} is seen", "--by", A)
+        self.line.state = "lost"
+        self.no("sync")
+        self.line.state = "silent"
+        self.no("sync")
+        self.assertEqual(self.there("select count(*) from tasks"), [(6,)])
+        self.back()
+        self.assertEqual(self.there("select title from tasks order by id"), [("Export button",)] + [(f"Thing {i}",) for i in range(5)])
+        self.same()
+
+    def test_a_long_line_goes_out_in_parts_and_a_slow_server_does_not_stop_it(self):
+        self.shut()
+        self.door = subprocess.Popen([sys.executable, "-c", "import sys, time; sys.path.insert(0, sys.argv.pop(1)); import shared, mp; real = shared.apply\n"
+                                      "shared.WORK = 1\ndef slow(*a):\n    time.sleep(.5)\n    return real(*a)\nshared.apply = slow; sys.exit(mp.main())", str(PLAN), "door", "--port", str(self.port)],
+                                     cwd=self.tmp, env={**self.env, **self.server}, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        self.assertIn("door open", self.door.stderr.readline())
+        self.cut()
+        for i in range(16):
+            self.mp("task", f"Thing {i}", "--done-when", f"thing {i} is seen", "--by", A)
+        self.line.state = "up"
+        time.sleep(0.1)
+        home = next((self.tmp / "home" / "replicas").glob("*.json"))
+        home.write_text(json.dumps({**json.loads(home.read_text()), "quiet_until": 0}))
+        t0 = time.monotonic()
+        self.mp("task", "While the line is long", "--done-when", "it is seen", "--by", A)  # not held up by the 16 before it
+        self.assertLess(time.monotonic() - t0, 45)
+        self.assertGreater(self.there("select count(*) from tasks")[0][0], 3)
+        self.back()
+        self.assertEqual(self.there("select title from tasks order by id"), [("Export button",)] + [(f"Thing {i}",) for i in range(16)] + [("While the line is long",)])
+        self.same()
+
+    def test_a_server_that_does_not_answer_slows_nobody_down_for_long(self):
+        self.cut("silent")
+        t0 = time.monotonic()
+        self.hook("UserPromptSubmit", prompt="one thing")
+        first, t0 = time.monotonic() - t0, time.monotonic()
+        self.hook("Stop")
+        self.mp("task", "Quick one", "--done-when", "it is quick", "--by", A)
+        self.assertLess(first, 12)
+        self.assertLess(time.monotonic() - t0, 5)
+
+    def test_the_server_is_killed_in_the_middle_and_starts_again(self):
+        def many():
+            for i in range(8):
+                self.run_mp("task", f"Job {i}", "--done-when", f"job {i} is seen", "--by", A)
+        w = threading.Thread(target=many)
+        w.start()
+        for wait in (0.7, 0.9):
+            time.sleep(wait)
+            self.shut()
+            time.sleep(0.3)
+            self.open_door()
+        w.join()
+        time.sleep(1)
+        self.back()
+        self.assertEqual(sorted(self.there("select title from tasks where title like 'Job%'")), [(f"Job {i}",) for i in range(8)])
+        self.same()
+
+    def test_a_command_cut_off_here_leaves_nothing_half_done(self):
+        self.cut()
+        self.mp("task", "Before", "--done-when", "it is seen", "--by", A)
+        c = sqlite3.connect(self.root / ".watchpost" / "db.sqlite")
+        op = json.loads(c.execute("select op from outbox").fetchone()[0])
+        for i, kind in ((1, "command"), (2, "hook")):
+            new = {**op, "id": f"{i}" * 32, "kind": kind, "argv": ["task", "Never answered", "--done-when", "it is seen"],
+                   "event": {"hook_event_name": "UserPromptSubmit", "session_id": "session-aaaa", "prompt": "said while it died", "delivery": "d1"}}
+            c.execute("insert into outbox (op_id, op, state) values (?, ?, 'started')", (new["id"], json.dumps(new)))
+        c.commit()
+        c.close()
+        self.back()
+        self.assertEqual(self.there("select title from tasks order by id"), [("Export button",), ("Before",)])
+        self.assertEqual(self.there("select text from requests"), [("said while it died",)])
+        self.same()
+
+    def test_a_message_saved_aside_while_the_list_was_busy_goes_out_with_the_next_exchange(self):
+        import fcntl
+        self.mp("today")
+        lock = next((self.tmp / "home" / "replicas").glob("*.lock"))
+        with lock.open("a+") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.hook("UserPromptSubmit", prompt="said while the list was busy")
+        self.assertEqual(self.there("select count(*) from requests"), [(0,)])
+        self.back()
+        self.assertEqual(self.there("select text, session from requests"), [("said while the list was busy", A)])
+        self.same()
+
+    # ---------- two sides change the same thing ----------
+
+    def test_the_same_task_changed_on_both_sides_is_shown_and_not_overwritten(self):
+        self.mp("today")
+        self.cut()
+        self.mp("edit", self.first, "--title", "Export to PDF", "--why", "the owner said PDF", "--by", A)
+        self.mp("edit", self.first, "--priority", "P0", "--why", "it is urgent", "--by", A)
+        self.mp("task", "Not related", "--done-when", "it is seen", "--by", A)
+        self.on_server("edit", self.first, "--title", "Export to CSV", "--why", "the owner said CSV", "--by", C)
+        self.assertEqual(self.back()["project"]["conflicts"], ["C-1", "C-2"])
+        self.assertEqual(self.there("select title, priority from tasks order by id"), [("Export to CSV", "normal"), ("Not related", "normal")])
+        stop = self.hook("Stop")
+        self.assertEqual(stop["decision"], "block")
+        self.assertIn("Export to PDF", stop["reason"])
+        self.assertIn("the owner said CSV", stop["reason"])
+        self.assertIn("NOT applied", self.hook("SessionStart", me=B)["hookSpecificOutput"]["additionalContext"])
+        self.no("conflict", "C-2", "--apply", "--why", "the owner wants it first", "--by", A, says="C-1")
+        self.no("conflict", "C-1", "--apply", "--why", "ok", "--by", A, says="real --why")
+        self.mp("conflict", "C-1", "--drop", "--why", "the owner chose CSV in the other chat", "--by", A)
+        self.mp("conflict", "C-2", "--apply", "--why", "the owner wants it first", "--by", A)
+        self.assertEqual(self.there("select title, priority from tasks where id = ?", self.first), [("Export to CSV", "high")])
+        self.assertEqual(self.hook("Stop"), {})
+        self.same()
+
+    def test_two_agents_take_the_same_task_while_one_is_not_connected(self):
+        self.mp("today")
+        self.cut()
+        self.mp("claim", self.first, "--why", "building", "--by", A)
+        self.mp("done", self.first, *self.PROOF, *self.HIDDEN, "--by", A)
+        self.on_server("claim", self.first, "--why", "building it too", "--by", C)
+        self.assertEqual(self.back()["project"]["conflicts"], ["C-1", "C-2"])
+        self.assertEqual(self.there("select status from tasks"), [("in_progress",)])
+        self.assertEqual(self.there("select holder from leases"), [(C,)])
+        self.assertIn(C, self.hook("Stop")["reason"])
+
+    def test_next_without_connection_takes_the_same_task_on_the_server(self):
+        self.mp("task", "Later one", "--done-when", "it is seen", "--by", A)
+        self.cut()
+        self.assertEqual(self.mp("next", "--by", A)["id"], self.first)
+        self.on_server("task", "Now first", "--done-when", "it is seen", "--priority", "P0", "--by", C)
+        self.back()
+        self.assertEqual(self.there("select task_id, holder from leases where holder is not null"), [(self.first, A)])
+
+    def test_a_yes_written_before_the_question_does_not_count(self):
+        self.cut()
+        self.hook("UserPromptSubmit", prompt="it works great for me")
+        rid = self.db("select id from requests")[0][0]
+        time.sleep(1.1)
+        self.on_server("claim", self.first, "--why", "building", "--by", C)
+        self.on_server("done", self.first, *self.PROOF, "--try", "press the export button", "--by", C)
+        self.back()
+        self.assertEqual(self.there("select status from tasks"), [("blocked",)])
+        self.no("approve", self.first, "--request", rid, "--by", A, says="before you asked")
+
+    # ---------- what is written by hand, and moving ----------
+
+    def test_a_line_written_by_hand_reaches_the_server_with_and_without_connection(self):
+        f = self.root / "MASTER_PLAN.md"
+        f.write_text(self.plan() + "- call the printer\n", encoding="utf-8")
+        self.mp("task", "Another", "--done-when", "it is seen", "--by", A)
+        self.assertEqual([("call the printer" in r[0]) for r in self.there("select text from requests")], [True])
+        self.cut()
+        f.write_text(self.plan() + "- call the baker\n", encoding="utf-8")
+        self.mp("task", "One more", "--done-when", "it is seen", "--by", A)
+        self.back()
+        self.assertEqual(len(self.there("select text from requests")), 2)
+        self.back()
+        self.same()
+
+    def test_a_deleted_folder_comes_back_with_what_was_waiting(self):
+        import shutil
+        self.cut()
+        self.mp("task", "Made offline", "--done-when", "it is seen", "--by", A)
+        shutil.rmtree(self.root / ".watchpost")
+        self.assertIn("Made offline", self.mp("today"))
+        self.back()
+        self.assertEqual(self.there("select count(*) from tasks where title = 'Made offline'"), [(1,)])
+        self.same()
+
+    def test_each_computer_opens_only_its_own_projects(self):
+        other, env = self.tmp / "second", {"MASTER_PLAN_HOME": str(self.tmp / "second-home")}
+        other.mkdir()
+        subprocess.run(["git", "init", "-q", str(other)], check=True, env=self.env)
+        self.mp("door", "--new-key", "cloud", "--channel", "shop", env=self.server)
+        self.share(other, "garden", "--channel", CHAN, "--open-to", "cloud", env=env)
+        keys = json.loads((self.tmp / "server" / "config.json").read_text())["keys"]
+        self.assertEqual(set(keys["cloud"]["channels"]), {"shop", "garden", CHAN})
+        self.assertEqual(sorted(k["channels"] for k in keys.values() if k.get("computer")), [sorted([CHAN, "garden"]), ["shop"]])
+
+    def test_a_cloud_conversation_and_this_computer_meet_in_one_list(self):
+        root = self.tmp / "new"
+        root.mkdir()
+        subprocess.run(["git", "init", "-q", str(root)], check=True, env=self.env)
+        key = self.mp("door", "--new-key", "cloud", "--channel", "shop", env=self.server)["key"]
+        got = self.share(root, "new-one", "--channel", CHAN, "--open-to", "cloud")  # not on master-plan before: one step does it all
+        self.assertEqual((got["ok"], got["tasks"]), (True, 0))
+        far = {"MASTER_PLAN_HOME": str(self.tmp / "vm-home"), "MASTER_PLAN_URL": f"http://127.0.0.1:{self.port}", "MASTER_PLAN_KEY": key}
+        self.hook("UserPromptSubmit", me=C, env=far, cwd=self.tmp, prompt=wake("please water the plants"))
+        self.assertIn("please water the plants", self.mp("today", cwd=root))
+
+    def test_messages_only_never_writes_in_the_project_here_and_through_the_server(self):
+        root = self.tmp / "own"
+        (root / ".watchpost").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(root)], check=True, env=self.env)
+        (root / "MASTER_PLAN.md").write_text("# Plan\n| TASK-12 | Fix the lamp | todo |\n- BUG-3: the door squeaks\n", encoding="utf-8")
+        c = sqlite3.connect(root / ".watchpost" / "db.sqlite")
+        c.execute("create table tasks (id text primary key, title text)")
+        c.execute("insert into tasks values ('W-7', 'Kept by another tool')")
+        c.commit()
+        c.close()
+        before = {str(f.relative_to(root)): f.read_bytes() for f in root.rglob("*") if f.is_file()}
+
+        def talk(text, *settle):
+            said = self.hook("UserPromptSubmit", cwd=root, prompt=text)["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("own list", said)
+            rid = re.search(r"R-\d+", said).group()
+            self.assertIn("own list", self.hook("Stop", cwd=root)["reason"])
+            self.no("settle", rid, "--task", "a :: it is seen in the list", "--by", A, cwd=root, says="its own list")
+            self.no("settle", rid, "--link", "TASK-1", "--by", A, cwd=root, says="not in this project's own list")
+            self.mp("settle", rid, *settle, "--by", A, cwd=root)
+            self.assertEqual(self.hook("Stop", cwd=root), {})
+
+        self.mp("start", "--messages-only", cwd=root)
+        self.no("task", "x", "--by", A, cwd=root, says="only messages are recorded")
+        talk("the lamp is broken", "--link", "TASK-12")
+        self.share(root, "own")
+        talk("the door makes a noise", "--link", "BUG-3", "--link", "W-7")
+        self.cut()
+        talk("what time is it", "--answered", "it is ten past nine now")
+        talk("the lamp again please", "--link", "TASK-12")
+        self.no("sync", cwd=root)
+        self.line.state = "up"
+        self.mp("sync", cwd=root)
+        c = sqlite3.connect(self.tmp / "server" / "projects" / "own" / ".watchpost" / "db.sqlite")
+        got = c.execute("select text, state, note from requests order by id").fetchall()
+        c.close()
+        self.assertEqual([g[:2] for g in got], [("the lamp is broken", "linked"), ("the door makes a noise", "linked"), ("what time is it", "answered"), ("the lamp again please", "linked")])
+        self.assertIn("Fix the lamp", got[3][2])
+        self.assertIn("Kept by another tool", got[1][2])
+        self.mp("unshare", cwd=root)
+        self.mp("setup", "--messages", "off", cwd=root)
+        self.assertEqual(self.hook("UserPromptSubmit", cwd=root, prompt="not recorded any more"), {})
+        self.assertEqual({str(f.relative_to(root)): f.read_bytes() for f in root.rglob("*") if f.is_file()}, before)
+
+    def test_moving_is_all_or_nothing_and_can_be_undone(self):
+        root = self.tmp / "third"
+        root.mkdir()
+        subprocess.run(["git", "init", "-q", str(root)], check=True, env=self.env)
+        self.mp("start", cwd=root)
+        self.mp("task", "Stays", "--done-when", "it is still here", "--by", A, cwd=root)
+        self.no("share", "--name", "shop", cwd=root, says="already connected")
+        self.cut()
+        self.no("share", "--name", "third", cwd=root, says="only on this computer")
+        self.assertFalse((self.tmp / "server" / "projects" / "third").exists())
+        self.mp("task", "Still works", "--done-when", "it is seen", "--by", A, cwd=root)
+        self.line.state = "up"
+        self.assertEqual(self.mp("share", "--name", "third", cwd=root)["tasks"], 2)  # the address and the key are known by now
+        self.mp("task", "On the server", "--done-when", "it is seen", "--by", A, cwd=root)
+        self.assertEqual(self.mp("unshare", cwd=root)["tasks"], 3)
+        self.mp("task", "Here again", "--done-when", "it is seen", "--by", A, cwd=root)
+        c = sqlite3.connect(root / ".watchpost" / "db.sqlite")
+        c.execute("update tasks set priority = 'low' where title = 'Here again'")
+        self.assertEqual(c.execute("select count(*) from tasks").fetchone(), (4,))
+        c.close()
+
+
+del Case
+
+if __name__ == "__main__":
+    unittest.main()

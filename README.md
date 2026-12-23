@@ -90,6 +90,28 @@ A real claude.ai cloud thread has not been tried yet; the tests use the real com
 
 ---
 
+### One list on a server, and work that goes on without it
+
+`share --name <project> --url https://... --admin "ssh <host> <command>"` moves a project's list to the server in one step and keeps a whole
+copy here. If anything differs on the other side, nothing changes. The next project needs only `share --name <project>`; add
+`--channel chan_...` for its claude.ai project and `--open-to <key>` for a key that cloud conversations already use. `unshare` brings the list back.
+
+| | What happens |
+|---|---|
+| The server answers | the command or message runs there, and the copy here is replaced by the new state |
+| It does not | the same command runs on the copy here and waits in line; ids made then look like `T-9010001` and keep working later |
+| It answers again | what waited goes out in order, each change once, with the time it was really made. `sync --all` does it without waiting for the next command |
+| Someone changed the same task meanwhile | the change is **not** applied. It is a conflict, shown to its conversation and to every new one, until `conflict C-1 --apply` or `--drop` |
+| Two agents took the same task | the one that reached the server first holds it, and the other is told. While the line is down this can only be found later, not prevented |
+
+Another tool cannot write into the copy: SQLite refuses it. A commit named in `done --commit` is checked on the computer that has the code.
+
+### Messages only
+
+`start --messages-only` (or `share --messages-only`) is for a project that keeps its tasks in its own file or tool. The owner's messages are
+recorded and every one has to be settled, by `--link` to a task in the project's own list, `--answered` or `--nothing`. Nothing is written in
+the project's folder. `setup --messages off` stops it and keeps what was recorded.
+
 ## Optional: the multi-agent board
 
 The board below protects code when several agents share a repository. The plan does not need it.

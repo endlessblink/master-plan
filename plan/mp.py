@@ -12,7 +12,7 @@ for stream in (sys.stdout, sys.stderr):  # Hebrew on a Windows console
         stream.reconfigure(encoding="utf-8", errors="replace")
 
 NAMED = {"add", "task", "edit", "settle", "approve", "claim", "next", "touch", "release", "handoff", "status", "done", "start", "today",
-         "restore", "rule", "import", "drop", "report"}
+         "restore", "rule", "import", "drop", "report", "conflict", "share"}
 
 
 def me() -> str:
@@ -32,9 +32,25 @@ def main() -> int:
         import remote
         return remote.command(argv, me())
     import plan_db
+    import shared
+    at = 2 if argv[:1] == ["--cwd"] else 0
+    if not os.environ.get("MASTER_PLAN_OP"):
+        root = project = plan_db.resolve_root(argv[1] if at and len(argv) > 1 else None)
+        import master_plan
+        if argv[at:at + 1] and argv[at] not in ("setup", "start", "door"):
+            root = master_plan.store(project)
+            if root != project:
+                argv = ["--cwd", str(root), *argv[at:]]
+                at = 2
+        if argv[at:at + 1] == ["settle"]:
+            seen = master_plan.seen_tasks(argv[at:], project)
+            if seen:
+                os.environ["MASTER_PLAN_SEEN_TASKS"] = seen
+        far = shared.link(root)
+        if far:
+            return shared.command(argv[at:], root, far, me())
     given = any(a == "--by" or a.startswith("--by=") for a in argv)
     if not given and me():
-        at = 2 if argv[:1] == ["--cwd"] else 0
         if len(argv) > at and argv[at] in NAMED:
             argv += ["--by", me()]
     return plan_db.main(argv)
