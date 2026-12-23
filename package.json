@@ -1,6 +1,6 @@
 {
   "name": "@endlessblink/master-plan",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "AI-native task management (MASTER_PLAN.md) + multi-agent coordination board (claims, cross-agent notes, git floor, recovery, and hooks for Claude Code, Codex, and Antigravity).",
   "type": "module",
   "license": "MIT",
