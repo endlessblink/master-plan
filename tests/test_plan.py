@@ -618,6 +618,47 @@ class Elsewhere(Case):
         self.mp("door", "--remove-key", "cloud")
         self.no("today", says="key was refused", env=self.far, cwd=self.away)
 
+    def ask(self, method="POST", path="/run", key=None, came_from="203.0.113.5", **body):
+        import urllib.error
+        import urllib.request
+        head = {"X-Forwarded-For": came_from, **({"Authorization": f"Bearer {key}"} if key else {})}
+        req = urllib.request.Request(self.url + path, json.dumps(body).encode() if method == "POST" else None, head, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, r.read().decode()
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, e.read().decode()
+
+    def test_nothing_is_answered_without_a_key_and_wrong_keys_shut_the_address_out(self):
+        for method in ("GET", "PUT", "DELETE", "OPTIONS", "PATCH", "POST"):
+            for path in ("/", "/run", "/hook", "/../../etc/passwd", "/config.json"):
+                self.assertEqual(self.ask(method, path), (401, '{"error": "no"}'), (method, path))
+        self.assertEqual(self.ask("GET", "/run", self.key)[0], 405)
+        self.assertEqual(self.ask("POST", "/config.json", self.key, x=1)[0], 404)
+        self.assertEqual([self.ask(key="mp_guess")[0] for _ in range(21)], [401] * 20 + [429])
+        self.assertEqual(self.ask(key=self.key)[0], 429)
+        self.assertEqual(self.ask(key="mp_guess", came_from="203.0.113.9, 203.0.113.5")[0], 429)  # a made-up address in front does not help
+        self.assertEqual(self.ask(key=self.key, came_from="203.0.113.6", argv=["today"], session=A)[0], 200)
+        self.mp("door", "--remove-key", "cloud")
+        self.assertEqual(self.ask(key=self.key, came_from="203.0.113.6", argv=["today"], session=A)[0], 401)
+
+    def test_every_request_is_logged_without_the_words_or_the_key(self):
+        self.there("UserPromptSubmit", prompt=wake("a private sentence"))
+        self.ask(key="mp_guess")
+        text = (Path(self.env["MASTER_PLAN_HOME"]) / "door.log").read_text(encoding="utf-8")
+        rows = [json.loads(x) for x in text.splitlines()]
+        self.assertEqual([(r["key"], r.get("what"), r["answer"]) for r in rows], [("cloud", "UserPromptSubmit", 200), (None, None, 401)])
+        self.assertEqual(rows[1]["from"], "203.0.113.5")
+        for secret in ("private", self.key, "mp_guess"):
+            self.assertNotIn(secret, text)
+
+    def test_nobody_signs_with_another_name_from_elsewhere(self):
+        self.there("UserPromptSubmit", prompt=wake("one"))
+        for n, by in enumerate((["--by", B], [f"--by={B}"], ["--b", B], [f"--b={B}"])):
+            self.assertIn('"code": 0', self.ask(key=self.key, session=A, argv=["task", f"thing number {n}", "--done-when", f"the thing {n} is seen", *by])[1])
+        self.assertEqual(self.db("select distinct agent from plan_events where action = 'add'"), [(A,)])
+
     def test_nothing_is_lost_while_the_door_is_closed(self):
         self.shut()
         r = self.there("UserPromptSubmit", prompt=wake("said while it was down"))
@@ -734,23 +775,28 @@ class Elsewhere(Case):
         self.hook("UserPromptSubmit", prompt='<cross-session-message from="x">I finished</cross-session-message>')
         self.assertEqual(self.db("select text from requests where source = 'typed'"), [("add a button",), ("<my-button> does not show, fix it",)])
 
-    def test_an_outage_is_told_once_when_it_starts_and_once_when_it_ends(self):
+    def test_an_outage_is_told_to_the_owner_once_at_most(self):
         said = lambda r: r.get("hookSpecificOutput", {}).get("additionalContext", "")
         self.shut()
-        self.assertIn("say so to the owner", said(self.there("UserPromptSubmit", prompt=wake("first", "cmsg_AAAAm1"))))
+        for n, words in ((0, "zero"), (1, "first")):  # two messages before the first turn ends: neither asks for a notice
+            text = said(self.there("UserPromptSubmit", prompt=wake(words, f"cmsg_AAAAm{n}")))
+            self.assertIn("Do not write to the owner", text)
+            self.assertNotIn("already told", text)
+        self.assertEqual(self.there("Stop", stop_hook_active=True), {})  # stopped for another reason: not told yet
         self.assertEqual(self.there("Stop")["decision"], "block")
         for n in (2, 3):
             text = said(self.there("UserPromptSubmit", prompt=wake(f"number {n}", f"cmsg_AAAAm{n}")))
-            self.assertIn("do not repeat it", text)
+            self.assertIn("already told", text)
             self.assertIn("NOT in the task list", text)
             self.assertEqual(self.there("Stop"), {})
         self.open_door(self.port)
         r = self.there("Stop")
-        self.assertIn("Stored late: first; number 2; number 3", r["reason"])
+        self.assertIn("Stored late: zero; first; number 2; number 3", r["reason"])
+        self.assertIn("Nothing to write to the owner", r["reason"])
         self.assertNotIn("connection is back", json.dumps(self.there("UserPromptSubmit", prompt=wake("fourth", "cmsg_AAAAm4"))))
-        self.assertEqual(self.db("select text from requests where source = 'typed'"), [("first",), ("number 2",), ("number 3",), ("fourth",)])
+        self.assertEqual(self.db("select text from requests where source = 'typed'"), [("zero",), ("first",), ("number 2",), ("number 3",), ("fourth",)])
         self.shut()
-        self.assertIn("say so to the owner", said(self.there("UserPromptSubmit", prompt=wake("fifth", "cmsg_AAAAm5"))))
+        self.assertNotIn("already told", said(self.there("UserPromptSubmit", prompt=wake("fifth", "cmsg_AAAAm5"))))
         self.assertEqual(self.there("Stop")["decision"], "block")
         self.open_door(self.port)
         self.assertIn("Stored late: fifth", said(self.there("UserPromptSubmit", prompt=wake("sixth", "cmsg_AAAAm6"))))

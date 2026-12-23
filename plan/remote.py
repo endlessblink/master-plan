@@ -5,8 +5,8 @@ It keeps no tasks. Hook events and commands go over https to the one database (d
   MASTER_PLAN_URL   the door's address; set, it switches this mode on
   MASTER_PLAN_KEY   only where nothing adds the key to the request; in a claude.ai environment a network secret does
 
-A message that could not be delivered is kept here and sent again at the next step. The owner hears of it once when the connection
-drops, and once when it is back with what was stored late; not at every message in between.
+A message that could not be delivered is kept here and sent again at the next step. The owner hears of it at most once per outage in a
+conversation, when a turn ends; no message asks for a notice, and coming back is told to the agent only.
 """
 from __future__ import annotations
 
@@ -134,7 +134,7 @@ def hook(p: dict, tool: str) -> None:
     keep(log, sent)
     if not failed and not rows and any("told" in o for o in outage):
         late = "; ".join(o["late"] for o in outage if "late" in o)
-        back = f"Master Plan: the connection is back. Stored late: {late or 'nothing was waiting'}. Tell the owner that once, in one line."
+        back = f"Master Plan: the connection is back. Stored late: {late or 'nothing was waiting'}. Nothing to write to the owner about it."
         said = json.loads(out) if out else {}
         if event == "UserPromptSubmit":
             ctx = said.get("hookSpecificOutput", {}).get("additionalContext", "")
@@ -153,18 +153,20 @@ def hook(p: dict, tool: str) -> None:
     told = any("told" in o for o in outage)
     if not outage:
         outage = [{"down": failed}]
-    if event == "Stop" and rows and not told:
+    tell = event == "Stop" and rows and not told and not p.get("stop_hook_active")  # the only place that asks for a notice
+    if tell:
         outage.append({"told": True})
     keep(down, outage)
     print(f"master-plan: {failed}", file=sys.stderr)
     if owner:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext":
               f"Master Plan: {failed}. This message is NOT in the task list yet; it is kept here and sent again at every step. "
-              + ("The owner was already told that the connection is down: do not repeat it, and do not say this was recorded." if told else
-                 "If it is still not delivered when you finish, say so to the owner in one line.")}}))
-    elif event == "Stop" and rows and not told and not p.get("stop_hook_active"):
+              "Do not write to the owner about it" + (", they were already told" if told else ": if it is needed you will be asked once, when you finish")
+              + ". Do not say it was recorded."}}))
+    elif tell:
         print(json.dumps({"decision": "block", "reason": f"Not finished yet. Master Plan: {failed}, so {len(rows)} message(s) of this conversation are "
-                          "NOT in the task list. Tell the owner that in one line, with what was asked, so it is not lost, and that you will tell them when it is back. Then finish."}))
+                          "NOT in the task list yet. Tell the owner in one line that the list cannot be reached, and that what they write is kept and stored by itself when it is back. "
+                          "Say it only this once, also if they write again. Then finish."}))
 
 
 def command(argv: list, me: str) -> int:

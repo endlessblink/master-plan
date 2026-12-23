@@ -66,7 +66,10 @@ conversation's own file, at every message and before the agent finishes, and sto
 One message can reach both the main chat and the thread that was opened for it. It is stored once, but each of the two has to say what
 became of it, and sees what the other wrote. Settling it in one place does not hide it from the other.
 
-When the door does not answer, the message is kept in the thread and sent again at every step, and the agent has to tell the owner: once when the connection drops, and once when it is back, with what was stored late.
+The door answers nothing without a key. Twenty wrong keys from one address within ten minutes shut that address out for a quarter of an
+hour. Every request is written to `door.log` beside the settings, without the words. `door --remove-key` closes a key at once.
+
+When the door does not answer, the message is kept in the thread and sent again at every step, and the agent has to tell the owner once at most, at the end of the turn in which the connection dropped. When it is back, only the agent hears what was stored late.
 A real claude.ai cloud thread has not been tried yet; the tests use the real command and hook, and Claude Code itself with no project on its side.
 
 ### Commands

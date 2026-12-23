@@ -9,6 +9,8 @@
   POST /run    one command of a conversation the door already knows, from a short list, always under that conversation's own name
 
 A conversation belongs to the project its first message came from (`setup --channel`). It cannot name a folder.
+Nothing is answered without a key. An address that keeps trying wrong keys is shut out for a while, and every request is written to
+door.log beside the settings: when, from where, which key, which event or command, the answer; never the words.
 """
 from __future__ import annotations
 
@@ -20,6 +22,8 @@ import re
 import secrets
 import subprocess
 import sys
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -28,20 +32,58 @@ sys.path.insert(0, str(HERE))
 COMMANDS = {"task", "edit", "settle", "approve", "claim", "next", "touch", "release", "handoff", "done", "drop", "today", "requests", "show", "list", "report"}
 EVENTS = {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"}
 LIMIT = 1_000_000
+WRONG, WITHIN, SHUT_OUT = 20, 600, 900  # so many wrong keys in so many seconds, and the address waits this long
+LOG_LIMIT = 5_000_000
+
+
+class Guard:
+    """Wrong keys, counted by address. A missing key is refused but not counted: a conversation without the secret is no attack."""
+
+    def __init__(self):
+        self.lock, self.wrong, self.out = threading.Lock(), {}, {}
+
+    def shut(self, who: str) -> bool:
+        with self.lock:
+            return self.out.get(who, 0) > time.monotonic()
+
+    def miss(self, who: str) -> None:
+        now = time.monotonic()
+        with self.lock:
+            self.out = {k: t for k, t in self.out.items() if t > now}
+            self.wrong = {k: v for k, v in self.wrong.items() if v[-1] > now - WITHIN}
+            tries = [t for t in self.wrong.get(who, []) if t > now - WITHIN] + [now]
+            self.wrong[who] = tries
+            if len(tries) >= WRONG:
+                self.out[who] = now + SHUT_OUT
+                del self.wrong[who]
+
+
+GUARD, LOG_LOCK = Guard(), threading.Lock()
+
+
+def log(**row) -> None:
+    import backup
+    f = backup.home() / "door.log"
+    with LOG_LOCK:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        if f.exists() and f.stat().st_size > LOG_LIMIT:
+            f.replace(f.with_suffix(".log.1"))
+        with f.open("a", encoding="utf-8") as out:
+            out.write(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **row}, ensure_ascii=False) + "\n")
 
 
 def digest(key: str) -> str:
     return hashlib.sha256(key.encode()).hexdigest()
 
 
-def channels_for(auth: str) -> list | None:
-    """The projects this key opens; None for no key or a wrong one."""
+def key_for(auth: str) -> tuple | None:
+    """The key's name and the projects it opens; None for no key or a wrong one."""
     import master_plan
     got = digest(auth[7:].strip()) if auth.startswith("Bearer ") else ""
     found = None
-    for k in (master_plan.config().get("keys") or {}).values():
+    for name, k in (master_plan.config().get("keys") or {}).items():
         if hmac.compare_digest(got, k["sha256"]):
-            found = k["channels"]
+            found = (name, k["channels"])
     return found
 
 
@@ -92,10 +134,10 @@ def do_run(p: dict, allowed: list) -> dict:
         return {"code": 2, "err": "refused: this conversation is not connected to a project here\n"}
     rest, i = [argv[0]], 1
     while i < len(argv):  # a conversation speaks only for itself
-        if argv[i] == "--by":
+        if argv[i] in ("--by", "--b"):
             i += 2
             continue
-        if not argv[i].startswith("--by="):
+        if not argv[i].startswith(("--by=", "--b=")):
             rest.append(argv[i])
         i += 1
     if "--commit" in rest and rest[0] == "done":  # work pushed from elsewhere is not in this copy yet
@@ -107,10 +149,11 @@ def do_run(p: dict, allowed: list) -> dict:
 class Door(BaseHTTPRequestHandler):
     server_version, sys_version, timeout = "master-plan", "", 30
 
-    def log_message(self, fmt, *args):  # never the words of a message
-        print(f"{self.command} {self.path[:40]} {args[1] if len(args) > 1 else ''}", file=sys.stderr, flush=True)
+    def log_message(self, fmt, *args):  # every request has its own line in door.log
+        pass
 
     def answer(self, code: int, body: dict) -> None:
+        log(**{"from": self.who(), "key": self.key, "do": f"{self.command} {self.path[:40]}", **self.what, "answer": code})
         data = json.dumps(body, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -120,10 +163,35 @@ class Door(BaseHTTPRequestHandler):
         self.wfile.write(data)
         self.close_connection = True
 
+    def who(self) -> str:
+        """The caller's address: the last one written by the tunnel or proxy in front, which is the only thing that can reach this port."""
+        return self.headers.get("X-Forwarded-For", "").split(",")[-1].strip()[:60] or self.client_address[0]
+
+    def allowed(self) -> list | None:
+        """The projects this request may touch; None when it was already refused."""
+        self.key, self.what, auth = None, {}, self.headers.get("Authorization", "")
+        if GUARD.shut(self.who()):
+            self.answer(429, {"error": "wait"})
+            return None
+        found = key_for(auth)
+        if not found:
+            if auth.strip() not in ("", "Bearer"):
+                GUARD.miss(self.who())
+            self.answer(401, {"error": "no"})
+            return None
+        self.key = found[0]
+        return found[1]
+
+    def refuse(self):
+        if self.allowed() is not None:
+            self.answer(405, {"error": "no"})
+
+    do_GET = do_HEAD = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = refuse
+
     def do_POST(self):
-        allowed = channels_for(self.headers.get("Authorization", ""))
+        allowed = self.allowed()
         if allowed is None:
-            return self.answer(401, {"error": "no"})
+            return
         try:
             size = int(self.headers.get("Content-Length") or 0)
         except ValueError:
@@ -135,7 +203,12 @@ class Door(BaseHTTPRequestHandler):
             return self.answer(404, {"error": "no"})
         try:
             p = json.loads(self.rfile.read(size))
-            self.answer(200, do(p if isinstance(p, dict) else {}, allowed))
+            p = p if isinstance(p, dict) else {}
+            argv, me = p.get("argv"), str(p.get("session") or p.get("session_id") or "")
+            first = argv[0] if isinstance(argv, list) and argv else None
+            known = isinstance(first, str) and first in COMMANDS
+            self.what = {"what": first if known else "refused command" if argv else str(p.get("hook_event_name"))[:30], "session": me[-12:]}
+            self.answer(200, do(p, allowed))
         except ValueError:
             self.answer(400, {"error": "json"})
         except (RuntimeError, OSError, subprocess.SubprocessError) as e:
