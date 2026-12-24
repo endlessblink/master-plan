@@ -136,6 +136,12 @@ master-plan-board on
 
 ---
 
+## Taking Tasks with Watchpost
+
+Several agents can work on this repo at once. To pick up a task, run `wp-task next --project <this repo>`; it claims one free task and prints the branch, worktree and PR line to use. Renew with `wp-task touch`, and give it back with `wp-task release` if you stop early. See the full claiming rules in this repo's [`CLAUDE.md`](CLAUDE.md).
+
+---
+
 ## Deep-Dive Docs
 
 - [Helper Ownership Lifecycle](docs/board-helper-lifecycle.md)
