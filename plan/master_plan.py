@@ -96,7 +96,7 @@ def find_moved(root: Path, sure: str = "") -> None:
     """The project's folder was renamed or moved: its settings, copies and waiting changes come along. Known by what the project itself says,
     or by its owner (`sure`: the folder it was in)."""
     c = config()
-    known = {*(c.get("shared") or {}), *(c.get("messages") or {}), *(c.get("channels") or {}).values()}
+    known = {*(c.get("shared") or {}), *(c.get("left") or {}), *(c.get("off") or []), *(c.get("messages") or {}), *(c.get("channels") or {}).values()}
     gone = [k for k in known if not Path(k).exists()]
     if not sure and (str(root) in known or not gone):
         return
@@ -117,7 +117,8 @@ def find_moved(root: Path, sure: str = "") -> None:
         return
     import shared
     with change_config() as c:
-        for part in ("shared", "messages"):
+        c["off"] = [str(root) if x == old else x for x in c.get("off") or []]
+        for part in ("shared", "messages", "left", "channels_off", "bring"):
             if old in (c.get(part) or {}):
                 c[part][str(root)] = c[part].pop(old)
         for k, v in (c.get("channels") or {}).items():
@@ -128,7 +129,7 @@ def find_moved(root: Path, sure: str = "") -> None:
         a.rename(b)
     if shared.state_file(Path(old)).exists() and not shared.state_file(root).exists():
         shared.state_file(Path(old)).rename(shared.state_file(root))
-    for f in (backup.home() / "spool").glob(a.name + ".jsonl*"):
+    for f in [*(backup.home() / "spool").glob(a.name + ".jsonl*"), *(backup.home() / "not-stored").glob(a.name + "-*.json")]:
         f.rename(f.with_name(b.name + f.name[len(a.name):]))
     shutil.rmtree(backup.home() / "sessions", ignore_errors=True)
 
@@ -561,6 +562,8 @@ def cmd_undo(args, root: Path) -> int:
             back = "on" if e[0].split()[1] == "off" else "off"
             if rules.on(conn, args.id) == (back == "on"):
                 raise Refused(f"refused: the rule {args.id} is {back} already")
+            if back == "off":
+                raise Refused(f"refused: a rule goes off only on the owner's own message: `rule {args.id} off --request R-…`")
             with conn:
                 rules.set_meta(conn, f"rule.{args.id}", back)
                 rules.event(conn, "-", "undo", None, None, args.by, f"the rule {args.id} is {back} again: {args.why}")
@@ -1010,6 +1013,8 @@ def cmd_rule(args, root: Path) -> int:
     with plan_db.open_db(root) as conn:
         need_rules(conn)
         if args.name:
+            if rules.on(conn, args.name) == (args.state == "on"):
+                raise Refused(f"refused: the rule {args.name} is {args.state} already")
             with conn:
                 r = rules.owner_words(conn, args.request, None, f"switching the rule {args.name} {args.state}")
                 if args.state == "off" and args.name in RULE_OFF:  # these two guard the record itself, so no sentence is read into it

@@ -417,8 +417,10 @@ def trouble(root: Path) -> str:
         return ("the list of this project is no longer on the task server: it was taken off there. What is written stays only on this computer. "
                 "`unshare` makes the copy here a list of its own again, or `share` after that puts it back on the server")
     held = aside(root)
+    if not held and to_bring(root):
+        return "part of what was written here while this computer was apart from the shared list is still on its way there; `sync` finishes it, and nothing is lost"
     if not held:
-        return ""
+        return s_said if (s_said := state(root).get("brought")) else ""
     texts = [str(r.get("text") or "") for _, op in held for r in op.get("rows") or []]
     return (f"{len(held)} message(s) could not be stored on the task server since {str(held[0][1].get('since') or '')[:16].replace('T', ' ')} UTC. Nothing is lost: they are in the list on this computer "
             f"and are sent again by themselves" + (": " + "; ".join(f"\"{' '.join(t.split())[:120]}\"" for t in texts[:3]) if texts else ""))
@@ -496,7 +498,7 @@ def queue(conn, op: dict, how: str = "waits") -> None:
 def queue_request(conn, root: Path, r: dict, session: str, source: str, key: str | None) -> None:
     """A message that was written into the copy here outside an operation (a hand edit, a message saved aside): it has to reach the server."""
     if link(root) and not os.environ.get("MASTER_PLAN_ROOT"):
-        op = new_op("request", session, text=r["text"], source=source, key=key)
+        op = new_op("request", session, text=r["text"], source=source, key=key, **({"at": r["at"]} if r.get("at") else {}))
         queue(conn, op)
         conn.execute("insert into op_made (op_id, id) values (?, ?)", (op["id"], r["id"]))
 
@@ -580,7 +582,7 @@ def run_here(argv: list, root: Path, by: str) -> tuple[int, str]:
     return code, out.getvalue()
 
 
-def command(argv: list, root: Path, l: dict, me: str) -> int:
+def command(argv: list, root: Path, l: dict, me: str, oid: str = "") -> int:
     """One command of an agent on this computer, for a project whose list is on the server."""
     import door
     import plan_db
@@ -588,7 +590,8 @@ def command(argv: list, root: Path, l: dict, me: str) -> int:
     if name in HERE_ONLY or name.startswith("-") or not name:
         return plan_db.main(["--cwd", str(root), *argv])
     if name not in door.COMMANDS:
-        print(f"refused: this project's list is on the server; from here you can use: {', '.join(sorted(door.COMMANDS))}", file=sys.stderr)
+        print(f"refused: this project's list is on the server; from here you can use: {', '.join(sorted(door.COMMANDS))}"
+              + (". A rule is switched on the computer of the task server, in that project's folder; the owner can ask an agent there" if name == "rule" else ""), file=sys.stderr)
         return 2
     argv, given = spoken_for(argv)
     by = given or me
@@ -605,6 +608,7 @@ def command(argv: list, root: Path, l: dict, me: str) -> int:
                 sys.stdout.write(out)
                 return code
             op = new_op("command", by, argv=argv, **seen_commits(argv, root), tasks=os.environ.get("MASTER_PLAN_SEEN_TASKS", ""))
+            op["id"] = oid or op["id"]
             why = ""
             try:
                 r = exchange(root, l, [op])[0]
@@ -635,7 +639,7 @@ def with_trouble(root: Path, event: str, out: str) -> str:
     note = trouble(root) if event in ("SessionStart", "UserPromptSubmit") else ""
     if not note or event != "SessionStart" and state(root).get("told", 0) > time.time() - 6 * 3600:
         return out
-    set_state(root, told=time.time())
+    set_state(root, told=time.time(), brought="")
     try:
         x = json.loads(out) if out.strip() else {"hookSpecificOutput": {"hookEventName": event, "additionalContext": ""}}
         x["hookSpecificOutput"]["additionalContext"] = f"Tell the owner in one line: {note}.\n\n{x['hookSpecificOutput']['additionalContext']}".strip()
@@ -648,6 +652,7 @@ def hook(p: dict, root: Path, l: dict, tool: str, first: bool, run) -> None:
     """One hook event for a shared project: answered by the server, or from the copy here (`run`), and then a message waits in line."""
     import hook as h
     import remote
+    import rules
     event, me = p.get("hook_event_name"), h.agent_of(p)
     p.setdefault("delivery", uuid.uuid4().hex)
     log = backup.home() / "sent" / f"{re.sub(r'[^A-Za-z0-9._-]', '_', me)}.jsonl"
@@ -657,7 +662,7 @@ def hook(p: dict, root: Path, l: dict, tool: str, first: bool, run) -> None:
     missed = [(i, remote.shorten(t)) for i, t in missed]
     p = {**p, **{k: remote.shorten(p[k]) for k in ("prompt", "user_prompt") if isinstance(p.get(k), str)}}
     sent = {k: p[k] for k in ("hook_event_name", "session_id", "prompt", "user_prompt", "agent_id", "delivery", "source", "turn_id", "stop_hook_active") if k in p}
-    op = new_op("hook", me, event={**sent, "first": first, "missed": list(dict.fromkeys(t for _, t in missed)), "codex": me.startswith("codex:")}, tool=tool, automated=automated)
+    op = new_op("hook", me, at=rules.began(), event={**sent, "first": first, "missed": list(dict.fromkeys(t for _, t in missed)), "codex": me.startswith("codex:")}, tool=tool, automated=automated)
     p["missed"] = op["event"]["missed"]
     with one_at_a_time(root, 6):
         try:
@@ -681,6 +686,11 @@ def hook(p: dict, root: Path, l: dict, tool: str, first: bool, run) -> None:
                     os.environ.pop("MASTER_PLAN_OFFLINE") if was is None else None
         if missed:
             remote.keep(log, [{"id": i} for i in known | {i for i, _ in missed}])
+    if event == "Stop" and to_bring(root) and not os.environ.get("MASTER_PLAN_GONE"):  # a join that was cut off: a little more of it each time
+        with contextlib.suppress(Unreachable, OSError, TimeoutError, sqlite3.Error), contextlib.redirect_stderr(io.StringIO()):
+            came = bring(root, me, 5)
+            if not came.get("more"):
+                set_state(root, brought=json.dumps(came, ensure_ascii=False)[:1500], told=0)
 
 
 # ---------- the server ----------
@@ -1137,6 +1147,9 @@ def cmd_join(args, root: Path) -> int:
     os.environ.pop("MASTER_PLAN_LOCAL", None)
     was_on, again, gone_from = master_plan.is_on(root), False, left(root)
     gone_from = gone_from if gone_from.get("name") == args.name else {}
+    if was_on and not gone_from:  # a join that was cut off, and then somebody wrote here: that goes along, and nothing from before it
+        cut_off = (master_plan.config().get("joining") or {}).get(str(root)) or {}
+        gone_from = cut_off if cut_off.get("name") == args.name else {}
     if was_on:
         with plan_db.open_db(root) as conn:
             again = bool(loose(conn))  # a copy of that very list; what was written here since goes there (`took back`)
@@ -1157,6 +1170,12 @@ def cmd_join(args, root: Path) -> int:
             with closing(backup.reader(old, 15)) as c:
                 backup.copy(c, before)
                 first = (c.execute("select max(rowid) from requests").fetchone()[0] or 1) if c.execute("select 1 from sqlite_master where name = 'requests'").fetchone() else 1
+        if not was_on:
+            top = lambda c, t: c.execute(f"select coalesce(max(rowid), 0) from {t}").fetchone()[0] if c.execute("select 1 from sqlite_master where name = ?", (t,)).fetchone() else 0
+            with closing(backup.reader(before, 15) if before else sqlite3.connect(":memory:")) as c:
+                mark = {"name": args.name, "at": rules.now_iso(), "tasks": top(c, "tasks"), "requests": top(c, "requests"), "events": top(c, "plan_events")}
+            with master_plan.change_config() as c:
+                c.setdefault("joining", {})[str(root)] = mark
         if was_on:
             pass  # the list that is on here gives way to the shared one it came from
         elif got["messages_only"]:
@@ -1172,19 +1191,27 @@ def cmd_join(args, root: Path) -> int:
         key = got.get("key") or (c.get("server") or {}).get("key")
         c["server"] = {"url": url, "admin": admin, "computer": computer, "key": key}
         c.setdefault("shared", {})[str(root)] = {"url": url, "key": key, "project": args.name, "replica": f"{computer}-{secrets.token_hex(4)}"}
+        if gone_from and before:
+            c.setdefault("bring", {})[str(root)] = {"from": gone_from, "before": str(before), "by": args.by or "", "done": {}}
     set_state(root, rev="", base=0, quiet_until=0, seq=0, gone=False, **({} if again else {"first": first}))
     try:
         exchange(root, link(root), [], always=True)
     except BaseException as e:
         cut(root)
+        with master_plan.change_config() as c:
+            (c.get("bring") or {}).pop(str(root), None)
         raise Refused(f"{e} This computer did not join; run it again when the server answers.") from None if isinstance(e, Unreachable) else e
-    came = bring(root, gone_from, before, args.by or "") if gone_from and before else {}
+    try:
+        came = bring(root)
+    except Unreachable as e:
+        came = {"note": f"{e}. The rest of what was written here while it was apart goes to the shared list with the next `sync`"}
     with master_plan.change_config() as c:
-        (c.get("left") or {}).pop(str(root), None)
+        for part in ("left", "joining"):
+            (c.get(part) or {}).pop(str(root), None)
     with plan_db.open_db(root) as conn:
         n = [conn.execute(f"select count(*) from {t}").fetchone()[0] for t in ("tasks", "requests")]
     print(json.dumps({"ok": True, "project": args.name, "folder": str(project), "tasks": n[0], "messages": n[1],
-                      **came, **({"list_from_before": str(before), "note": "what was written here while it was apart is in the shared list now, under the new numbers in brought_along; tell the owner in one line what came along"} if came.get("brought_along") else {}),
+                      **came,
                       **({"list_from_before": str(before), "note": "this folder had a list of its own from before. It is kept in that file and was not joined; tell the owner"} if before and not gone_from else {})}, ensure_ascii=False))
     return 0
 
@@ -1220,28 +1247,77 @@ def apart(root: Path) -> str:
             f"`join --name {l['name']}` goes back to it and brings along what was written here since") if l else ""
 
 
-def bring(root: Path, gone_from: dict, before: Path, by: str) -> dict:
-    """After coming back: the open tasks and messages written here while it was apart go to the shared list, each under a new number there."""
-    out, stay = {}, []
+def to_bring(root: Path) -> dict:
+    """What `join` still has to take to the shared list; it is written down before the first step, so a join that was cut off is finished later."""
+    import master_plan
+    return (master_plan.config().get("bring") or {}).get(str(root)) or {}
+
+
+def bring(root: Path, by: str = "", seconds: float = 0) -> dict:
+    """After coming back: the open tasks and the messages written here while it was apart go to the shared list, each under a new number there.
+    What was done meanwhile to a task that was shared before is not repeated by itself: it is named, so that somebody does what is still right."""
+    import master_plan
+    todo = to_bring(root)
+    if not todo:
+        return {}
+    since, before, by, end = todo["from"], Path(todo["before"]), by or todo.get("by") or "master-plan:join", time.monotonic() + seconds
+    if not before.exists():
+        with master_plan.change_config() as c:
+            c["bring"].pop(str(root), None)
+        return {"not_brought": f"{before} is gone, and with it what was written here while it was apart"}
     with closing(backup.reader(before, 15)) as c:
         c.row_factory = sqlite3.Row
         tasks = c.execute("select t.id, t.title, t.status, t.priority, coalesce(d.done_when, '') done_when, coalesce(d.details, '') details from tasks t left join task_details d on d.task_id = t.id "
-                          "where t.rowid > ? order by t.rowid", (gone_from["tasks"],)).fetchall()
-        said = c.execute("select id, text, state from requests where rowid > ? and source in ('typed', 'reported') and state = 'new' order by rowid", (gone_from["requests"],)).fetchall()
+                          "where t.rowid > ? order by t.rowid", (since["tasks"],)).fetchall()
+        said = c.execute("select id, text, state, note from requests where rowid > ? and source in ('typed', 'reported') order by rowid", (since["requests"],)).fetchall()
+        tied = c.execute("select request_id, task_id from request_tasks").fetchall()
+        old = c.execute("select e.task_id, t.title, e.action, e.new_status, e.reason from plan_events e join tasks t on t.id = e.task_id where e.id > ? and t.rowid <= ? and e.action != 'doubt' order by e.id",
+                        (since.get("events", 1 << 60), since["tasks"])).fetchall()
+    done = dict(todo.get("done") or {})
+
+    def once(i: str, argv: list) -> str:
+        """Each thing under a name of its own: sent a second time after a cut, the server knows it."""
+        if i not in done:
+            got = to_server(root, argv, by, hashlib.sha256(f"{since['at']} {before.name} {i}".encode()).hexdigest()[:32])
+            with master_plan.change_config() as c:
+                c["bring"][str(root)]["done"] = {**(c["bring"][str(root)].get("done") or {}), i: got}
+            done[i] = got
+        return done[i]
+    stay = []
     for x in tasks:
         if x["status"] in ("done", "dropped"):
             continue
+        if seconds and time.monotonic() > end:
+            return {"more": True}
         argv = ["task", x["title"], "--done-when", x["done_when"] or "as it was meant when it was written", "--priority", x["priority"] if x["priority"] in ("P0", "P1", "P2", "P3") else {"high": "P1", "low": "P3"}.get(x["priority"], "P2"), "--why", f"written on a computer that was apart from this list ({x['id']} there)"]
-        out[x["id"]] = to_server(root, [*argv, *(["--details", x["details"]] if x["details"] else [])], by) or stay.append(f"{x['id']} {x['title']}")
+        once(x["id"], [*argv, *(["--details", x["details"]] if x["details"] else [])]) or stay.append(f"{x['id']} {x['title']}")
     for x in said:
-        out[x["id"]] = to_server(root, ["report", "--message", "apart-" + hashlib.sha256((gone_from["at"] + x["id"] + x["text"]).encode()).hexdigest()[:24], "--text", x["text"]], by) or stay.append(f"{x['id']} {x['text'][:200]}")
-    return {**({"brought_along": {k: v for k, v in out.items() if v}} if any(out.values()) else {}), **({"only_in_the_file": stay} if stay else {})}
+        if seconds and time.monotonic() > end:
+            return {"more": True}
+        new = once(x["id"], ["report", "--message", "apart-" + hashlib.sha256((since["at"] + x["id"] + x["text"]).encode()).hexdigest()[:24], "--text", x["text"]])
+        if not new:
+            stay.append(f"{x['id']} {x['text'][:200]}")
+        elif x["state"] != "new":  # it was settled there: it does not come back as something open
+            ids = [done.get(t["task_id"]) or (t["task_id"] if t["task_id"] not in {y["id"] for y in tasks} else "") for t in tied if t["request_id"] == x["id"]]
+            why = f"settled on a computer that was apart from this list: {(x['note'] or 'its task was done there')[:300]}"
+            once(x["id"] + " settled", ["settle", new, *(y for i in ids if i for y in ("--link", i)), "--because", why] if any(ids) else ["settle", new, "--answered", why, "--because", why])
+    with master_plan.change_config() as c:
+        c["bring"].pop(str(root), None)
+    out = {k: v for k, v in done.items() if v and " " not in k}
+    changed = [f"{e['task_id']} {e['title'][:80]}: {e['action']}{' to ' + e['new_status'] if e['new_status'] else ''}{', ' + ' '.join(e['reason'].split())[:120] if e['reason'] else ''}" for e in old]
+    return {**({"brought_along": out} if out else {}), **({"only_in_the_file": stay} if stay else {}),
+            **({"changed_while_apart_and_NOT_taken_over": changed[-40:]} if changed else {}), "list_from_before": str(before),
+            "note": " ".join(x for x in ("The open tasks and messages written here while it was apart are in the shared list now, under the new numbers in brought_along." if out else "",
+                                         "These changes to shared tasks were made here meanwhile and are NOT in the shared list: look at each task and do again what is still right." if changed else "",
+                                         "Tell the owner in one line." if out or changed or stay else "Nothing was written here while it was apart.") if x)}
 
 
-def to_server(root: Path, argv: list, by: str) -> str:
+def to_server(root: Path, argv: list, by: str, oid: str) -> str:
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        code = command(argv, root, link(root), by)
+        code = command([*argv, "--by", by], root, link(root), by, oid)
+    if code == 4:
+        raise Unreachable(err.getvalue().strip()[-300:])
     if code:
         print(f"master-plan: not brought along: {err.getvalue().strip()[-300:]}", file=sys.stderr)
     try:
@@ -1261,7 +1337,8 @@ def leave(root: Path) -> dict:
             exchange(root, l, [], always=True)
             note = f"the list stays on the server for the other computers and the cloud conversations; what is written here from now on does not go there. `join --name {l['project']}` connects again"
             with plan_db.open_db(root) as conn:
-                mark = {"name": l["project"], "at": rules.now_iso(), **{t: conn.execute(f"select coalesce(max(rowid), 0) from {t}").fetchone()[0] for t in ("tasks", "requests")}}
+                mark = {"name": l["project"], "at": rules.now_iso(), **{t: conn.execute(f"select coalesce(max(rowid), 0) from {t}").fetchone()[0] for t in ("tasks", "requests")},
+                        "events": conn.execute("select coalesce(max(id), 0) from plan_events").fetchone()[0]}
             with master_plan.change_config() as c:
                 c.setdefault("left", {})[str(root)] = mark
         except NotHere:
@@ -1339,8 +1416,9 @@ def cmd_sync(args, root: Path) -> int:
             with one_at_a_time(r, 30):
                 exchange(r, l, [], always=True)
             import plan_db
+            came = bring(r)
             with plan_db.open_db(r) as conn:
-                out[r.name] = {"waiting": conn.execute("select count(*) from outbox").fetchone()[0], "conflicts": [c["id"] for c in open_conflicts(conn)]}
+                out[r.name] = {**came, "waiting": conn.execute("select count(*) from outbox").fetchone()[0], "conflicts": [c["id"] for c in open_conflicts(conn)]}
         except (Unreachable, OSError, sqlite3.Error) as e:
             bad, out[r.name] = 1, f"{e}; {count_waiting(r)} change(s) wait here"
     print(json.dumps({"ok": not bad, **out}, ensure_ascii=False))

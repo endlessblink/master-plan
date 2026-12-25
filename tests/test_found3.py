@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from unittest import mock
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent / "plan")]
 import backup  # noqa: E402
@@ -98,6 +99,26 @@ class Off(tp.Case):
         for i in range(3): self.off("turn off master plan in project"); self.mp("start")
         self.assertEqual(self.db("select count(*) from tasks"),[(1,)])
 class Folder(tp.Case):
+    def test_a_message_longer_than_a_command_line_and_in_hebrew(self):
+        import door
+        self.mp("start")
+        text = "עברית 🙈 " * 30000
+        r = door.child("mp.py", ["--cwd", str(self.root), "report", "--message", "cmsg_01LongOne", "--by", A, "--text", text], "", {"MASTER_PLAN_HOME": self.env["MASTER_PLAN_HOME"], "MASTER_PLAN_LOCAL": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr[-300:])
+        self.assertEqual(dbq(self.root, "select text from requests")[0][0], text.strip())
+
+    def test_the_same_event_twice_when_the_second_had_to_wait(self):
+        import rules
+        self.mp("start")
+        began = lambda s: {"MASTER_PLAN_AT": f"2026-12-25T10:00:{s:02d}Z"}
+        c = sqlite3.connect(self.root / ".watchpost" / "db.sqlite")
+        c.row_factory = sqlite3.Row
+        for at, n in ((0, 1), (1, 1), (9, 2)):  # the second hook began with the first and was let in long after; the third is a message of its own
+            with mock.patch.dict(os.environ, began(at)):
+                rules.record_request(c, "please add one", A)
+            self.assertEqual(c.execute("select count(*) from requests").fetchone()[0], n)
+        c.close()
+
     def test_a_folder_with_a_hebrew_name(self):
         here = self.tmp / "הפרויקט של אבא 📁" / "sub"
         here.mkdir(parents=True)
@@ -155,6 +176,25 @@ class Join(test_found2.Moving):
                     self.assertEqual(r.returncode, 0, r.stderr[-300:])
                     self.hook("UserPromptSubmit", me=B, prompt=f"message {i} from here", cwd=lap, env=e)
                     self.assertEqual(dbq(lap, "select count(*) from requests where text = ?", f"message {i} from here"), [(1,)])
+
+    def test_j7_what_is_typed_after_a_join_that_was_killed_goes_along(self):
+        import textwrap
+        early = textwrap.dedent("""
+            import sys, os
+            sys.path.insert(0, sys.argv.pop(1))
+            import mp, shared, master_plan
+            real = shared.run_here
+            def stop(*a):
+                real(*a)
+                os._exit(9)
+            shared.run_here = stop
+            sys.exit(mp.main())""")
+        r = subprocess.run([sys.executable, "-c", early, str(PLAN), "join", "--name", "shop", *self.at], cwd=self.lap, env={**self.env, **self.e2}, capture_output=True)
+        self.assertEqual(r.returncode, 9, r.stderr)
+        self.say2("typed after the kill please")
+        r = self.join()
+        self.assertEqual(r.returncode, 0, r.stderr[-400:])
+        self.assertEqual(self.there("select count(*) from requests where text = 'typed after the kill please'"), [(1,)])
 
     def test_j5_killed_in_the_middle_of_a_write(self):
         d=self.lap/".watchpost"/"db.sqlite"; self.mp("start",cwd=self.lap,env=self.e2); self.say2("turn off master plan in laptop"); self.mp("off","--by",B,"--request","R-001","--why","asked by the owner",cwd=self.lap,env=self.e2)
@@ -218,6 +258,52 @@ class Leaving(test_found2.Moving):
         self.assertNotIn("left the shared list", self.run_mp("today", cwd=self.two, env=self.e2).stdout)
         self.second("sync")
         self.assertEqual(self.there("select count(*) from tasks where title = 'Written at work'"), [(1,)])
+
+    def test_a_join_that_was_killed_goes_on_later(self):
+        self.second("unshare")
+        said = [f"apart number {i} please" for i in range(6)]
+        for x in said:
+            self.hook("UserPromptSubmit", me=B, prompt=x, cwd=self.two, env=self.e2)
+        self.second("task", "Written at work", "--done-when", "it is seen at home", "--by", B)
+        there = lambda: self.there("select text from requests where text like 'apart number%' order by text")
+        p = subprocess.Popen([sys.executable, str(PLAN / "mp.py"), "join", "--name", "shop"], cwd=self.two, env={**self.env, **self.e2}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        for _ in range(600):
+            if len(there()) >= 2:
+                break
+            time.sleep(0.03)
+        kill(p)
+        self.assertLess(len(there()), 6)
+        self.assertIn("still on its way", str(self.hook("SessionStart", me=B, cwd=self.two, env=self.e2)))
+        for _ in range(4):
+            self.hook("Stop", me=B, cwd=self.two, env=self.e2)
+        self.second("sync")
+        self.assertEqual(there(), [(x,) for x in said], "each of them once")
+        self.assertEqual(self.there("select count(*) from tasks where title = 'Written at work'"), [(1,)])
+
+    def test_work_on_a_shared_task_while_apart_is_named(self):
+        self.second("unshare")
+        self.second("done", "T-001", *tp.Case.PROOF, *tp.Case.HIDDEN, "--by", B)
+        self.hook("UserPromptSubmit", me=B, prompt="please paint the gate too", cwd=self.two, env=self.e2)
+        rid = dbq(self.two, "select id from requests where text like '%gate%'")[0][0]
+        self.second("settle", rid, "--task", "Paint the gate :: the gate is green", "--by", B)
+        r = self.second("join", "--name", "shop")  # without the name of a conversation, as in a script
+        self.assertIn("T-001", str(r["changed_while_apart_and_NOT_taken_over"]))
+        self.assertIn("NOT in the shared list", r["note"])
+        self.assertNotIn("only_in_the_file", r)
+        self.assertEqual(self.there("select r.state, t.title from requests r join request_tasks q on q.request_id = r.id join tasks t on t.id = q.task_id where r.text like '%gate%'"), [("linked", "Paint the gate")])
+
+    def test_a_renamed_folder_keeps_a_message_the_server_refused(self):
+        self.line.state = "poison"
+        self.hook("UserPromptSubmit", me=B, prompt="this is the poison message please", cwd=self.two, env=self.e2)
+        for _ in range(6):
+            self.run_mp("sync", cwd=self.two, env=self.e2)
+        new = self.tmp / "two, renamed"
+        self.two.rename(new)
+        self.two = new
+        self.line.state = "up"
+        self.second("sync")
+        self.assertEqual(self.there("select count(*) from requests where text = 'this is the poison message please'"), [(1,)])
+        self.assertIn(("this is the poison message please",), dbq(new, "select text from requests"))
 
     def test_off_and_start_again_says_where_the_list_is(self):
         self.hook("UserPromptSubmit", me=B, prompt="turn off master plan in two", cwd=self.two, env=self.e2)

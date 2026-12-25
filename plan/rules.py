@@ -150,6 +150,11 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def began() -> str:
+    """When this event reached us. Waiting for the lock or for the server is not part of it."""
+    return os.environ.get("MASTER_PLAN_AT") or os.environ.get("MASTER_PLAN_BEGAN") or now_iso()
+
+
 def meta(conn: sqlite3.Connection, key: str) -> str | None:
     try:
         row = conn.execute("select value from plan_meta where key = ?", (key,)).fetchone()
@@ -277,7 +282,7 @@ def clean(text: str) -> str:
     return SECRETS.sub("[a key or token was removed here]", hook.whole(str(text or ""))).strip()
 
 
-def record_request(conn, text: str, session: str, source: str = "typed", key: str | None = None, quoted: bool = False) -> dict | None:
+def record_request(conn, text: str, session: str, source: str = "typed", key: str | None = None, quoted: bool = False, at: str = "") -> dict | None:
     """Store one message. None: the same message was already stored (a `key` seen before) and there is nothing new to say about it.
 
     One message can reach two conversations, such as a project's main chat and the thread it opened for the work. It stays one
@@ -285,10 +290,11 @@ def record_request(conn, text: str, session: str, source: str = "typed", key: st
     text = clean(text)
     if not text:
         return None
+    at = at if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", at) else began()
     digest = hashlib.sha256((key or text).encode()).hexdigest()
     was = conn.execute("select * from requests where text_hash = ?", (digest,)).fetchone() if key else None
     if not was and source == "typed" and session and not str(key or "").startswith("cmsg_") and conn.execute(
-            "select 1 from requests where session = ? and text = ? and source = 'typed' and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-5 seconds')", (session, text)).fetchone():
+            "select 1 from requests where session = ? and text = ? and source = 'typed' and at between strftime('%Y-%m-%dT%H:%M:%SZ', ?, '-5 seconds') and strftime('%Y-%m-%dT%H:%M:%SZ', ?, '+5 seconds')", (session, text, at, at)).fetchone():
         return None  # two hooks of one event (the tool is installed twice), or Enter pressed twice
     if was:
         if source == "reported" and was["source"] == "unseen":
@@ -315,10 +321,10 @@ def record_request(conn, text: str, session: str, source: str = "typed", key: st
         state = "ack"
     rid = next_request_id(conn)
     conn.execute("insert into requests (id, session, source, text, text_hash, at, state) values (?, ?, ?, ?, ?, ?, ?)",
-                 (rid, session or "", source, text, digest, now_iso(), state))
+                 (rid, session or "", source, text, digest, at, state))
     if str(key or "").startswith("cmsg_"):
         conn.execute("insert or ignore into from_chat (request_id, key) values (?, ?)", (rid, key))
-    return {"id": rid, "state": state, "text": text}
+    return {"id": rid, "state": state, "text": text, "at": at}
 
 
 def open_requests(conn, session: str | None = None) -> list[dict]:
@@ -473,8 +479,8 @@ def settle_request(conn, rid: str, by: str, task_ids: list[str], answered: str |
         state = r["state"] if state == "nothing" else state
     conn.execute("update requests set state = ?, note = ?, closed_at = ? where id = ?", (state, note, now_iso(), r["id"]))
     event(conn, r["id"], "request", r["state"], state, by, note or ", ".join(sorted(linked)))
-    if state in ("nothing", "answered") and r["state"] == "new" and r["source"] == "typed" and wants_something(r["text"]):
-        text = f"{r['id']} was put away without a task: \"{' '.join(r['text'].split())[:160]}\" ({' '.join((note or '').split())[:160]})"
+    if state in ("nothing", "answered") and r["state"] == "new" and r["source"] == "typed" and (state == "nothing" or wants_something(r["text"])):
+        text = f"{r['id']} was {'put away' if state == 'nothing' else 'answered'} without a task: \"{' '.join(r['text'].split())[:160]}\" ({' '.join((note or '').split())[:160]})"
         if state == "nothing":
             doubt(conn, r["id"], by, text)
         else:
@@ -725,12 +731,16 @@ very much so and fine well yes looks look close lgtm
 YES_ALONE = set("""works working approved approve great good perfect excellent yes lgtm close
 עובד עובדת מצוין מצויין מעולה מושלם נהדר טוב יופי סבבה אחלה כן לסגור תסגור מאשר מאשרת מאושר""".split())  # one of these has to be there: "ok thanks" is no yes
 NO = r"(?:not|never|no longer|cannot|can't|cant|\w+n't|dont|doesnt|didnt|isnt|wont|לא|אל|אין)"
-ASKED = re.compile(r"^\W*(?:is|does|did|are|has|have you|should|will|would|do you|can (?:you|i|we)|was|why|how|האם|למה|מדוע|מתי|איך)\b", re.I)
+WISH = re.compile(r"\b(?:can|could|would|will) you\b|\bwhy (?:don't|not)\b|\bplease\b|\b(?:let's|add|fix|make|change|remove|delete|build|create|write|update|move|put|send|look|need|want|missing|fails?|broken)\b"
+                  r"|\b(?:תוכל|תוכלי|אפשר|בבקשה|צריך|צריכה|רוצה|חסר|חסרה|שבור|להוסיף|לתקן|לשנות|למחוק|להוריד|תוסיף|תוסיפי|תתקן|תתקני|תשנה|תשני|תמחק|תוריד|תעשה|תכתוב|תבנה|תבדוק|תעדכן|תשלח|בוא|בואו)\b", re.I)
+ASKED = re.compile(r"^\W*(?:is|does|did|are|has(?! been)|have you|should|will|would|do you|can (?:you|i|we)|was|why|how|האם|למה|מדוע|מתי|איך)\b", re.I)
 ONLY_NO = re.compile(r"^\W*(?:no|nope|nah|not yet|not now|wait|stop|לא|עדיין לא|עוד לא|לא עכשיו|רגע|חכה|חכי)\W*$", re.I)
-NO_TROUBLE = re.compile(rf"\b(?:{NO}|no)\s+(?:(?:any|היו|היתה|הייתה|יותר)\s+)?(?:bad|problems?|issues?|errors?|bugs?|broken|fail\w*|crash\w*|רע|רעה|בעיות|בעיה|תקלות|תקלה|שגיאות|שבור\w*|נכשל\w*|קורס\w*)\b", re.I)
-NOT_YES = re.compile(rf"^\W*(?:no|nope|nah|not|wait|hold on|stop|{NO}|רגע|חכה|חכי|עדיין לא|עוד לא|טרם)\b|\b(?:broken|fails?|failed|failing|crash\w*|not yet|but|except|שבור\w*|נכשל\w*|תקול\w*|קורס\w*|עדיין לא|עוד לא|אבל|חוץ מ\w*)\b"
+NO_TROUBLE = re.compile(rf"\b(?:{NO}|no)\s+(?:(?:any|more|need to|היו|היתה|הייתה|יותר)\s+)?(?:bad|change|changes|problems?|issues?|errors?|bugs?|broken|fail\w*|crash\w*|stuck|hang\w*|complaints?|wrong|רע|רעה|בעיות|בעיה|תקלות|תקלה|שגיאות|שגיאה|תלונות|שבור\w*|נכשל\w*|נתקע\w*|תקוע\w*|קורס\w*)\b"
+                        r"|\b(?:stopped|no longer|לא|הפסיק) (?:crashing|failing|hanging|לקרוס|להיתקע)\b|^\W*(?:wait|hold on|רגע)\W+(?=(?:it |זה )?(?:works|עובד))", re.I)
+NOT_YES = re.compile(rf"^\W*(?:no|nope|nah|not|wait|hold on|stop|{NO}|רגע|חכה|חכי|עדיין לא|עוד לא|טרם)\b|\b(?:broken|fails?|failed|failing|crash\w*|not yet|but|except|errors?|stuck|hangs?|wrong|bad|nothing happens|does nothing|blank page|missing|still the same|same problem|try again|not really|almost|used to work|כמעט|שגיאה|שגיאות|תקוע\w*|נתקע\w*|לא קורה|אותו דבר|לא ממש|לא זה|שבור\w*|נכשל\w*|תקול\w*|קורס\w*|עדיין לא|עוד לא|אבל|חוץ מ\w*)\b"
                      rf"|\b{NO}\s+(?:\w+\s+){{0,3}}(?:work|working|works|worked|approved?|done|good|ok|right|fixed|close|closed|success\w*|succeed\w*|עובד|עובדת|עובדים|עבד|עבדה|מאשר|מאשרת|מאושר|נראה|נראית|הצליח\w*|תקין|טוב|בסדר|לסגור|תסגור|מוכן|מוכנה)\b", re.I)
-NOT_DROP = re.compile(rf"\b{NO}\s+(?:\w+\s+)?(?:drop|remove|delete|cancel|skip|להוריד|למחוק|לבטל|להסיר|לוותר|תוריד|תמחק|תבטל|תסיר|תוותר)\b|\b(?:please keep|keep the|keep it|must not|אסור|תשאיר\w*|להשאיר)\b", re.I)
+NOT_DROP = re.compile(rf"\b{NO}\s+(?:\w+\s+){{0,2}}(?:drop|remove|delete|cancel|skip|להוריד|למחוק|לבטל|להסיר|לוותר|תוריד|תמחק|תבטל|תסיר|תוותר)\b|\b(?:please keep|^\W*keep|keep the|keep it|must not|אסור|תשאיר\w*|להשאיר|leave the|stays|בלי (?:למחוק|להוריד|להסיר))\b"
+                      rf"|^(?!.*\b(?:{NO}|no|never|בלי|gone|removed|dropped|deleted)\b).*\b(?:need|needs|want|צריך|צריכה|צריכים|רוצה|רוצים)\b(?!\s+(?:you\s+)?(?:to|it|this|that|ל\w+|ש\w+)\b)", re.I | re.S)
 NOT_SWITCH = re.compile(rf"\b{NO}\s+(?:\w+\s+)?(?:switch|turn|disable|stop|לכבות|תכבה|תכבי|לבטל|תבטל|להפסיק|תפסיק)\b|\b(?:must not|אסור)\b", re.I)
 
 
@@ -752,8 +762,8 @@ def asks(text: str) -> bool:
 
 
 def wants_something(text: str) -> bool:
-    """More than a thanks and not a question: a message whose going away the owner should hear of."""
-    return not asks(text) and len([w for w in words(text) if w not in YES]) >= 3
+    """An answer to it alone may not be enough: anything but a yes, a thanks or a question that only wants to know."""
+    return any(w not in YES for w in words(text)) and (not asks(text) or bool(WISH.search(fold(text))))
 
 
 def fold(text: str) -> str:

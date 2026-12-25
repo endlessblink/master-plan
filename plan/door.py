@@ -124,6 +124,8 @@ def child(script: str, argv: list, stdin: str, extra: dict) -> subprocess.Comple
     empty = backup.home() / "door"  # not a project, so only the channel decides where a message goes
     empty.mkdir(parents=True, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX")) and (not k.startswith("MASTER_PLAN") or k in ("MASTER_PLAN_HOME", "MASTER_PLAN_TEST_ROOT"))}
+    if script == "mp.py" and not stdin:  # a long message is longer than a command line may be (32 KB on Windows)
+        argv, stdin = ["--argv-on-stdin"], json.dumps(argv, ensure_ascii=False)
     return subprocess.run([sys.executable, str(HERE / script), *argv], input=stdin, capture_output=True, text=True, encoding="utf-8",
                           cwd=empty, env={**env, **extra}, timeout=35)
 

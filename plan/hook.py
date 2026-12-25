@@ -260,7 +260,7 @@ def spool(root: Path, me: str, found: list, why: str = "", now: bool = False) ->
     f.parent.mkdir(parents=True, exist_ok=True)
     with f.open("w", encoding="utf-8", errors="replace") as out:
         for n, (text, source, key) in enumerate(found):
-            out.write(json.dumps({"text": text, "source": source, "key": key or f"spool:{me}:{f.name}:{n}", "session": me, "why": why}, ensure_ascii=False) + "\n")
+            out.write(json.dumps({"text": text, "source": source, "key": key or f"spool:{me}:{f.name}:{n}", "session": me, "why": why, "at": os.environ.get("MASTER_PLAN_BEGAN", "")}, ensure_ascii=False) + "\n")
     return f
 
 
@@ -328,7 +328,7 @@ def drain(conn, root: Path) -> int:
                 except (ValueError, KeyError, TypeError):
                     bad.append(line)
                     continue
-                r = rules.record_request(conn, text, session, source, key)
+                r = rules.record_request(conn, text, session, source, key, at=str(m.get("at") or ""))
                 n += bool(r)
                 if r and not r.get("also"):
                     shared.queue_request(conn, root, r, session, source, key)
@@ -496,6 +496,13 @@ def written_twice(conn, me: str) -> tuple:
 SAYS_CLOSED = re.compile(r"\b(?:clos\w+|dropp\w+|approv\w+|undo|switch\w+|turned|put away|נסגר\w*|סגר\w*|סוגר\w*|אושר\w*|ירד\w*|הורד\w*|הוסר\w*|הסר\w*|כוב\w*|כיבי\w*|בוטל\w*)\b", re.I)
 
 
+def says_so(answer: str, name: str) -> bool:
+    """The answer says of this very thing that it was closed; "I worked on T-001 and closed the dialog" does not."""
+    between = r"(?:[\s:,*`\"'()–—-]|\b(?:was|is|has|been|now|the|task|message|rule|הייתה|היה|עכשיו|המשימה|משימה|ההודעה|הודעה|הכלל|את)\b){0,8}"
+    n = re.escape(name)
+    return bool(re.search(rf"{SAYS_CLOSED.pattern}{between}{n}\b|\b{n}\b{between}{SAYS_CLOSED.pattern}", answer, re.I))
+
+
 def for_owner(what: str, hebrew: bool) -> str:
     """The record of what was done on the owner's words, said to the owner."""
     if not hebrew:
@@ -504,6 +511,8 @@ def for_owner(what: str, hebrew: bool) -> str:
         return f"{m[1]} {'נסגרה' if m[2] == 'closed' else 'ירדה מהרשימה'} לפי המילים שלך {m[3]}"
     if m := re.match(r"R-\d+ was put away without a task: (\".*\") \(", what):
         return f"ההודעה שלך {m[1]} נסגרה בלי משימה"
+    if m := re.match(r"R-\d+ was answered without a task: (\".*\") \(", what):
+        return f"ההודעה שלך {m[1]} נענתה בלי משימה"
     if m := re.match(r".*switched (on|off) \(`undo (\w+)`.*?words (\".*\") in R-\d+", what):
         return f"הכלל {m[2]} {'כובה' if m[1] == 'off' else 'הופעל'} לפי המילים שלך {m[3]}"
     return what
@@ -535,8 +544,10 @@ def on_stop(conn, me: str, t: str, answer: str = "") -> None:
     with conn:
         conn.executemany("insert or ignore into gate_blocks (session, what, times) values (?, ?, 1)", [(me, f"told:{e['id']}") for e in news])
     rule = lambda e: (re.search(r"`undo (\w+)`", e["reason"]) or ["", e["task_id"]])[1] if e["task_id"] == "-" else e["task_id"]
-    news = [e for e in news if not (rule(e) in answer and SAYS_CLOSED.search(answer))]
-    done_on = [e for e in news if gate and e["action"] == "doubt"]
+    # In a claude.ai project the owner sees only what the agent posts there: neither this program's line nor the agent's last words.
+    unseen = bool(conn.execute("select 1 from from_chat f join requests r on r.id = f.request_id where r.session = ? union select 1 from from_chat f join request_also a on a.request_id = f.request_id where a.session = ? limit 1", (me, me)).fetchone())
+    news = [e for e in news if unseen or not says_so(answer, rule(e))]
+    done_on = [e for e in news if gate and (unseen or e["action"] == "doubt")]
     hebrew = bool(re.search("[\u05d0-\u05ea]", " ".join(str(r[0]) for r in conn.execute("select text from requests where source = 'typed' order by rowid desc limit 5"))))
     show = {"systemMessage": ("מאסטר פלן, לידיעתך: " if hebrew else "Master Plan, so you know: ") + "; ".join(for_owner(plan_db.one_line(e["reason"], 400), hebrew) for e in news[:5])
             + (". אם זה לא נכון, אפשר לכתוב את זה והסוכן יבטל." if hebrew else ". If that is wrong, say so and the agent takes it back.")} if news else {}
@@ -559,7 +570,8 @@ def on_stop(conn, me: str, t: str, answer: str = "") -> None:
         lines = [(f"Master Plan: {n} thing{'s' * (n != 1)} of this conversation {'are' if n != 1 else 'is'} not settled yet, so the agent goes on for a moment." if n else "Master Plan: one more look, then done.")
                  + " Nothing for you to do; the rest is for the agent."]
     if done_on:
-        lines.append("Done on the owner's words. If your answer did not say so, say it now in one line each, so that they can say if it is wrong:")
+        lines.append("Done on the owner's words, or put away without a task. " + ("The owner sees only what you post to them, so if you did not post it yet, post it now, one line each, in their own words and without ids, so that they can say if it is wrong:" if unseen else
+                     "If your answer did not say so, say it now in one line each, so that they can say if it is wrong:"))
         lines += [f"- {plan_db.one_line(e['reason'], 300)}" for e in done_on[:8]]
         lines.append(f"If they say so: {t} undo T-… (or R-…, or the rule's name) --by {me}.")
     if mine:
@@ -777,6 +789,7 @@ def main() -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")
     p = None
     try:
+        os.environ["MASTER_PLAN_BEGAN"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         os.environ.setdefault("MASTER_PLAN_LOCK_WAIT", "6")  # the program ends a hook after 20 s; what waits longer is stored at the next step
         p = whole(json.loads(sys.stdin.read() or "{}"))
         if isinstance(p, dict) and os.environ.get("MASTER_PLAN_URL"):

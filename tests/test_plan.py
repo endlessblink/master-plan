@@ -593,7 +593,7 @@ class Elsewhere(Case):
                 s.bind(("127.0.0.1", 0))
                 port = str(s.getsockname()[1])
         self.port, self.url = port, f"http://127.0.0.1:{port}"
-        self.door = subprocess.Popen([sys.executable, str(PLAN / "mp.py"), "door", "--port", port], cwd=self.root, env=self.env, stderr=subprocess.PIPE, text=True)
+        self.door = subprocess.Popen([sys.executable, str(PLAN / "mp.py"), "door", "--port", port], cwd=self.tmp, env=self.env, stderr=subprocess.PIPE, text=True)
         self.addCleanup(self.shut)
         self.assertIn("door open", self.door.stderr.readline())
 
@@ -746,7 +746,7 @@ class Elsewhere(Case):
         self.assertEqual(self.db("select text from requests where source = 'typed'"), [("buy soil for the plants, it's late",), ("and a pot",)])
         for rid in self.db("select id from requests where source = 'typed'"):
             self.mp("settle", rid[0], "--answered", "done in the chat", env=self.far, cwd=self.away)
-        self.assertNotIn("decision", self.there("Stop", transcript_path=full))
+        self.assertNotIn("Not settled", str(self.there("Stop", transcript_path=full)))
         self.assertEqual(self.there("UserPromptSubmit", prompt=wake("and a pot", "cmsg_AAAAm4"), transcript_path=full), {})
         self.assertEqual(self.db("select count(*) from requests where source = 'typed'"), [(2,)])
 

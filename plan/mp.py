@@ -31,6 +31,12 @@ def me() -> str:
 
 
 def main() -> int:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):  # Windows reads and writes them in its own old alphabet
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    if sys.argv[1:] == ["--argv-on-stdin"]:
+        import json
+        sys.argv[1:] = json.loads(sys.stdin.read())
     argv = sys.argv[1:]
     at = 2 if argv[:1] == ["--cwd"] else 0
     if argv[at:at + 1] == ["compare"] and "--messages" not in argv and "-h" not in argv and "--help" not in argv:

@@ -441,6 +441,8 @@ class World(ts.Shared):
                     x.run("link", rid, tid, "--right", "--why", "the task says what the message asks for")
                     left = {}
                 left = left or x.event("Stop")
+                if "put away without a task" in left.get("reason", "") and "Not settled" not in left["reason"]:  # asked once to tell the owner
+                    left = x.event("Stop")
                 if left.get("decision") == "block":
                     bad.append(f"stopped again after everything was settled: {left['reason'][:300]}")
         elif not bad:

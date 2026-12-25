@@ -434,7 +434,7 @@ class Shared(Case):
             self.no("settle", rid, "--task", "a :: it is seen in the list", "--by", A, cwd=root, says="its own list")
             self.no("settle", rid, "--link", "TASK-1", "--by", A, cwd=root, says="not in this project's own list")
             self.mp("settle", rid, *settle, "--by", A, cwd=root)
-            self.assertEqual(self.hook("Stop", cwd=root), {})
+            self.assertNotIn("decision", self.hook("Stop", cwd=root))  # it is shown to the owner, and holds nobody up
 
         self.mp("start", "--messages-only", cwd=root)
         self.no("task", "x", "--by", A, cwd=root, says="only messages are recorded")
