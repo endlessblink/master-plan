@@ -1,4 +1,4 @@
-"""python tests/run.py [JOBS] [module[.Class[.test]] ...]: every test in a process of its own, several at once. Without names: all of them."""
+"""python tests/run.py [JOBS] [PART/PARTS] [module[.Class[.test]] ...]: every test in a process of its own, several at once. Without names: all of them."""
 import os
 import subprocess
 import sys
@@ -22,7 +22,7 @@ def ids(suite):
 def run(name: str):
     start = time.monotonic()
     try:
-        r = subprocess.run([sys.executable, "-m", "unittest", name], cwd=HERE, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900)
+        r = subprocess.run([sys.executable, "-m", "unittest", name], cwd=HERE, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240)
         return name, r.returncode, r.stdout + r.stderr, time.monotonic() - start
     except subprocess.TimeoutExpired as e:
         return name, 9, f"stopped after {e.timeout} seconds", time.monotonic() - start
@@ -30,11 +30,16 @@ def run(name: str):
 
 def main(argv: list) -> int:
     jobs = int(argv.pop(0)) if argv and argv[0].isdigit() else os.cpu_count() or 2
+    part, parts = map(int, argv.pop(0).split("/")) if argv and argv[0].replace("/", "").isdigit() and "/" in argv[0] else (1, 1)
     names = sorted({i for m in argv or [f.stem for f in sorted(HERE.glob("test_*.py"))] for i in ids(unittest.defaultTestLoader.loadTestsFromName(m))})
-    bad = skipped = 0
+    names = names[part - 1::parts]
+    bad = skipped = n = 0
     with ThreadPoolExecutor(jobs) as pool:
         for name, code, out, took in pool.map(run, names):
             skipped += "skipped=" in out
+            n += 1
+            if n % 25 == 0:
+                print(f"{n} of {len(names)}, {bad} failed", flush=True)
             if code:
                 bad += 1
                 print(f"FAILED {name} ({took:.0f}s)\n{out[-3000:]}\n", flush=True)

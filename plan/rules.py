@@ -12,6 +12,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -152,7 +153,9 @@ def now_iso() -> str:
 def meta(conn: sqlite3.Connection, key: str) -> str | None:
     try:
         row = conn.execute("select value from plan_meta where key = ?", (key,)).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as e:
+        if "no such table" not in str(e):  # busy, or a full disk: that is not "nothing is set", or the project would look as if it was off
+            raise
         return None
     return row[0] if row else None
 
@@ -664,7 +667,7 @@ def void(conn, tid: str, reason: str) -> bool:
     return n > 0
 
 
-def check_drop(conn, tid: str, why: str, request_id: str | None, duplicate_of: str | None, because: str | None = None) -> None:
+def check_drop(conn, tid: str, why: str, request_id: str | None, duplicate_of: str | None, because: str | None = None, quote: str | None = None, by: str = "") -> None:
     """A task that came from the owner's words is dropped only by the owner's words, or as a duplicate of a live task."""
     if duplicate_of:
         t = conn.execute("select status from tasks where id = ?", (duplicate_of,)).fetchone()
@@ -683,6 +686,11 @@ def check_drop(conn, tid: str, why: str, request_id: str | None, duplicate_of: s
         r = owner_words(conn, request_id, made, f"dropping {tid}, which the owner asked for,")
         if r["at"] <= made and conn.execute("select 1 from request_tasks where request_id = ? and task_id = ?", (r["id"], tid)).fetchone():
             raise Refused(f"refused: {r['id']} is the message that asked for {tid}, so it cannot be the one that drops it")
+        d = details(conn, tid)
+        about = subject(" ".join([conn.execute("select title from tasks where id = ?", (tid,)).fetchone()[0], d["done_when"], d["details"]]))
+        if gives_up(r["text"], about):
+            exact_words(r, quote, because, f"drop {tid}", gives_up(r["text"], about), gives_up(quote or "", about))
+            doubt(conn, tid, by, f"{tid} was dropped on the owner's words \"{' '.join(quote.split())[:160]}\" in {r['id']}")
 
 
 def owner_words(conn, request_id: str | None, after: str | None, what: str) -> dict:
@@ -703,11 +711,70 @@ YES = re.compile(r"\b(works?|working|worked|good|great|ok|okay|yes|approved?|per
                  r"(?<![א-ת])[ושכ]?ה?(עובד\w*|מעולה|טוב\w*|כן|מאשר\w*|מאושר\w*|אישור|סבבה|יופי|תודה|מצוין|מצויין|נהדר|אהבתי|מושלם|אוקיי|אוקי|בסדר|הסתדר|הצליח|אחלה)(?![א-ת])|[👍✅👌🙏❤]", re.I)
 
 
-def approves(text: str) -> str:
-    """Why a message does not read as a yes; empty when it does."""
-    if m := NOT_YES.search(text):
-        return f"it says \"{m.group()}\""
-    return "" if YES.search(text) else "nothing in it says that it works"
+FINE = re.compile(r"\b(?:no|zero|without)\s+(?:more\s+)?(?:problems?|issues?|errors?|complaints?)\b|\bnot bad(?: at all)?\b|(?<![א-ת])(?:לא רע(?: בכלל)?|(?:אין|בלי) (?:שום )?(?:בעיות|בעיה|תקלות|שגיאות))(?![א-ת])", re.I)
+PLACE = re.compile(r"\b(?:in|on)\s+(?:my\s+|the\s+)?\w+|(?<![א-ת])ב[א-ת]{3,}(?:\s+שלי)?(?![א-ת])", re.I)  # "in Safari", "on my phone"
+BESIDE = {"tried", "tested", "checked", "test", "now", "today", "just", "everything", "really", "very", "much", "well", "again", "ניסיתי", "בדקתי", "עכשיו", "היום", "הכל", "ממש", "מאוד", "זה", "אצלי"}
+GIVE_UP = re.compile(r"\b(drop|cancel|forget|skip|remove|delete|no need|not needed|never mind|give up|leave it|don['’]?t (?:need|want|do))\b|(?<![א-ת])ו?(לא צריך|אין צורך|לא רוצה|לא רלוונטי|תבטל|לבטל|בטל|עזוב|תעזוב|תוותר|לוותר|מוותר|תוריד|להוריד|תמחק|למחוק|ירד)(?![א-ת])", re.I)
+SWITCH = {"off": re.compile(r"\b(off|stop|disable|without|no more|don['’]?t)\b|כבה|לכבות|תפסיק|להפסיק|בלי|תבטל|לבטל|תסיר|להסיר", re.I),
+          "on": re.compile(r"\b(on|enable|again|back)\b|תדליק|להדליק|תפעיל|להפעיל|תחזיר|להחזיר", re.I)}
+RULE = re.compile(r"\brules?\b|(?<![א-ת])ה?(?:חוק|כלל)(?:ים)?(?![א-ת])", re.I)
+ITS_NAME = re.compile(r"\bmaster[ -]?plan\b|מאסטר[ -]?פלן|\bplugin\b|(?<![א-ת])ה?תוסף(?![א-ת])", re.I)
+
+
+def left_over(text: str, about: set, *said) -> list:
+    """What a message says beside the words it was read for, the place it was tried in, and what the task is about."""
+    for x in (*said, PLACE):
+        text = x.sub(" ", text)
+    return [w for w in sorted(subject(text)) if w not in BESIDE and not share_a_word({w}, about)]
+
+
+def reads_as_yes(text: str, about: set) -> tuple:
+    """(why it does not read as a yes, what it says beside the yes). Both empty only when the whole message is a yes to this task: words
+    alone cannot tell which of two things a yes is about, so anything more has to be quoted by the agent, and the owner sees it."""
+    rest = FINE.sub(" ", text)
+    if m := NOT_YES.search(rest):
+        return f"it says \"{m.group()}\"", []
+    if not YES.search(rest) and rest == text:
+        return "nothing in it says that it works", []
+    return "", left_over(rest, about, YES) or [m.group() for m in [WISH.search(rest)] if m]
+
+
+def gives_up(text: str, about: set) -> str:
+    """Why a message does not plainly drop this task; empty when it does."""
+    if not GIVE_UP.search(text):
+        return "nothing in it gives something up"
+    if not share_a_word(subject(text), about):
+        return "it does not name the task"
+    rest = left_over(text, about, GIVE_UP)
+    return f"it says more: {', '.join(rest[:8])}" if rest else ""
+
+
+def about_rule(text: str, name: str, state: str) -> bool:
+    named = RULE.search(text) or any(re.search(rf"\b{re.escape(x)}", text, re.I) for x in name.split("_") if len(x) > 4)
+    return bool(named and SWITCH[state].search(text))
+
+
+def asks_off(text: str) -> bool:
+    return bool(ITS_NAME.search(text) and SWITCH["off"].search(text))
+
+
+def exact_words(r: dict, quote: str | None, because: str | None, what: str, why: str, still: str, more: str = "") -> None:
+    """A message that can be read in more than one way: the agent copies the words that say it, and when those are not plain either, says how they do."""
+    def flat(x):
+        return " ".join((x or "").split()).casefold()
+    if not quote:
+        raise Refused(f"refused: {r['id']} does not plainly {what}: {why}. The owner wrote: \"{' '.join(r['text'].split())[:400]}\". Read it again. If some of these words do {what}, "
+                      f"copy exactly those: --words \"…\". If none do, ask the owner. {more}".rstrip())
+    if flat(quote) not in flat(r["text"]) or not words(quote):
+        raise Refused(f"refused: \"{quote[:200]}\" does not stand in {r['id']}. --words takes the owner's own words, copied and not retold: \"{' '.join(r['text'].split())[:400]}\"")
+    if still and not says_something(because):
+        raise Refused(f"refused: the words \"{quote[:200]}\" do not plainly {what} ({still}). If the owner meant that, add --because \"how these words say so\"; if you are not sure, ask them.")
+
+
+def doubt(conn, tid: str, by: str, what: str) -> None:
+    """Something was done on words that could be read another way: it is written down, shown for three days, and the owner hears of it now."""
+    event(conn, tid, "doubt", None, None, by, what)
+    print(f"Tell the owner in one line, so that they can say if you read them wrong: {what}.", file=sys.stderr)
 
 
 # ---------- lines written by hand in MASTER_PLAN.md ----------

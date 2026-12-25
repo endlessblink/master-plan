@@ -16,6 +16,7 @@ import html
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 import uuid
@@ -29,12 +30,32 @@ AUTOMATED_START = re.compile(
     r"|\[Request interrupted|This session is being continued from a previous conversation|Caveat: The messages below)", re.I)
 BETWEEN_AGENTS = re.compile(r"\s*<(cross-session-message|teammate-message)\b", re.I)  # whatever it quotes, the owner did not send it
 UPLOADS = re.compile(r"(?:\s*@\"[^\"\n]+\")*\s*")
-CHANNEL = re.compile(r"<project\b[^>]*(?<![\w-])id=\"(chan_\w+)\"")
+CHANNEL = re.compile(r"<project\b[^<>]*(?<![\w-])id=\"(chan_\w+)\"")
 THREAD = re.compile(r"\s*<project_claude_message\b[^>]*(?<![\w-])thread_id=\"cmsg_(\w+)\"")
 OPENED = re.compile(r"\s*<wake\b[^>]*>.*?<thread\b[^>]*(?<![\w-])ts=\"(cmsg_\w+)\"[^>]*?(?:/>|>\s*</thread>)", re.S)
 REMINDERS = re.compile(r"\A(?:\s*<system-reminder>.*?</system-reminder>)+\s*", re.S)
 NO_WORDS = "(a message without words, such as a picture or a file: look at it in the conversation)"
-OWNER_INSIDE = re.compile(r"<(message|cited)\b(?=[^>]*(?:from=\"human\"|author=\"user\"))([^>]*)>(.*?)</\1>", re.S)
+OWN_COMMAND = re.compile(r"\s*/master-plan:[a-z-]+\s*\Z")  # nothing was asked beyond running it
+OWNER_TAG = re.compile(r"<(message|cited)\b([^<>]*)>")
+OWNERS = re.compile(r"from=\"human\"|author=\"user\"")
+MOVED_AWAY = "MASTER_PLAN_LOCAL"  # this program began when the project's list was only on this computer (shared.on_open)
+TOLD = {"on": None, "said": False}  # is the project on, and was the conversation told anything
+
+
+def owner_inside(text: str) -> list:
+    """[(tag, attributes, body)] of the owner's messages in an envelope. Time grows with the length only, also when nothing is closed."""
+    out, at, ends = [], 0, {}
+    while m := OWNER_TAG.search(text, at):
+        at = m.end()
+        if not OWNERS.search(m[2]):
+            continue
+        if ends.get(m[1], 0) != -1:
+            ends[m[1]] = text.find(f"</{m[1]}>", at)
+        if ends[m[1]] == -1:
+            continue
+        out.append((m[1], m[2], text[at:ends[m[1]]]))
+        at = ends[m[1]]
+    return out
 
 
 def agent_of(p: dict) -> str:
@@ -126,7 +147,7 @@ def sort_out(p: dict, text: str, since: str = "") -> list:
     files = UPLOADS.match(text).group(0)
     if AUTOMATED_START.match(text[len(files):]):
         found, old = [], False
-        for _, attrs, body in OWNER_INSIDE.findall(text):
+        for _, attrs, body in owner_inside(text):
             at = attr(attrs, "sent-at", "at")
             if since and at and at[:19] < since[:19]:
                 old = True
@@ -135,7 +156,7 @@ def sort_out(p: dict, text: str, since: str = "") -> list:
                 body = html.unescape(body.strip()) + (f"\n{files.strip()}" if files.strip() else "")
                 found.append((body, "typed", attr(attrs, "id") or body))
         return found or ([] if old else [(text, "automated", None)])
-    if os.environ.get("MASTER_PLAN_URL") or os.environ.get("MASTER_PLAN_ONLY_CHANNELS"):
+    if os.environ.get("MASTER_PLAN_URL") or os.environ.get("MASTER_PLAN_ONLY_CHANNELS") or OWN_COMMAND.match(text):
         return [(text, "automated", None)]
     return [(re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.S), "typed", p.get("delivery"))]
 
@@ -169,7 +190,7 @@ def from_the_conversation(p: dict) -> list:
                 said = whole(said)
                 if not isinstance(said, str) or not AUTOMATED_START.match(said[len(UPLOADS.match(said).group(0)):]):
                     continue
-                found += [(attr(a, "id"), said) for _, a, _ in OWNER_INSIDE.findall(said) if attr(a, "id").startswith("cmsg_")]
+                found += [(attr(a, "id"), said) for _, a, _ in owner_inside(said) if attr(a, "id").startswith("cmsg_")]
     except OSError:
         return []
     return found
@@ -203,7 +224,7 @@ def route(p: dict, me: str) -> tuple:
         return None, False
     m = CHANNEL.search(text)
     # A relay names no project; the messages it quotes do: their ids start with the project's.
-    quoted = [attr(a, "id") for _, a, _ in OWNER_INSIDE.findall(text)]
+    quoted = [attr(a, "id") for _, a, _ in owner_inside(text)]
     sent_to = THREAD.match(text)
     ids = [sent_to.group(1)] if sent_to else [q[5:] for q in quoted if q.startswith("cmsg_")]
     chan = m.group(1) if m else next((c for c in known if ids and len(ids) == (1 if sent_to else len(quoted)) and all(i.startswith(c[5:]) for i in ids)), None)
@@ -235,6 +256,34 @@ def spool(root: Path, me: str, found: list, why: str = "", now: bool = False) ->
     return f
 
 
+def alive(pid) -> bool:
+    """Is that program still running; when it cannot be known, yes."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return True
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        import ctypes
+        k = ctypes.windll.kernel32
+        k.OpenProcess.restype = ctypes.c_void_p
+        x = k.OpenProcess(0x1000, False, pid)  # only to ask about it
+        if not x:
+            return k.GetLastError() == 5  # there, but another user's
+        code = ctypes.c_ulong()
+        k.GetExitCodeProcess(ctypes.c_void_p(x), ctypes.byref(code))
+        k.CloseHandle(ctypes.c_void_p(x))
+        return code.value == 259
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass
+    return True
+
+
 def set_aside(root: Path, f: Path | None) -> None:
     """Its hook gave up: the next one, of any conversation, stores it."""
     if f and f.exists():
@@ -245,7 +294,7 @@ def spooled(root: Path) -> list:
     f, out = spool_file(root), []
     for x in sorted(f.parent.glob(f.name + "*")) if f.parent.exists() else []:
         try:
-            if not x.name.endswith(".bad") and (OWN not in x.name or time.time() - x.stat().st_mtime > 60):
+            if not x.name.endswith(".bad") and (OWN not in x.name or time.time() - x.stat().st_mtime > 60 or not alive(x.name.rsplit("-", 1)[-1])):
                 out.append(x)
         except OSError:
             pass
@@ -313,6 +362,7 @@ def renew(conn, me: str) -> None:
 
 
 def context(event: str, text: str) -> None:
+    TOLD["said"] = True
     if os.environ.get("MASTER_PLAN_OFFLINE"):
         text += ("\n\nThe task server cannot be reached now. Work on as usual: this computer has the whole list, and what you do here goes to the server by itself. "
                  "Nothing to write to the owner about it. Taking a task is certain only when the connection is back.")
@@ -373,8 +423,10 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opene
     if not new and typed and waits and rules.on(conn, "approval"):
         last = conn.execute("select id from requests where session = ? order by rowid desc limit 1", (me,)).fetchone()
         lines.append(f"Waiting for the owner's yes: {', '.join(waits)}. If this message says it works: {t} approve T-… --by {me} --request {last[0] if last else 'R-…'}.")
+    import shared
+    if not first and (cut_off := shared.loose(conn)):
+        lines.append(cut_off)
     if not first:
-        import shared
         lines += [f"Made here without connection and NOT applied: {shared.conflict_line(c)}. Decide: {t} conflict {c['id']} --by {me} --apply or --drop, --why \"…\"."
                   for c in shared.open_conflicts(conn, me)[:3]]
     if any(str(k or "").startswith("cmsg_") for _, _, k in found):
@@ -461,7 +513,8 @@ def on_stop(conn, me: str, t: str) -> None:
     if times > rules.MAX_BLOCKS and not twice:
         print(json.dumps({"systemMessage": f"Master Plan: still open, goes to the next conversation that is active: {what}"}, ensure_ascii=False))
         return
-    lines = ["Not finished yet."]
+    n = len(mine) + len(held) + len(clashes) + len(links)  # the program shows this text to the owner too, so it starts with a line for them
+    lines = [f"Master Plan: {n} thing{'s' * (n != 1)} of this conversation {'are' if n != 1 else 'is'} not settled yet, so the agent goes on for a moment."] if n else ["Master Plan: one more look, then done."]
     if mine:
         lines.append("Messages of the owner that are not settled:")
         lines += [f"- {r['id']}: {plan_db.one_line(r['text'], 300)}" + (f" (another conversation wrote: {plan_db.one_line(said, 200)})" if (said := rules.became(conn, r)) else "")
@@ -491,12 +544,40 @@ def on_stop(conn, me: str, t: str) -> None:
     print(json.dumps({"decision": "block", "reason": "\n".join(lines)}, ensure_ascii=False))
 
 
+EVERYDAY = {"today", "requests", "settle", "task", "edit", "link", "report", "next", "claim", "touch", "release", "handoff", "show", "list", "done"}
+
+
+def own_command(p: dict) -> bool:
+    """One everyday command of this very program and nothing else in the line, so that approving it approves only that."""
+    import shlex
+    line = str((p.get("tool_input") or {}).get("command") or "")
+    if re.search(r"[$`\\\n\r]", line.replace("\\", "/") if os.name == "nt" else line):
+        return False
+    try:
+        lex = shlex.shlex(line.replace("\\", "/") if os.name == "nt" else line, posix=True, punctuation_chars=True)
+        lex.whitespace_split, lex.commenters = True, ""
+        a = list(lex)
+    except ValueError:
+        return False
+    if any(x and set(x) <= set("();<>|&") for x in a):
+        return False
+    a = a[1:] if a[:2] == ["py", "-3"] else a
+    if len(a) < 3 or a[0] not in ("python3", "python", "py", "-3") or Path(a[1]).resolve() != Path(__file__).resolve().with_name("mp.py"):
+        return False
+    a = a[4:] if a[2] == "--cwd" else a[2:]
+    return bool(a) and a[0] in EVERYDAY
+
+
 def handle(p: dict) -> None:
     import backup
     import master_plan
     import plan_db
     import rules
     event = p.get("hook_event_name")
+    if event == "PermissionRequest":
+        if master_plan.config().get("own_commands") and own_command(p):
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "decision": {"behavior": "allow"}}}))
+        return
     me = agent_of(p)
     here = plan_db.resolve_root(p.get("cwd") or None)
     # An operation from another computer already says which project it is (shared.py).
@@ -512,6 +593,16 @@ def handle(p: dict) -> None:
         except OSError:
             pass
     if root == project and not master_plan.is_on(root):
+        TOLD["on"] = False
+        if backup.doubtful(root) and str(root) not in (master_plan.config().get("off") or []):  # never silently off, and never another project's list
+            if event == "UserPromptSubmit" and any(m[1] == "typed" for m in messages(p)):
+                TOLD["on"] = True
+                spool(root, me, messages(p))
+            if event in ("SessionStart", "UserPromptSubmit") and not is_automated_run(p):
+                context(event, "Master Plan: this folder had a task list, and its database is gone. There is a copy, but the project's git history is not the one it was made with, so it did not come back by itself. "
+                               "What the owner writes is saved aside and will be stored once this is decided. Tell the owner in one line and ask if it is the same project. "
+                               f"If it is: {t} restore --by {me or 'NAME'} --why \"…\". If it is another project: {t} start.")
+            return
         # A copy of the tasks exists but the database does not: open_db brings it back below.
         wanted = not routed and master_plan.config().get("auto_start") and event in ("SessionStart", "UserPromptSubmit") and not is_automated_run(p)
         if not wanted or master_plan.git(root, "rev-parse", "--git-dir") is None:
@@ -540,6 +631,9 @@ def handle(p: dict) -> None:
         mark.touch()
     import shared
     far = None if os.environ.get("MASTER_PLAN_ROOT") else shared.link(root)
+    TOLD["on"] = True
+    if not far and not os.environ.get("MASTER_PLAN_ROOT"):
+        os.environ[MOVED_AWAY] = "1"
     p.setdefault("delivery", uuid.uuid4().hex)
     saved = None
     try:
@@ -547,10 +641,19 @@ def handle(p: dict) -> None:
     except OSError as e:
         print(f"master-plan: the message could not be saved aside first ({e})", file=sys.stderr)
     try:
+        try:
+            if not far:
+                try:
+                    on_event(p, event, me, root, t, first)
+                except sqlite3.DatabaseError as e:
+                    if isinstance(e, sqlite3.OperationalError) or os.environ.get("MASTER_PLAN_ROOT") or not plan_db.set_damaged_aside(root):
+                        raise
+                    on_event(p, event, me, root, t, first)  # the list came back from the copy that is made after every write
+        except shared.Moved:  # connected to the server while this waited for its turn
+            far = shared.link(root)
         if far:
+            os.environ.pop(MOVED_AWAY, None)
             shared.hook(p, root, far, t, first, lambda: on_event(p, event, me, root, t, first))
-        else:
-            on_event(p, event, me, root, t, first)
         if saved:
             saved.unlink(missing_ok=True)
     except BaseException as e:
@@ -558,6 +661,9 @@ def handle(p: dict) -> None:
         if saved and isinstance(e, Exception):
             context("UserPromptSubmit", "Master Plan could not store the owner's message now; it is saved aside and will be stored at the next step. "
                                         f"Tell the owner in one line. ({type(e).__name__}: {str(e)[:120]})")
+        if event == "SessionStart" and isinstance(e, sqlite3.DatabaseError) and not isinstance(e, sqlite3.OperationalError):
+            return context(event, f"Master Plan: the task list of this project is damaged and there is no copy in its place ({e}). Tell the owner in one line. What they write is kept aside meanwhile. "
+                                  f"{t} restore --list shows the copies on this computer; after their yes, {t} restore --project <folder> --by {me} --why \"…\".")
         if not isinstance(e, shared.Unreachable):
             raise
         print(f"master-plan: {e}", file=sys.stderr)
@@ -614,6 +720,7 @@ def main() -> int:
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
+    p = None
     try:
         os.environ.setdefault("MASTER_PLAN_LOCK_WAIT", "6")  # the program ends a hook after 20 s; what waits longer is stored at the next step
         p = whole(json.loads(sys.stdin.read() or "{}"))
@@ -626,7 +733,18 @@ def main() -> int:
             handle(p)
     except Exception as e:  # never in the owner's way; the reason is kept for `doctor` and for whoever looks
         print(f"master-plan hook: {type(e).__name__}: {e}", file=sys.stderr)
+        inner = os.environ.get("MASTER_PLAN_ROOT") or os.environ.get("MASTER_PLAN_ONLY_CHANNELS")  # there the other side keeps the message
+        if isinstance(p, dict) and p.get("hook_event_name") == "UserPromptSubmit" and not TOLD["said"] and TOLD["on"] is not False and not inner:
+            not_kept(p, e)
     return 0
+
+
+def not_kept(p: dict, e: Exception) -> None:
+    """Neither stored nor saved aside, such as on a full disk: the only thing left is to say so."""
+    if p.get("agent_id") or not any(m[1] == "typed" for m in sort_out(p, str(p.get("prompt") or p.get("user_prompt") or ""))):
+        return
+    context("UserPromptSubmit", f"Master Plan could not store the owner's message, and could not save it aside either ({type(e).__name__}: {str(e)[:120]}). It is NOT recorded anywhere. "
+                                "Tell the owner in one line, with the reason (a full disk is the usual one), and before you finish write the message down yourself with `report --text`, or say plainly that it is not in the list.")
 
 
 if __name__ == "__main__":

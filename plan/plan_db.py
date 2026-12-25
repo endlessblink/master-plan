@@ -26,7 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, suppress
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
@@ -172,7 +172,7 @@ def open_db(root: Path):
         if why and backup.has_own(root):
             back = backup.restore(root)  # the folder was cleaned, or the file broke: the tasks come back by themselves
             shared.set_state(root, rev="")  # a copy of the server's list is fetched whole the next time
-            print(f"plan-db: the task database was {why}; restored {back['tasks']} tasks from {back['from']}", file=sys.stderr)
+            print(f"plan-db: the task database was {why}; restored {back['tasks']} tasks and {back['messages']} messages from {back['from']}", file=sys.stderr)
         conn = sqlite3.connect(str(db_path), timeout=15.0)
         conn.create_function("id_order", 1, id_order)
         conn.row_factory = sqlite3.Row
@@ -192,7 +192,7 @@ def open_db(root: Path):
         if back:
             with conn:
                 rules.event(conn, "-", "restore", None, None, "master-plan", f"database was {why}; {back['tasks']} tasks from {back['from']}")
-                rules.set_meta(conn, "restored", f"{rules.now_iso()} The task list on this computer was {why} and came back from the copy: {back['tasks']} tasks. What was there is kept beside it.")
+                rules.set_meta(conn, "restored", f"{rules.now_iso()} The task list on this computer was {why} and came back from the copy: {back['tasks']} tasks and {back['messages']} messages. What was there is kept beside it.")
         changes = conn.total_changes
         try:
             yield conn
@@ -200,9 +200,35 @@ def open_db(root: Path):
                 try:
                     backup.after_write(conn, root)
                 except (OSError, sqlite3.Error) as e:  # the write itself is saved; say that the copy is not
+                    if os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_SANDBOX"):  # its sandbox does not let it; the hook, which runs outside, copies at the next step
+                        return
                     print(f"plan-db: WARNING, the backup copy failed: {e}", file=sys.stderr)
         finally:
             conn.close()
+            unlock_file(lf)
+
+
+def set_damaged_aside(root: Path) -> bool:
+    """A list that is damaged in the middle opens well and breaks later. When there is a whole copy, the damaged file is moved aside, and
+    `open_db` brings the copy back and says so."""
+    db = root / ".watchpost" / "db.sqlite"
+    with (root / ".watchpost" / "db.lock").open("a+") as lf:
+        lock_file(lf)
+        try:
+            with suppress(sqlite3.Error, OSError):
+                backup.count(db)
+                return False  # whole again: somebody else repaired it
+            with suppress(sqlite3.Error, OSError):
+                if not backup.has_own(root) or backup.count(backup.folder(root) / "latest.sqlite") < 0:
+                    return False
+                stamp = time.strftime("%Y%m%dT%H%M%S")
+                for end in ("", "-wal", "-shm"):
+                    f = db.with_name(db.name + end)
+                    if f.exists():
+                        f.rename(db.with_name(f"db.damaged-{stamp}.sqlite{end}"))
+                return True
+            return False
+        finally:
             unlock_file(lf)
 
 
@@ -722,6 +748,7 @@ def render(conn: sqlite3.Connection, root: Path) -> Path:
     out = [
         f"# MASTER PLAN — {root.name}",
         "",
+        "> Written by master-plan after every change. Ask your agent to add or change a task; what you change here by hand is kept and shown to it." if ruled else
         "> Auto-generated from `.watchpost/db.sqlite` via `plan-db`. Do NOT edit task tables by hand — use `plan-db` (or Watchpost).",
         f"> Last rendered: {now_iso()} | Open: {len(by_status['open'])} | In Progress: {len(by_status['in_progress'])} | Blocked: {len(by_status['blocked'])} | Done: {len(by_status['done'])}",
         "",
@@ -945,6 +972,9 @@ def cmd_leave_db_mode(args, root: Path) -> int:
         print("refused: say why the plan file should own the tasks (--why)", file=sys.stderr)
         return 2
     db_path = root / ".watchpost" / "db.sqlite"
+    if master_plan.is_on(root):
+        print("refused: this project is on master-plan; `off` turns it off and gives back an ordinary MASTER_PLAN.md", file=sys.stderr)
+        return 2
     if not db_path.exists() or plan_file_owns_tasks(root):
         print(f"refused: {root} is not in database mode", file=sys.stderr)
         return 2
@@ -1297,7 +1327,7 @@ def change_status(conn, tasks: Tasks, tid: str, new: str, by: str, token: str | 
                 proof = rules.check_close(conn, root_of(tasks), tid, proof)
             elif new == "dropped":
                 with conn:
-                    rules.check_drop(conn, tid, why, proof.get("request"), proof.get("duplicate_of"), proof.get("because"))
+                    rules.check_drop(conn, tid, why, proof.get("request"), proof.get("duplicate_of"), proof.get("because"), proof.get("words"), by)
         except rules.Refused as e:
             with conn:
                 log_event(conn, tid, "refused", t["status"], new, by, str(e), ts)
@@ -1748,10 +1778,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("id")
     p.add_argument("--request", help="the owner's message that says so, when the owner asked for the task")
     p.add_argument("--duplicate-of", help="another live task that covers it")
-    p.add_argument("--because", help="when the two have no word in common: how the other one covers it")
+    p.add_argument("--words", metavar="\"…\"", help="when it was refused: the owner's exact words, copied from that message, that drop it")
+    p.add_argument("--because", help="when it was refused and is right: how the other one covers it, or how the words drop it")
     status_args(p)
     p.set_defaults(fn=lambda a, r: cmd_status(argparse.Namespace(**{**vars(a), "new_status": "dropped",
-                                                                   "proof": {"request": a.request, "duplicate_of": a.duplicate_of, "because": a.because}}), r))
+                                                                   "proof": {"request": a.request, "duplicate_of": a.duplicate_of, "because": a.because, "words": a.words}}), r))
 
     p = sub.add_parser("render", help="Re-render MASTER_PLAN.md from the DB")
     p.set_defaults(fn=cmd_render)

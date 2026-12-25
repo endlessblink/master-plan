@@ -35,6 +35,7 @@ import tempfile
 import threading
 import time
 import uuid
+import zlib
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -42,7 +43,7 @@ from pathlib import Path
 import backup
 
 READS = {"today", "requests", "show", "list"}
-HERE_ONLY = {"setup", "door", "doctor", "backup", "check-file", "share", "unshare", "sync", "host"}
+HERE_ONLY = {"setup", "door", "doctor", "backup", "check-file", "share", "join", "unshare", "sync", "host", "off"}
 CHECKED = {"edit", "done", "drop", "approve", "settle"}  # the rest is guarded by the lease itself
 CHANGES = ("status", "edit", "approve", "take", "handoff", "release", "override", "unheld", "request")
 TEMP_ID = re.compile(r"\b[TR]-9\d{6,}\b")
@@ -50,6 +51,7 @@ NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,40}")
 QUIET = 20  # seconds without a new try after the server did not answer, so that offline work is not slow
 BATCH, KEEP_OUT = 40, 20_000
 LOAD = 700_000  # bytes in one request, unless one operation alone is larger
+REFUSED = 5  # the same for one the server answers with an error while it takes everything else
 TRIES = 30  # how often a message the server cannot store is sent before it steps aside
 WORK = 4  # seconds the server works on one request; the rest of a long line goes with the next one
 
@@ -78,6 +80,14 @@ begin select raise(abort, 'this list is a copy of the one on the server; use the
 
 class Unreachable(Exception):
     pass
+
+
+class Refusing(Unreachable):
+    """The server is there and answered this very request with an error."""
+
+
+class Moved(Exception):
+    """The list went to the server after this program began, while it waited for its turn. What it wanted to do goes there."""
 
 
 # ---------- which projects are shared ----------
@@ -133,8 +143,22 @@ create temp trigger mark_task after insert on main.tasks begin insert into op_ma
 create temp trigger mark_request after insert on main.requests begin insert into op_made (op_id, id) values ('{op}', new.id); end;
 """)
     if link(root) and not os.environ.get("MASTER_PLAN_ROOT"):
+        if os.environ.get("MASTER_PLAN_LOCAL"):
+            conn.close()
+            raise Moved(str(root))
         conn.create_function("master_plan_here", 0, lambda: 1)
         conn.executescript(OUTBOX + GUARD)
+
+
+def loose(conn) -> str:
+    """This folder's list was a copy of the one on the server, and nothing connects it now: a copy of the folder, or it was away when another took its place."""
+    if os.environ.get("MASTER_PLAN_ROOT") or os.environ.get("MASTER_PLAN_ONLY_CHANNELS") or not conn.execute("select 1 from sqlite_master where name = 'outbox'").fetchone():
+        return ""
+    root = Path(conn.execute("pragma database_list").fetchone()[2]).parent.parent
+    if link(root):
+        return ""
+    return ("Master Plan: this folder holds a copy of a list that is on the server, but it is NOT connected, so what is written here stays only here. Tell the owner in one line. "
+            "If this is the folder to work in: `join --name <its name on the server>` connects it, and what was written here meanwhile goes there. If it should live only here: `unshare`.")
 
 
 # ---------- this computer ----------
@@ -163,14 +187,24 @@ def post(l: dict, body: dict, timeout: float) -> dict:
     try:
         req = urllib.request.Request(l["url"].rstrip("/") + "/sync", json.dumps(body, ensure_ascii=False).encode(), head)
         with urllib.request.build_opener(remote.NoRedirect).open(req, timeout=timeout) as r:
-            got = json.loads(r.read().decode())
-            if not isinstance(got, dict) or not isinstance(got.get("results"), list):
-                raise ValueError("answer")
-            return got
+            return json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
-        raise Unreachable("the key was refused" if e.code in (401, 403) else f"the task server answered {e.code}") from None
+        if e.code in (401, 403, 429):
+            raise Unreachable("the key was refused" if e.code != 429 else "the task server asks to wait") from None
+        raise Refusing(f"the task server answered {e.code}") from None
     except (OSError, ValueError, http.client.HTTPException) as e:  # the last one: cut off in the middle of the answer
         raise Unreachable(f"no answer from the task server ({type(e).__name__})") from None
+
+
+def sound(got, ops: list) -> dict:
+    """The answer as it has to be, one row for each operation in order; anything else is no answer."""
+    rows = got.get("results") if isinstance(got, dict) else None
+    if not isinstance(rows, list) or len(rows) > len(ops) or not isinstance(got.get("n"), int):
+        raise ValueError("answer")
+    for r, op in zip(rows, ops):
+        if not isinstance(r, dict) or r.get("id") != op["id"] or not isinstance(r.get("code"), int) or not isinstance(r.get("out"), str) or not isinstance(r.get("err"), str):
+            raise ValueError("answer")
+    return got
 
 
 def new_op(kind: str, session: str, **more) -> dict:
@@ -257,13 +291,31 @@ def send(root: Path, l: dict, ops: list[dict], timeout: float, always: bool) -> 
     try:
         for _ in range(3):  # a line changed by hand in MASTER_PLAN.md shows up while the new state is written, and goes right after
             line = waiting(root)
-            todo = line + ops
+            todo, one = line + ops, False
             while True:
                 if not always and time.monotonic() > end:
                     raise Unreachable(f"the changes that waited are still on their way ({len(todo)} left)")
-                part = one_load(todo)
-                got = post(l, {"project": l["project"], "replica": l["replica"], "ops": part, "have": s.get("rev", ""), "now": rules.now_iso(), "utc_offset": time.localtime().tm_gmtoff // 60, "more": len(todo) > len(part)},
-                           timeout if always else max(2.0, end - time.monotonic()))
+                part = todo[:1] if one else one_load(todo)
+                ask = {"project": l["project"], "replica": l["replica"], "have": s.get("rev", ""), "now": rules.now_iso(), "utc_offset": time.localtime().tm_gmtoff // 60}
+                left = timeout if always else max(2.0, end - time.monotonic())
+                try:
+                    got = sound(post(l, {**ask, "ops": part, "more": len(todo) > len(part)}, left), part)
+                except ValueError:
+                    raise Unreachable("the answer of the task server makes no sense") from None
+                except Refusing:
+                    if len(part) > 1:  # one of them is what it cannot take; the others do not wait for it
+                        one = True
+                        continue
+                    if not part or part[0] in ops:
+                        raise
+                    post(l, {**ask, "ops": [], "more": True}, left)  # raises when the server refuses everything: then nothing is wrong with this one
+                    with plan_db.open_db(root) as conn:
+                        with conn:
+                            aside = not_stored(conn, root, [part[0]["id"]], REFUSED)
+                    if not aside:
+                        raise Unreachable("the task server could not store a message that waits here") from None
+                    todo, one = todo[1:], False
+                    continue
                 if not got["results"] and part:
                     raise Unreachable("the task server took nothing of what was sent")
                 todo = todo[len(got["results"]):]
@@ -281,7 +333,10 @@ def send(root: Path, l: dict, ops: list[dict], timeout: float, always: bool) -> 
                     break
             ops = []
             if got.get("db"):
-                take(root, base64.b64decode(got["db"]), got)
+                try:
+                    take(root, base64.b64decode(got["db"]), got)
+                except (ValueError, OSError, EOFError, zlib.error, KeyError, TypeError) as e:
+                    raise Unreachable(f"the answer of the task server was damaged on the way ({type(e).__name__})") from None
             s = set_state(root, n=got["n"], quiet_until=0, why="")
             with plan_db.open_db(root) as conn:
                 if not conn.execute("select 1 from outbox").fetchone():
@@ -292,20 +347,22 @@ def send(root: Path, l: dict, ops: list[dict], timeout: float, always: bool) -> 
         raise
 
 
-def not_stored(conn, root: Path, ids: list) -> bool:
+def not_stored(conn, root: Path, ids: list, tries: int = TRIES) -> bool:
     """A message the server could not store stays in line. After many tries it steps aside, so that it does not hold everything behind it;
     the file it is kept in is named to every conversation (`overview`). True when none is left in line."""
     left = False
     for i in ids:
         op = json.loads(conn.execute("select op from outbox where op_id = ?", (i,)).fetchone()[0])
         op["tries"] = op.get("tries", 0) + 1
-        if op["tries"] < TRIES:
+        if op["tries"] < tries:
             conn.execute("update outbox set op = ? where op_id = ?", (json.dumps(op, ensure_ascii=False), i))
             left = True
             continue
         f = backup.home() / "not-stored" / f"{backup.folder(root).name}-{i}.json"
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(json.dumps(op, ensure_ascii=False), encoding="utf-8")
+        gone = [r[0] for r in conn.execute("select q.text_hash from op_made m join requests q on q.id = m.id where m.op_id = ?", (i,))]
+        set_state(root, let_go=[*(state(root).get("let_go") or []), *gone][-200:])  # `take` does not send it once more
         conn.execute("delete from outbox where op_id = ?", (i,))
     return not left
 
@@ -323,11 +380,48 @@ def take(root: Path, packed: bytes, got: dict) -> None:
         with plan_db.open_db(root) as conn, closing(sqlite3.connect(f)) as new:
             if conn.execute("select 1 from outbox").fetchone():
                 return
+            back = went_back(conn, new, root)
+            if back:
+                kept = root / ".watchpost" / f"db.before-older-{time.strftime('%Y%m%dT%H%M%S')}.sqlite"
+                backup.copy(conn, kept)
             new.backup(conn)
             base = conn.execute("select coalesce(max(id), 0) from plan_events").fetchone()[0]
             set_state(root, rev=got["rev"], base=base)
         with plan_db.open_db(root) as conn:
+            if back:
+                send_again(conn, root, back, kept)
             plan_db.render_markdown(conn, root)
+
+
+def went_back(conn, new, root: Path) -> dict:
+    """What is known here and is not in the server's list any more: that list was put back from an older copy. Empty when nothing is."""
+    let_go = set(state(root).get("let_go") or [])
+    have = {x for r in new.execute("select text_hash, text from requests") for x in r}
+    said = [dict(r) for r in conn.execute("select q.*, (select key from from_chat c where c.request_id = q.id limit 1) as chat_key from requests q order by rowid")
+            if r["text_hash"] not in have and r["text"] not in have and r["text_hash"] not in let_go and r["source"] in ("typed", "reported", "hand-edit")]
+    base = state(root).get("base", 0)
+    there = {tuple(r) for r in new.execute("select id, task_id, action, at from plan_events where id <= ?", (base,))}
+    did = [dict(r) for r in conn.execute("select id, task_id, action, old_status, new_status, agent, reason, at from plan_events where id <= ? order by id", (base,))
+           if (r["id"], r["task_id"], r["action"], r["at"]) not in there]
+    return {"said": said, "did": did, "titles": dict(tuple(r) for r in conn.execute("select id, title from tasks"))} if said or did else {}
+
+
+def send_again(conn, root: Path, back: dict, kept: Path) -> None:
+    import rules
+    print(f"master-plan: the list on the server is an older one: {len(back['said'])} message(s) and {len(back['did'])} change(s) that were here are not in it. "
+          f"The messages are sent again, and the list as it was here is kept as {kept.name}", file=sys.stderr)
+    with conn:
+        for r in back["said"]:
+            key = r["chat_key"] or f"back:{r['text_hash']}"
+            if new := rules.record_request(conn, r["text"], r["session"], r["source"], key):
+                queue_request(conn, root, new, r["session"], r["source"], key)
+        if back["did"]:
+            rows = [f"- {e['at'][:16]} {e['task_id']} {back['titles'].get(e['task_id'], '')[:80]}: {e['action']}{' to ' + e['new_status'] if e['new_status'] else ''} by {e['agent']}{', ' + ' '.join(e['reason'].split())[:120] if e['reason'] else ''}"
+                    for e in back["did"] if e["task_id"] != "-"]
+            text = f"The list on the server went back to an older state. These changes were known on a computer and are not in it; do again what is still right (the whole list from before is there as {kept}):\n" + "\n".join(rows[-60:])
+            key = "back:" + hashlib.sha256("".join(rows).encode()).hexdigest()
+            if new := rules.record_request(conn, text, "", "hand-edit", key):
+                queue_request(conn, root, new, "", "hand-edit", key)
 
 
 def queue(conn, op: dict, how: str = "waits") -> None:
@@ -481,6 +575,8 @@ def hook(p: dict, root: Path, l: dict, tool: str, first: bool, run) -> None:
     known = {x["id"] for x in remote.read(log)}
     automated = h.is_automated_run(p)
     missed = [] if automated or event not in ("UserPromptSubmit", "Stop") else [(i, t) for i, t in h.from_the_conversation(p) if i not in known]
+    missed = [(i, remote.shorten(t)) for i, t in missed]
+    p = {**p, **{k: remote.shorten(p[k]) for k in ("prompt", "user_prompt") if isinstance(p.get(k), str)}}
     sent = {k: p[k] for k in ("hook_event_name", "session_id", "prompt", "user_prompt", "agent_id", "delivery", "source", "turn_id", "stop_hook_active") if k in p}
     op = new_op("hook", me, event={**sent, "first": first, "missed": list(dict.fromkeys(t for _, t in missed)), "codex": me.startswith("codex:")}, tool=tool, automated=automated)
     p["missed"] = op["event"]["missed"]
@@ -769,6 +865,10 @@ def contents(conn) -> dict:
     return out
 
 
+def rows(conn) -> set:
+    return {f"{t}:{json.dumps(list(r), ensure_ascii=False, default=str)}" for t in ("tasks", "task_details", "deps", "requests", "request_tasks", "receipts", "approvals", "comments", "plan_events") for r in conn.execute(f"select * from {t}")}
+
+
 def cmd_host(args, root: Path) -> int:
     """On the server: take a project in (its database on standard input) or put it aside. Never deletes a list."""
     import door
@@ -784,6 +884,20 @@ def host(args, c: dict) -> int:
     import door
     from rules import Refused
     known, keys, place = c.setdefault("channels", {}), c.setdefault("keys", {}), backup.home() / "projects" / args.name
+    if args.join:
+        if known.get(args.name) != str(place):
+            raise Refused(f"refused: there is no project {args.name} here. Connected: {', '.join(sorted(k for k in known if not k.startswith('chan_'))) or 'none'}")
+        import rules
+        with closing(sqlite3.connect(f"{(place / '.watchpost' / 'db.sqlite').as_uri()}?mode=ro", uri=True, timeout=15)) as conn:
+            out = {"ok": True, "messages_only": rules.meta(conn, "messages_only") == "on", "first_commit": rules.meta(conn, "first_commit") or ""}
+        if args.computer in keys and not keys[args.computer].get("computer"):
+            raise Refused(f"refused: {args.computer} is a key for conversations, not for a computer")
+        if args.computer not in keys or args.fresh_key:
+            out["key"] = door.new_key(c, args.computer, (keys.get(args.computer) or {}).get("channels") or [])
+            keys[args.computer]["computer"] = True
+        keys[args.computer]["channels"] = sorted({*keys[args.computer]["channels"], *(k for k, r in known.items() if r == str(place))})
+        print(json.dumps(out))
+        return 0
     if args.is_here:
         print(json.dumps({"here": args.name in known}))
         return 0
@@ -800,8 +914,10 @@ def host(args, c: dict) -> int:
         return 0
     names = [args.name, *args.channel]
     taken = [x for x in names if x in known]
-    if taken or place.exists():
-        raise Refused(f"refused: {', '.join(taken) or args.name} is already connected here")
+    if place.exists() and not taken:  # cut off here before the project was written down; whatever it holds is kept aside
+        place.rename(place.with_name(f"{args.name}.unfinished-{time.strftime('%Y%m%dT%H%M%S')}-{secrets.token_hex(2)}"))
+    if taken:
+        raise Refused(f"refused: {', '.join(taken) or args.name} is already connected here. Another computer comes to the same list with `join --name {args.name}`")
     absent = [k for k in args.open_to if k not in keys]
     if absent:
         raise Refused(f"refused: there is no key named {', '.join(absent)}")
@@ -854,10 +970,12 @@ def ask_admin(admin: str, args: list, data: bytes = b"") -> dict:
 
 def cmd_share(args, root: Path) -> int:
     """One step: the project is on master-plan, its list is on the server, this computer has the copy, and both are the same."""
-    import door
     import master_plan
     import plan_db
+    import rules
+    import hook as h
     from rules import Refused
+    os.environ.pop("MASTER_PLAN_LOCAL", None)  # this is the one that moves it
     c = master_plan.config()
     server = c.get("server") or {}
     url, admin = args.url or server.get("url"), args.admin or server.get("admin")
@@ -867,6 +985,7 @@ def cmd_share(args, root: Path) -> int:
         raise Refused("refused: the first project needs --url https://... and --admin \"<command that reaches the server's master-plan>\"")
     if not NAME.fullmatch(args.name):
         raise Refused("refused: a project's name is small letters, digits and -")
+    project, was_on = root, master_plan.is_on(root)
     if args.messages_only and not master_plan.is_on(root):
         root = master_plan.start_messages(root)
     if not master_plan.is_on(root):
@@ -881,35 +1000,95 @@ def cmd_share(args, root: Path) -> int:
     try:
         with contextlib.suppress(Refused):  # nothing there with this ticket: nothing was left over
             ask_admin(admin, ["host", again, "--remove", "--ticket", begun["ticket"]])
-        with plan_db.open_db(root) as conn:  # nobody writes here until the list has moved
-            backup.after_write(conn, root)
-            kept = backup.folder(root) / f"before-share-{time.strftime('%Y%m%dT%H%M%S')}.sqlite"
-            backup.copy(conn, kept)
-            was = contents(conn)
-            got = ask_admin(admin, ["host", args.name, "--computer", computer, "--ticket", begun["ticket"], *([] if server.get("key") else ["--fresh-key"]), *(x for ch in args.channel for x in ("--channel", ch)), *(x for k in args.open_to for x in ("--open-to", k))],
-                            kept.read_bytes())
-            hosted = True
-            if got["contents"] != was:
-                raise Refused("refused: the list on the server is not the same as here")
-            key = got.get("key") or server.get("key")
-            if not key:
-                raise Refused("refused: the server knows this computer, but its key is not here")
-            with master_plan.change_config() as c:
-                c["server"] = {"url": url, "admin": admin, "computer": computer, "key": key}
-                c.setdefault("shared", {})[str(root)] = {"url": url, "key": key, "project": args.name, "replica": f"{computer}-{secrets.token_hex(4)}"}
-                (c.get("moving") or {}).pop(str(root), None)
-            set_state(root, rev="", base=0, quiet_until=0, seq=0)
-        exchange(root, link(root), [], always=True)
-        with plan_db.open_db(root) as conn:
-            if contents(conn) != was:
-                raise Refused("refused: the list that came back is not the same")
+        with one_at_a_time(root, 60):
+            with plan_db.open_db(root) as conn:  # nobody writes here until the list has moved
+                h.drain(conn, root)  # what was saved aside moves with the list
+                with conn:
+                    rules.set_meta(conn, "first_commit", backup.first_commit(project))  # another computer that joins shows it is the same project
+                backup.after_write(conn, root)
+                kept = backup.folder(root) / f"before-share-{time.strftime('%Y%m%dT%H%M%S')}.sqlite"
+                backup.copy(conn, kept)
+                was, whole = contents(conn), rows(conn)
+                got = ask_admin(admin, ["host", args.name, "--computer", computer, "--ticket", begun["ticket"], *([] if server.get("key") else ["--fresh-key"]), *(x for ch in args.channel for x in ("--channel", ch)), *(x for k in args.open_to for x in ("--open-to", k))],
+                                kept.read_bytes())
+                hosted = True
+                if got["contents"] != was:
+                    raise Refused("refused: the list on the server is not the same as here")
+                key = got.get("key") or server.get("key")
+                if not key:
+                    raise Refused("refused: the server knows this computer, but its key is not here")
+                with master_plan.change_config() as c:
+                    c["server"] = {"url": url, "admin": admin, "computer": computer, "key": key}
+                    c.setdefault("shared", {})[str(root)] = {"url": url, "key": key, "project": args.name, "replica": f"{computer}-{secrets.token_hex(4)}"}
+                    (c.get("moving") or {}).pop(str(root), None)
+                set_state(root, rev="", base=0, quiet_until=0, seq=0)
+            exchange(root, link(root), [], always=True)
+            with plan_db.open_db(root) as conn:
+                if not whole <= rows(conn):  # a message may have come in meanwhile; nothing that was here may be missing
+                    raise Refused("refused: the list that came back is not the same")
     except BaseException as e:
         cut(root)
         if hosted:
             with contextlib.suppress(Refused):
                 ask_admin(admin, ["host", args.name, "--remove"])
-        raise Refused(f"{e} The project works only on this computer, as before.") from None if isinstance(e, (Refused, Unreachable)) else e
+        raise Refused(f"{e} " + ("The project works only on this computer, as before." if was_on else "The project is on master-plan now, with its list only on this computer.")) from None if isinstance(e, (Refused, Unreachable)) else e
     print(json.dumps({"ok": True, "project": args.name, "tasks": was["tasks"][0], "messages": was["requests"][0], "copy_from_before": str(kept)}, ensure_ascii=False))
+    return 0
+
+
+def cmd_join(args, root: Path) -> int:
+    """The second computer: the list that is on the server, with a whole copy here and a key of its own."""
+    import master_plan
+    import plan_db
+    import rules
+    from rules import Refused
+    c = master_plan.config()
+    server = c.get("server") or {}
+    url, admin = args.url or server.get("url"), args.admin or server.get("admin")
+    if link(root):
+        raise Refused("refused: this project is connected already")
+    if not url or not admin or not (url.startswith("https://") or url.startswith("http://127.0.0.1:")):
+        raise Refused("refused: the first project on a computer needs --url https://... and --admin \"<command that reaches the server's master-plan>\"")
+    if not NAME.fullmatch(args.name):
+        raise Refused("refused: a project's name is small letters, digits and -")
+    os.environ.pop("MASTER_PLAN_LOCAL", None)
+    was_on, again = master_plan.is_on(root), False
+    if was_on:
+        with plan_db.open_db(root) as conn:
+            again = bool(loose(conn))  # a copy of that very list; what was written here since goes there (`took back`)
+            n = [conn.execute(f"select count(*) from {t}").fetchone()[0] for t in ("tasks", "requests")]
+        if any(n) and not again:
+            raise Refused(f"refused: this folder has a list of its own ({n[0]} tasks, {n[1]} messages), and two lists are not joined into one. Turn it off here first (`off`), join, and add what is missing.")
+    elif any((root / x).exists() for x in ("MASTER_PLAN.md", "docs/MASTER_PLAN.md")) and not master_plan.config().get("off"):
+        raise Refused("refused: this folder has a MASTER_PLAN.md of its own. Show it to the owner; move it aside, join, and add what is missing.")
+    computer = server.get("computer") or f"computer-{secrets.token_hex(3)}"
+    got = ask_admin(admin, ["host", args.name, "--join", "--computer", computer, *([] if server.get("key") else ["--fresh-key"])])
+    mine, project = backup.first_commit(root), root
+    if got["first_commit"] and mine and got["first_commit"] != mine:
+        raise Refused(f"refused: {args.name} on the server is another project than the one in this folder (their first commits differ). Nothing was changed here.")
+    if not was_on:
+        if got["messages_only"]:
+            root = master_plan.start_messages(root)
+        else:
+            for x in ("MASTER_PLAN.md",):
+                if (root / x).exists():
+                    (root / x).rename(root / f"{x}.before-join-{time.strftime('%Y%m%dT%H%M%S')}")
+            code, out = run_here(["start"], root, args.by or "")
+            if code or not master_plan.is_on(root):
+                raise Refused(f"refused: this project could not be turned on here, so it was not joined. {out.strip()[-300:]}")
+    with master_plan.change_config() as c:
+        key = got.get("key") or (c.get("server") or {}).get("key")
+        c["server"] = {"url": url, "admin": admin, "computer": computer, "key": key}
+        c.setdefault("shared", {})[str(root)] = {"url": url, "key": key, "project": args.name, "replica": f"{computer}-{secrets.token_hex(4)}"}
+    set_state(root, rev="", base=0, quiet_until=0, seq=0)
+    try:
+        exchange(root, link(root), [], always=True)
+    except BaseException as e:
+        cut(root)
+        raise Refused(f"{e} This computer did not join; run it again when the server answers.") from None if isinstance(e, Unreachable) else e
+    with plan_db.open_db(root) as conn:
+        n = [conn.execute(f"select count(*) from {t}").fetchone()[0] for t in ("tasks", "requests")]
+    print(json.dumps({"ok": True, "project": args.name, "folder": str(project), "tasks": n[0], "messages": n[1]}, ensure_ascii=False))
     return 0
 
 
@@ -930,7 +1109,14 @@ def cmd_unshare(args, root: Path) -> int:
     import plan_db
     from rules import Refused
     l = link(root)
+    os.environ.pop("MASTER_PLAN_LOCAL", None)
     if not l:
+        with plan_db.open_db(root) as conn:
+            left = loose(conn)
+        if left:
+            cut(root)
+            print(json.dumps({"ok": True, "note": "this copy was not connected any more; it is a list of its own now"}))
+            return 0
         raise Refused("refused: this project's list is only here")
     import master_plan
     try:
@@ -997,6 +1183,13 @@ def add_commands(sub) -> None:
     p.add_argument("--by", default="")
     p.set_defaults(fn=cmd_share)
 
+    p = sub.add_parser("join", help="On another computer: work on a project whose list is on the server already (one step)")
+    p.add_argument("--name", required=True)
+    p.add_argument("--url")
+    p.add_argument("--admin", help="as in share; needed once on each computer")
+    p.add_argument("--by", default="")
+    p.set_defaults(fn=cmd_join)
+
     p = sub.add_parser("unshare", help="Bring the list back to this computer only")
     p.set_defaults(fn=cmd_unshare)
 
@@ -1012,6 +1205,7 @@ def add_commands(sub) -> None:
     p.add_argument("--remove", action="store_true", help="disconnect it; its list is kept aside")
     p.add_argument("--ticket", help=argparse_hidden)
     p.add_argument("--fresh-key", action="store_true", help="this computer lost its key: make it a new one")
+    p.add_argument("--join", action="store_true", help="another computer comes to a list that is here")
     p.add_argument("--is-here", action="store_true", help="only say if it is connected")
     p.set_defaults(fn=cmd_host)
 

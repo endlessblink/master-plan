@@ -12,7 +12,7 @@ for stream in (sys.stdout, sys.stderr):  # Hebrew on a Windows console
         stream.reconfigure(encoding="utf-8", errors="replace")
 
 NAMED = {"add", "task", "edit", "settle", "approve", "claim", "next", "touch", "release", "handoff", "status", "done", "start", "today",
-         "restore", "rule", "import", "drop", "report", "compare", "conflict", "share", "link"}
+         "restore", "rule", "off", "join", "import", "drop", "report", "compare", "conflict", "share", "link"}
 
 
 def me() -> str:
@@ -42,6 +42,33 @@ def main() -> int:
     return run(argv)
 
 
+def terminal_user() -> str:
+    """A person at a terminal has no session; their name on this computer is enough."""
+    if not (sys.stdin and sys.stdin.isatty()):
+        return ""
+    import getpass
+    import platform
+    return "person:" + (re.sub(r"[^A-Za-z0-9._-]", "", f"{getpass.getuser()}-{platform.node()}").strip("-._") or "owner")[:60]
+
+
+def sandboxed(root: Path) -> str:
+    """The folder Codex's sandbox does not let this command write to, when it is so."""
+    if not any(k.startswith("CODEX_") for k in os.environ) or os.environ.get("MASTER_PLAN_URL"):
+        return ""
+    import backup
+    import master_plan
+    import shared
+    own = root / ".watchpost"
+    for d in [own] * own.exists() + [backup.home()] * bool(master_plan.store(root) != root or backup.home() in root.parents or shared.link(root)):
+        probe = d / f".may-write-{os.getpid()}"
+        try:
+            probe.touch()
+            probe.unlink()
+        except OSError:
+            return str(d)
+    return ""
+
+
 def run(argv: list) -> int:
     if os.environ.get("MASTER_PLAN_URL"):
         import remote
@@ -61,14 +88,29 @@ def run(argv: list) -> int:
             seen = master_plan.seen_tasks(argv[at:], project)
             if seen:
                 os.environ["MASTER_PLAN_SEEN_TASKS"] = seen
+        closed = sandboxed(root) if argv[at:at + 1] and argv[at] not in ("doctor", "check-file", "-h", "--help") else ""
+        if closed:
+            print(f"refused: Codex's sandbox does not let this command write to {closed}, so nothing was changed. The owner can allow it once: `setup --codex`, run outside the sandbox. "
+                  "Until then tell the owner in one line; their message stays open for the next conversation.", file=sys.stderr)
+            return 2
         far = shared.link(root)
         if far:
             return shared.command(argv[at:], root, far, me())
+        os.environ["MASTER_PLAN_LOCAL"] = "1"
     given = any(a == "--by" or a.startswith("--by=") for a in argv)
-    if not given and me():
+    who = me() or terminal_user()
+    if not given and who:
         if len(argv) > at and argv[at] in NAMED:
-            argv += ["--by", me()]
-    return plan_db.main(argv)
+            argv += ["--by", who]
+    import sqlite3
+    try:
+        return plan_db.main(argv)
+    except shared.Moved:  # connected to the server while this waited for its turn; nothing was written
+        os.environ.pop("MASTER_PLAN_LOCAL", None)
+        return run(sys.argv[1:] if argv[at:at + 1] != ["compare"] else argv)
+    except (PermissionError, sqlite3.OperationalError, TimeoutError) as e:
+        print(f"refused: the task list could not be written now ({type(e).__name__}: {e}). Nothing was changed; try once more, and if it stays so run `doctor`.", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

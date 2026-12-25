@@ -18,6 +18,8 @@ Agents say "I'll remember" and then forget. From version 3 the plan does the rem
 - **A message is tied to the right thing.** A task that shares no word with it is refused until the agent says why it fits, a task that was closed earlier cannot carry it, and "someone is still on it" does not settle it. When two tools wrote the same work as two tasks, the agent is asked about it once.
 - **What never reached the list is looked for.** `compare` holds what you wrote in the project's chat against what is recorded and adds what is missing. Once a day a conversation is asked to do it, and `today` says so when it was not done.
 - **Nothing closes without proof**: what was checked, what came out, and which commit. A change you can see waits until you write that it works.
+- **A yes is a yes to one thing.** When your message says anything beside a plain "it works", the agent has to copy your exact words that approve this
+  task, the rest of the message stays open, and you are told in one line what was closed on which words. The same for dropping a task or switching a rule off.
 - **Changing what is asked cancels the old proof.** A task with an open part stays open. What you asked for is dropped only by you.
 - **One agent per task**, with a time limit, so a task held by an agent that vanished is free again.
 - **`MASTER_PLAN.md` is written for you to read.** If you do change it by hand, your lines are kept and shown to the agent, not overwritten.
@@ -27,18 +29,26 @@ What it cannot promise:
 
 - The agent still decides how to split a message into tasks, and a wrong link that happens to share a word is not caught. Your words stay next to the task, so you can see when something is missing.
 - A hook sees only what the program shows it. A message in a conversation without the hook, or in a cloud computer that closed before the connection came back, is found by `compare`, not at once.
+- An agent can quote words of yours that do not mean what it says they mean. It cannot invent them, you are told, and `today` shows it for three days.
+- When the disk is full nothing can be written; then the agent is told that your message was not kept, and tells you.
+- The text that stops an agent is shown to you too; the program has no way to show it only to the agent.
 - An agent stopped twice may still finish. What it left open is shown to the next conversation, first in line.
 - Codex in the cloud runs no hooks and has no project chat to compare with. What you write there is not recorded unless an agent brings it in.
 
 ### Turn it on
 
-Needs Python 3.9 or newer (already on most Macs and Linux computers), nothing else.
+Needs Python 3.9 or newer and nothing else. On Windows install it from python.org or the Microsoft Store; `python3`, `python` and `py` all do.
+Without it every message shows an error that nothing is recorded. It runs on Linux and Windows, and the tests run on both for every change.
 
 **Claude Code** (inside it): `/plugin marketplace add endlessblink/master-plan`, then `/plugin install master-plan`.
 
-**Codex**: `codex plugin marketplace add endlessblink/master-plan`, then `codex plugin add master-plan@master-plan`. Then open Codex, type `/hooks` and trust the Master Plan hooks. Codex skips them until you do, and again after an update.
+**Codex**: `codex plugin marketplace add endlessblink/master-plan`, then `codex plugin add master-plan@master-plan`. Then open Codex and approve its hooks when it asks ("Trust all and continue"), or later with `/hooks`.
+Codex skips them until you do, and again after every update; `doctor` says when that happened. Codex's sandbox may not write to this tool's folder;
+`setup --codex` allows it, and keeps a copy of your Codex settings as they were. From inside the sandbox there is no network, so with a list on a
+server an agent's command there waits on this computer and goes out by itself with your next message.
 
-Then ask the agent, inside your project: *"turn on master-plan here"*. It runs:
+Then write to the agent, inside your project: *"turn on master-plan here"* (or `/master-plan:start`). It checks what is there, turns it on, and shows you that
+your next message was recorded. The commands behind it:
 
 ```bash
 master-plan start          # this project; brings in the MASTER_PLAN.md that is there
@@ -46,9 +56,18 @@ master-plan setup --auto on   # or: every git project without a plan, by itself
 master-plan doctor         # is it really working here: hooks, database, backup
 ```
 
-`master-plan check-file MASTER_PLAN.md` shows what an import would do and changes nothing. The original file is always kept.
+- `check-file MASTER_PLAN.md` shows what an import would do and changes nothing. The original file is always kept.
+- A `MASTER_PLAN.md` that is committed in git is not touched until you agree that git stops following it (`start --untrack`); the file itself stays.
+- `setup --own-commands on` lets this tool's everyday commands run without a permission question. Closing on your word, dropping, restoring and turning off still ask.
+- A project that did not turn it on is left alone, and the four older commands keep working on its `MASTER_PLAN.md` as before.
 
-A project that did not turn it on is left alone, and the four commands keep working on its `MASTER_PLAN.md` as before.
+**Update**: Claude Code: `/plugin marketplace update master-plan`, then `/reload-plugins`, or turn on auto-update for the marketplace in `/plugin`. Codex:
+`codex plugin marketplace upgrade`, then trust the hooks again. Conversations that were open before keep the old version until they are started again.
+
+**Turn it off**: write *"turn master-plan off here"*. `MASTER_PLAN.md` becomes an ordinary file, the list and its copies are kept, and `start` goes on from there.
+Removing the plugin stops the recording everywhere and deletes nothing. `MASTER_PLAN=off` in the environment switches the hooks off for one session.
+
+**Another computer**: put the list on a server (below), then `join --name <project>` in a clone of the same project there.
 
 ### Conversations that run elsewhere (claude.ai Projects)
 
@@ -93,10 +112,8 @@ A real claude.ai cloud thread has not been tried yet; the tests use the real com
 | `task`, `edit`, `drop` | add, change or give up a task |
 | `next`, `claim`, `touch`, `release`, `handoff` | take a task, say where it stands, give it back |
 | `done`, `approve` | close with proof; you said it works |
-| `backup`, `restore`, `doctor` | copy now, put a copy back, check that everything runs |
-| `rule` | show the rules, or switch one off with your own message |
-
-`MASTER_PLAN=off` in the environment switches the hooks off for one session. The tests run on Linux, Windows and macOS.
+| `backup`, `restore`, `doctor` | copy now, put a copy back (`--list` shows all of them), check that everything runs |
+| `rule`, `off` | show the rules or switch one off, or turn it all off here, each with your own message |
 
 ---
 
@@ -110,6 +127,8 @@ copy here. If anything differs on the other side, nothing changes. The next proj
 |---|---|
 | The server answers | the command or message runs there, and the copy here is replaced by the new state |
 | It does not | the same command runs on the copy here and waits in line; ids made then look like `T-9010001` and keep working later |
+| It refuses one request and takes the others | that one steps aside after a few tries, is kept as a file, and every conversation is told of it; nothing waits behind it |
+| Its list was put back from an older copy | what this computer still knows is sent again: messages by themselves, changes as one open message that names them |
 | It answers again | what waited goes out in order, each change once, with the time it was really made. `sync --all` does it without waiting for the next command |
 | Someone changed the same task meanwhile | the change is **not** applied. It is a conflict, shown to its conversation and to every new one, until `conflict C-1 --apply` or `--drop` |
 | Two agents took the same task | the one that reached the server first holds it, and the other is told. While the line is down this can only be found later, not prevented |
@@ -155,7 +174,7 @@ Inside Claude Code, run:
 /plugin install master-plan
 ```
 
-This installs the plan above and the 5 skills: `/master-plan:task`, `/master-plan:next`, `/master-plan:save`, `/master-plan:done`, and `/master-plan:board`.
+This installs the plan above and the 6 skills: `/master-plan:start`, `/master-plan:task`, `/master-plan:next`, `/master-plan:save`, `/master-plan:done`, and `/master-plan:board`.
 
 ### 2. Install the Multi-Agent Board CLI (`master-plan-board`)
 
@@ -272,7 +291,7 @@ Several agents can work on this repo at once. To pick up a task, run `wp-task ne
 npm test
 ```
 
-Runs the full 100-test standalone suite (`tests/master-plan-*.test.mjs`) covering claims, session binding, cross-agent notes, drift detection, destructive-command guards, git floor, Codex/Antigravity/Claude hook contracts, branch joining, recovery snapshots, and fail-open safety.
+Runs the plan's own tests (`python3 tests/run.py`) and the board's standalone suite (`tests/master-plan-*.test.mjs`) covering claims, session binding, cross-agent notes, drift detection, destructive-command guards, git floor, Codex/Antigravity/Claude hook contracts, branch joining, recovery snapshots, and fail-open safety.
 
 ## License
 

@@ -74,9 +74,9 @@ class Shared(Case):
         self.addCleanup(self.shut)
         self.line = Line(self.port)
         self.addCleanup(self.line.s.close)
-        self.admin = self.tmp / "admin.sh"
-        self.admin.write_text(f'#!/bin/sh\nMASTER_PLAN_HOME="{self.tmp / "server"}" exec "{sys.executable}" "{PLAN / "mp.py"}" "$@"\n')
-        self.admin.chmod(0o700)
+        script = self.tmp / "admin.py"  # in Python, so that it runs on Windows too
+        script.write_text(f'import os, subprocess, sys\nos.environ["MASTER_PLAN_HOME"] = {str(self.tmp / "server")!r}\nsys.exit(subprocess.run([sys.executable, {str(PLAN / "mp.py")!r}, *sys.argv[1:]]).returncode)\n', encoding="utf-8")
+        self.admin = f'"{Path(sys.executable).as_posix()}" "{script.as_posix()}"'
         self.mp("start")
         self.first = self.mp("task", "Export button", "--done-when", "the file downloads in Safari", "--by", A)["id"]
         self.share(self.root, "shop")
@@ -91,7 +91,7 @@ class Shared(Case):
 
     def shut(self):
         if self.door.poll() is None:
-            os.killpg(self.door.pid, signal.SIGKILL)
+            os.killpg(self.door.pid, signal.SIGKILL) if os.name != "nt" else self.door.kill()
         self.door.wait()
         self.door.stderr.close()
 

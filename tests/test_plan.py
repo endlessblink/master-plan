@@ -24,7 +24,9 @@ class Case(unittest.TestCase):
         self.root = self.tmp / "project"
         self.root.mkdir()
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "MASTER_PLAN", "PLAN_DB"))}
-        self.env.update(MASTER_PLAN_HOME=str(self.tmp / "home"), MASTER_PLAN_TEST_ROOT=str(self.tmp), GIT_CONFIG_GLOBAL=os.devnull)
+        self.env.update(MASTER_PLAN_HOME=str(self.tmp / "home"), MASTER_PLAN_TEST_ROOT=str(self.tmp), GIT_CONFIG_GLOBAL=os.devnull,
+                        HOME=str(self.tmp / "user"), USERPROFILE=str(self.tmp / "user"))  # never this computer's own conversations and settings
+        (self.tmp / "user").mkdir()
         self.git("init", "-q")
         self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "first")
 
@@ -521,6 +523,11 @@ Why it matters.
 
     def test_doctor_tells_when_nothing_is_recorded(self):
         self.mp("start")
+        self.assertIn("turned on just now", self.no("doctor").stdout)
+        c = sqlite3.connect(self.root / ".watchpost" / "db.sqlite")
+        with c:
+            c.execute("update plan_meta set value = '2020-01-01T00:00:00Z' where key = 'rules_since'")
+        c.close()
         self.assertIn("no message was ever recorded", self.no("doctor").stdout)
         self.hook("UserPromptSubmit", prompt="is it working now?")
         self.assertTrue(self.mp("doctor")["ok"])

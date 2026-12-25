@@ -35,7 +35,7 @@ def tool(root: Path | None = None) -> str:
     """The command an agent runs, as one shell-safe string; with the project's folder when the session sits in another one."""
     if os.environ.get("MASTER_PLAN_TOOL_LINE"):  # the door answers a conversation elsewhere, where the command has another path
         return os.environ["MASTER_PLAN_TOOL_LINE"]
-    exe = "python" if os.name == "nt" else "python3"
+    exe = os.environ.get("MASTER_PLAN_PY") or ("python" if os.name == "nt" else "python3")  # the one that was found to run (run.cmd)
     return f'{exe} "{HERE / "mp.py"}"' + (f' --cwd "{root}"' if root else "")
 
 
@@ -91,6 +91,8 @@ def find_moved(root: Path) -> None:
                 old = (x.execute("select path from this_place").fetchone() or [""])[0]
         except sqlite3.Error:
             pass
+    if old in gone and backup.is_a_copy(root, Path(old)):
+        return  # the original is away for a moment (a disk, a rename); its connection waits for it
     if old not in gone:
         mine = backup.first_commit(root) if c.get("messages") else ""
         old = next((k for k in gone if mine and k in (c.get("messages") or {}) and (Path(c["messages"][k]) / "first-commit").exists()
@@ -118,7 +120,7 @@ def find_moved(root: Path) -> None:
 # ---------- messages only: the project keeps its tasks where they are ----------
 
 MESSAGE_COMMANDS = {"settle", "requests", "today", "report", "compare", "conflict", "link"}
-OWN_LIST = ("MASTER_PLAN.md", "docs/MASTER_PLAN.md")
+OWN_LIST = ("MASTER_PLAN.md", "docs/MASTER_PLAN.md", "TODO.md", "docs/TODO.md", "TASKS.md")
 
 
 def store(root: Path) -> Path:
@@ -183,7 +185,7 @@ def start_messages(root: Path) -> Path:
                 rules.set_meta(conn, k, v)
             conn.execute("insert or ignore into plan_meta (key, value) values ('rules_since', ?)", (rules.now_iso(),))
             for k in rules.RULES:
-                rules.set_meta(conn, f"rule.{k}", "on" if k in ("capture", "settle_fits", "second_look", "stop_gate", "session_start", "backup") else "off")
+                rules.set_meta(conn, f"rule.{k}", "on" if k in MESSAGE_RULES else "off")
         plan_db.render_markdown(conn, place)
     (place / "first-commit").write_text(backup.first_commit(root) + "\n", encoding="utf-8")
     with change_config() as c:
@@ -220,6 +222,8 @@ def was_on(root: Path) -> bool:
 
 
 def is_on(root: Path) -> bool:
+    if str(root) in (config().get("off") or []):  # the owner turned it off here: nothing brings it back by itself
+        return False
     root = store(root)
     db = root / ".watchpost" / "db.sqlite"
     if backup.unusable(db):  # broken, and it was on: then it is said aloud, never taken as "not here"
@@ -227,19 +231,31 @@ def is_on(root: Path) -> bool:
     try:
         with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=5)) as c:
             return rules.rules_on(c)
-    except sqlite3.Error:
-        return backup.has_own(root)
+    except sqlite3.Error:  # it is here and cannot be read now (a full disk, no right to it): not the same as "not here"
+        return backup.has_own(root) or was_on(root)
 
 
 def cmd_start(args, root: Path) -> int:
     if args.messages_only:
         start_messages(root)
         return say({"ok": True, "root": str(root), "messages_only": True, "back": "setup --messages off"})
+    if store(root) != root:
+        raise Refused("refused: this project records messages only, and its tasks stay in its own list. `setup --messages off` first, if the tasks should move here.")
     db = root / ".watchpost" / "db.sqlite"
     if git(root, "ls-files", "--error-unmatch", "MASTER_PLAN.md") is not None:
-        raise Refused("refused: MASTER_PLAN.md is committed in this project's git, and this version keeps tasks outside git. "
-                      "Ask the owner before `git rm --cached MASTER_PLAN.md`; nothing was changed.")
-    if db.exists() and not is_on(root):
+        if not args.untrack:
+            raise Refused("refused: MASTER_PLAN.md is committed in this project's git, and this version keeps tasks outside git. Ask the owner, and after their yes add --untrack: "
+                          "the file stays here, and git stops following it from the next commit on. Nothing was changed.")
+        if git(root, "rm", "--cached", "--quiet", "MASTER_PLAN.md") is None:
+            raise Refused("refused: git could not stop following MASTER_PLAN.md; nothing was changed")
+    if backup.doubtful(root):  # the copies there are of a project that stood here before; this one does not write over them
+        old = backup.folder(root)
+        old.rename(old.with_name(f"{old.name}.before-{time.strftime('%Y%m%dT%H%M%S')}"))
+    was_off = str(root) in (config().get("off") or [])
+    if was_off:
+        with change_config() as c:
+            c["off"] = [x for x in c["off"] if x != str(root)]
+    if db.exists() and not is_on(root) and not was_off:
         with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=15)) as c:
             try:
                 n = c.execute("select count(*) from tasks").fetchone()[0]
@@ -279,6 +295,11 @@ def cmd_start(args, root: Path) -> int:
     if src and src != plan:
         out["old_plan_file"] = f"{src} is no longer read; tell the owner, so nobody edits a stale copy"
     out["plan"] = str(plan)
+    if not was and (old := backup.relatives(root)):
+        out["copies_of_the_same_project"] = [{"folder": x["folder"], "tasks": x["tasks"], "last_change": x["at"]} for x in old]
+        out["next"] = "tasks of this project were kept under another folder. Tell the owner; `restore --project <that folder>` brings them here"
+    if (note := codex_note(root)):
+        out["codex"] = note
     return say(out)
 
 
@@ -317,6 +338,9 @@ def import_plan(conn: sqlite3.Connection, src: Path, by: str, dry: bool = False)
     if lost:
         raise Refused(f"refused: these ids are in {src.name} but were not understood: {', '.join(sorted(lost)[:20])}. Nothing was imported.")
     report = {"imported": 0, "already_there": 0, "conflicts": p.conflicts, "lines_that_are_not_tasks": len(p.leftovers), "by_status": {}}
+    if p.leftovers:
+        report["not_understood"] = [f"line {n}: {plan_db.one_line(x, 160)}" for n, x in p.leftovers[:20]]
+        report["ask"] = "show the owner the lines in not_understood that may be work, and ask once which of them to add"
     if dry:
         for t in p.tasks:
             report["by_status"][t["status"]] = report["by_status"].get(t["status"], 0) + 1
@@ -470,11 +494,14 @@ def cmd_approve(args, root: Path) -> int:
         if not a:
             raise Refused(f"refused: {args.id} is not waiting for the owner")
         r = rules.owner_words(conn, args.request, a["asked_at"], f"approving {args.id}")
-        no = rules.approves(r["text"])
-        if no and not rules.says_something(args.because):
-            raise Refused(f"refused: {r['id']} does not read as a yes to {args.id}: {no}. The owner wrote: \"{plan_db.one_line(r['text'], 300)}\". If it does not work, `status {args.id} open --why …`. "
-                          "If it is a yes, add --because \"how these words say that it works\".")
-        more = bool(rules.WISH.search(r["text"])) or rules.listed_items(r["text"]) > 1 or len(r["text"]) > 200
+        d = rules.details(conn, args.id)
+        about = rules.subject(" ".join([conn.execute("select title from tasks where id = ?", (args.id,)).fetchone()[0], d["done_when"], d["details"], a["what_to_try"]]))
+        why_not, rest = rules.reads_as_yes(r["text"], about)
+        if why_not or rest:
+            rules.exact_words(r, args.words, args.because, f"say that {args.id} works", why_not or f"beside the yes it says: {', '.join(rest[:8])}", rules.reads_as_yes(args.words or "", about)[0],
+                              f"If it does not work, `status {args.id} open --why …`. The rest of the message stays open and is settled by itself.")
+            rules.doubt(conn, args.id, args.by, f"{args.id} was closed on the owner's words \"{plan_db.one_line(args.words, 160)}\" in {r['id']}")
+        more = bool(why_not or rest) or rules.listed_items(r["text"]) > 1
         ts = plan_db.now_iso()
         with conn:
             conn.execute("update tasks set status = 'done', updated_at = ?, closed_at = ? where id = ?", (ts, ts, args.id))
@@ -553,7 +580,7 @@ def owners_messages(texts: list) -> dict:
 
 
 def on_this_computer(project: Path, since: str) -> dict:
-    """The owner's messages of this project's channels in the conversations kept on this computer."""
+    """The owner's messages in the conversations kept on this computer: those of this project's channels, and what they typed in its folder."""
     import hook
     chans = tuple("cmsg_" + c[5:] for c, r in (config().get("channels") or {}).items() if r == str(project))
     after, found = datetime.fromisoformat(since.replace("Z", "+00:00")).timestamp() if since else 0, {}
@@ -564,6 +591,48 @@ def on_this_computer(project: Path, since: str) -> dict:
             for text, source, key in hook.sort_out({}, said, since):
                 if source == "typed" and str(key).startswith(chans):
                     found.setdefault(key, ("", text))
+    return {**found, **typed_here(project, after)}
+
+
+def typed_here(project: Path, after: float) -> dict:
+    """What a person typed in this project's folder, by the files Claude Code and Codex keep. Scripts and other agents are left out."""
+    import hook
+    found, inside = {}, lambda d: d and (Path(d) == project or project in Path(d).parents)
+
+    def lines(f: Path):
+        with contextlib.suppress(OSError), f.open("rb") as x:
+            for raw in x:
+                if b'"user' in raw or b"session_meta" in raw or b"queued_command" in raw:
+                    with contextlib.suppress(ValueError):
+                        yield json.loads(raw)
+
+    def keep(key: str, at: str, said) -> None:
+        said = hook.whole(said)
+        if not isinstance(said, str) or not said.strip() or datetime.fromisoformat(at.replace("Z", "+00:00")).timestamp() < after:
+            return
+        for text, source, _ in hook.sort_out({}, said):
+            if source == "typed" and text.strip():
+                found.setdefault(f"local-{key}", (at, text))
+    slug = re.sub(r"[^A-Za-z0-9]", "-", str(project))
+    for f in (Path.home() / ".claude" / "projects").glob(f"{slug}*/*.jsonl"):
+        if f.stat().st_mtime < after:
+            continue
+        for r in lines(f):
+            said = (r.get("message") or {}).get("content") if r.get("type") == "user" else (r.get("attachment") or {}).get("prompt") if (r.get("attachment") or {}).get("type") == "queued_command" else None
+            if isinstance(said, list):
+                said = "" if any(b.get("type") == "tool_result" for b in said) else "\n".join(b.get("text") or "" for b in said)
+            if said and r.get("uuid") and r.get("timestamp") and inside(r.get("cwd")) and not (r.get("isMeta") or r.get("isSidechain") or r.get("isCompactSummary")) \
+                    and not str(r.get("entrypoint") or "").startswith("sdk") and r.get("promptSource") in (None, "typed", "queued"):
+                keep(r["uuid"], r["timestamp"], said)
+    for f in (Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions").glob("*/*/*/*.jsonl"):
+        if f.stat().st_mtime < after:
+            continue
+        for n, r in enumerate(lines(f)):
+            p = r.get("payload") or {}
+            if n == 0 and (r.get("type") != "session_meta" or not inside(p.get("cwd")) or p.get("originator") == "codex_exec" or p.get("source") == "exec" or isinstance(p.get("source"), dict)):
+                break
+            if p.get("type") == "user_message" and r.get("timestamp"):
+                keep(f"{f.stem}-{r['timestamp']}", r["timestamp"], p.get("message"))
     return found
 
 
@@ -648,12 +717,15 @@ def cmd_compare(args, root: Path) -> int:
         seen, missing = 0, []
         with conn:
             for mid, at, text in rows:
-                if (mine and not str(mid).startswith((*mine, "codex-"))) or (at and at[:19] < since[:19]):
+                if (mine and not str(mid).startswith((*mine, "codex-", "local-"))) or (at and at[:19] < since[:19]):
                     continue
                 seen += 1
                 had = conn.execute("select source from requests where text_hash = ?", (hashlib.sha256(str(mid).encode()).hexdigest(),)).fetchone()
                 if had and had[0] != "unseen":
                     continue
+                if str(mid).startswith("local-") and conn.execute(
+                        "select 1 from requests where text = ? and abs(strftime('%s', at) - strftime('%s', ?)) < 900", (str(text).strip(), at)).fetchone():
+                    continue  # its own hook stored it, under another key
                 r = rules.record_request(conn, str(text), args.by or "", "reported", str(mid))
                 if r:
                     rules.event(conn, r["id"], "report", None, r["state"], args.by, f"missing until the chat was compared: {mid}")
@@ -691,18 +763,22 @@ def cmd_settle(args, root: Path) -> int:
                 if own:
                     line = json.loads(os.environ.get("MASTER_PLAN_SEEN_TASKS") or "{}").get(x)
                     if not line:
-                        raise Refused(f"refused: {x} is not in this project's own list")
+                        raise Refused(f"refused: {x} is not in this project's own list (looked in {', '.join(OWN_LIST)} and the task database another tool keeps here)")
                     lines.append(line)
                 elif not conn.execute("select 1 from tasks where id = ?", (x,)).fetchone():
                     raise Refused(f"refused: {x} does not exist")
                 ids.append(x)
             for spec in args.task:
                 title, _, done = spec.partition("::")
-                if not rules.says_something(done):
+                if done.strip() and not rules.says_something(done):
+                    raise Refused(f"refused: the done line \"{done.strip()}\" is too short to check. Say in a few words what will be true or seen when \"{title.strip()}\" is done")
+                if not done.strip():
                     raise Refused(f"refused: write the task as \"title :: how we know it is done\"; \"{title.strip()}\" has no done line")
                 ids.append(create_task(conn, title, args.by, f"from {r['id']}", done_when=done.strip(), priority=args.priority))
             out = rules.settle_request(conn, r["id"], args.by, ids, args.answered, args.nothing, args.covers, "; ".join(lines), args.because)
         plan_db.render_markdown(conn, root)
+    if ids and len(r["text"]) > 40:
+        out = {**out, "the_owner_wrote": plan_db.one_line(r["text"], 600), "check": "is each thing they asked covered by these tasks? If not, add it now: `task … --request " + r["id"] + "`"}
     return say({"ok": True, **out})
 
 
@@ -725,6 +801,8 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
     out = []
     line = plan_db.one_line
     import shared
+    if cut_off := shared.loose(conn):
+        out.append(cut_off)
     clashes = shared.open_conflicts(conn)
     if clashes:
         out.append(f"Changes made without connection that were NOT applied, because someone else changed the same thing ({len(clashes)}). Decide each: "
@@ -743,6 +821,10 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
         out.append(f"Waiting for the owner to try ({len(waits)}):")
         out += [f"- {w[0]} {line(w[1], 80)}: {line(w[2], 140)}" for w in waits[:limit]]
         out += [f"- and {len(waits) - limit} more"] if len(waits) > limit else []
+    unsure = conn.execute("select substr(at, 1, 10), reason from plan_events where action = 'doubt' and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-3 days') order by id desc").fetchall()
+    if unsure:
+        out.append(f"Done on words of the owner that could be read another way ({len(unsure)}); they were told, and a wrong one is opened again with `status`:")
+        out += [f"- {u[0]}: {line(u[1], 300)}" for u in unsure[:limit]]
     today = owners_day(conn)
     due = conn.execute("select t.id, t.title, d.due from task_details d join tasks t on t.id = d.task_id where d.due is not null and d.due <= ? "
                        "and t.status in ('open', 'in_progress', 'blocked') and t.archived_at is null order by d.due", (today,)).fetchall()
@@ -760,6 +842,12 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
             note = plan_db.last_note(conn, w["id"])
             out.append(f"- {w['id']} {line(w['title'], 80)} ({who})" + (f". Last note: {line(note, 160)}" if note else ""))
         out += [f"- and {len(work) - limit} more"] if len(work) > limit else []
+    stuck = conn.execute("select id, title from tasks where status = 'blocked' and archived_at is null and id not in (select task_id from approvals) order by updated_at desc").fetchall()
+    if stuck:
+        out.append(f"Blocked ({len(stuck)}), waiting for something:")
+        why = "select reason from plan_events where task_id = ? and (action = 'note' or new_status = 'blocked') and coalesce(reason, '') != '' order by id desc limit 1"
+        out += [f"- {b[0]} {line(b[1], 80)}" + (f": {line(note[0], 160)}" if (note := conn.execute(why, (b[0],)).fetchone()) else "") for b in stuck[:limit]]
+        out += [f"- and {len(stuck) - limit} more in MASTER_PLAN.md"] if len(stuck) > limit else []
     rows = conn.execute(f"select id, title, priority, {plan_db.by_priority(conn)} from tasks where status = 'open' and archived_at is null order by {plan_db.by_priority(conn)}, id_order(id)").fetchall()
     if rows:
         out.append(f"Open ({len(rows)}), most important first:")
@@ -796,8 +884,9 @@ def cmd_rule(args, root: Path) -> int:
         if args.name:
             with conn:
                 r = rules.owner_words(conn, args.request, None, f"switching the rule {args.name} {args.state}")
-                if not re.search(r"\b(rules?|proof|approv\w*|gate|switch|turn|stop|without|disable|enable|off|on)\b|חוק|כלל|הוכח|אישור|בלי|כבה|תכבה|לכבות|תפסיק|להפסיק|תדליק|להדליק|תבטל|לבטל", r["text"], re.I) and not rules.says_something(args.because):
-                    raise Refused(f"refused: {r['id']} says nothing about this rule: \"{plan_db.one_line(r['text'], 200)}\". Only the owner's own words about it switch it.")
+                if not rules.about_rule(r["text"], args.name, args.state):
+                    rules.exact_words(r, args.words, args.because, f"switch the rule {args.name} {args.state}", "it does not say so in words about this rule", rules.about_rule(args.words or "", args.name, args.state) and "" or "it does not name the rule")
+                rules.doubt(conn, "-", args.by, f"the rule \"{rules.RULES[args.name]}\" was switched {args.state} on the owner's words \"{plan_db.one_line(args.words or r['text'], 160)}\" in {r['id']}")
                 rules.set_meta(conn, f"rule.{args.name}", args.state)
                 rules.event(conn, "-", "rule", None, None, args.by, f"{args.name} {args.state} ({args.request})")
         return say({"ok": True, "rules": {k: {"on": rules.on(conn, k), "what": v} for k, v in rules.RULES.items()}})
@@ -813,14 +902,122 @@ def cmd_backup(args, root: Path) -> int:
     return say({"ok": n == live, "tasks": live, "tasks_in_copy": n, "folder": str(f), "days": [d.stem for d in backup.days(root)]})
 
 
+def cmd_off(args, root: Path) -> int:
+    """This project goes back to an ordinary MASTER_PLAN.md. The database and its copies are kept, and `start` picks up from there."""
+    import shared
+    project = next((Path(k) for k, v in (config().get("messages") or {}).items() if v == str(root)), root)
+    if shared.link(root):
+        raise Refused("refused: this project's list is on the server; `unshare` brings it back first")
+    if not is_on(project):
+        raise Refused("refused: this project is not on master-plan")
+    out = {"ok": True, "root": str(project)}
+    with plan_db.open_db(root) as conn:
+        if not str(args.by or "").startswith("person:"):
+            r = rules.owner_words(conn, args.request, None, "turning master-plan off here")
+            if not rules.asks_off(r["text"]):
+                rules.exact_words(r, args.words, args.because, "ask to turn master-plan off here", "it does not say so by name", "" if rules.asks_off(args.words or "") else "they do not name it")
+        rules.event(conn, "-", "off", None, None, args.by, args.why)
+        conn.commit()
+        if project == root:
+            plan = plan_db.render(conn, root)
+            text = "\n".join(x for x in plan.read_text(encoding="utf-8").splitlines() if not x.startswith(("> Auto-generated", "> Written by master-plan"))) + "\n"
+            plan.write_text(text, encoding="utf-8", newline="\n")
+            (root / ".watchpost" / "last-render.md").write_text(text, encoding="utf-8", newline="\n")  # what is changed in it from now on is noticed if it is turned on again
+            with conn:
+                rules.set_meta(conn, "rules", "off")
+                rules.set_meta(conn, "mode", "plan_file")
+            out["plan"] = f"{plan} is an ordinary file again; edit it freely"
+    with change_config() as c:
+        c.setdefault("off", []).append(str(project)) if project == root else (c.get("messages") or {}).pop(str(project), None)
+        c["channels"] = {k: v for k, v in (c.get("channels") or {}).items() if v != str(project)}
+    shutil.rmtree(backup.home() / "sessions", ignore_errors=True)
+    where = git(project, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude") if project == root else None
+    if where and Path(where).exists():
+        f = Path(where)
+        f.write_text("".join(x + "\n" for x in f.read_text(encoding="utf-8").splitlines() if x != "/MASTER_PLAN.md"), encoding="utf-8")
+    return say({**out, "kept": str(root / ".watchpost"), "copies": str(backup.folder(root)), "back": "start"})
+
+
+def codex_note(root: Path) -> str:
+    """What Codex cannot write from inside its sandbox, when Codex is used on this computer; empty when nothing is missing."""
+    f = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
+    if not f.parent.exists():
+        return ""
+    need = codex_needs(root)
+    try:
+        text = backup.read_text(f) if f.exists() else ""
+    except OSError:
+        return ""
+    if re.search(r"(?m)^\s*sandbox_mode\s*=\s*[\"']danger-full-access", text):
+        return ""
+    absent = [str(x) for x in need if str(x) not in text and str(x).replace("\\", "\\\\") not in text]
+    return (f"Codex's sandbox may not write to {', '.join(absent)}, so an agent in Codex could not settle anything here. After the owner's yes, `setup --codex` adds "
+            f"{'it' if len(absent) == 1 else 'them'} to {f}") if absent else ""
+
+
+def codex_needs(root: Path) -> list:
+    """Folders outside the one Codex is opened in: this computer's master-plan folder, when the list or the way to the server is there, and the main checkout for work in a linked worktree."""
+    import shared
+    out = [backup.home()] if store(root) != root or backup.home() in root.parents or shared.link(root) else []
+    trees = [x[9:] for x in (git(root, "worktree", "list", "--porcelain") or "").splitlines() if x.startswith("worktree ")]
+    return out + ([root / ".watchpost"] if len(trees) > 1 and store(root) == root else [])
+
+
+def allow_codex(root: Path) -> dict:
+    f = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
+    if not f.parent.exists():
+        raise Refused("refused: Codex is not set up on this computer")
+    text = backup.read_text(f) if f.exists() else ""
+    add = [json.dumps(str(x), ensure_ascii=False) for x in codex_needs(root) if json.dumps(str(x), ensure_ascii=False) not in text]
+    if not add:
+        return {"ok": True, "codex": "nothing to add"}
+    by_hand = f"refused: {f} has a form this command does not change. Add {', '.join(add)} to writable_roots under [sandbox_workspace_write] by hand"
+    head = re.search(r"(?m)^\[sandbox_workspace_write\][ \t]*(?:#.*)?$", text)
+    if head:
+        end = re.search(r"(?m)^\s*\[", text[head.end():])
+        part = text[head.end():head.end() + end.start()] if end else text[head.end():]
+        have = re.search(r"(?m)^\s*writable_roots\s*=\s*\[([^\[\]#]*)\]", part)
+        if "writable_roots" in part and not have:
+            raise Refused(by_hand)
+        new = part[:have.start(1)] + ", ".join([have.group(1).strip().rstrip(",")] * bool(have.group(1).strip()) + add) + part[have.end(1):] if have \
+            else f"\nwritable_roots = [{', '.join(add)}]" + part
+        text = text[:head.end()] + new + text[head.end() + len(part):]
+    elif "sandbox_workspace_write" in text:
+        raise Refused(by_hand)
+    else:
+        text = text.rstrip("\n") + ("\n\n" if text.strip() else "") + f"[sandbox_workspace_write]\nwritable_roots = [{', '.join(add)}]\n"
+    with contextlib.suppress(ImportError):
+        import tomllib
+        try:
+            tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            raise Refused(by_hand) from None
+    if f.exists():
+        shutil.copyfile(f, f.with_name("config.toml.before-master-plan"))
+    part_file = f.with_name("config.toml.master-plan.part")
+    part_file.write_text(text, encoding="utf-8")
+    backup.put(part_file, f)
+    return {"ok": True, "codex": f"added to {f}: {', '.join(add)}. New Codex conversations can settle here"}
+
+
 def cmd_restore(args, root: Path) -> int:
+    if args.list:
+        return say({"ok": True, "copies": backup.everywhere()})
+    if not args.why or not args.by:
+        raise Refused("refused: say who and why (--by, --why)")
+    source = None
+    if args.project:
+        source = next((Path(x["copy"]) for x in backup.everywhere() if args.project in (x["folder"], x["copy"]) or str(Path(args.project).resolve()) == x["folder"]), None)
+        if not source:
+            raise Refused(f"refused: there is no copy of {args.project}. `restore --list` shows all of them")
     lock = root / ".watchpost" / "db.lock"
     lock.parent.mkdir(parents=True, exist_ok=True)
     with lock.open("a+") as lf:
         plan_db.lock_file(lf)
         try:
             top = backup.highest(root)
-            r = backup.restore(root, args.from_copy)
+            r = backup.restore(root, args.from_copy, source)
+            (backup.folder(root) / "project.txt").unlink(missing_ok=True)  # from now on this folder, with its history of today, is the project
         except (OSError, ValueError, sqlite3.Error) as e:
             raise Refused(f"refused: {e}") from None
         finally:
@@ -835,6 +1032,8 @@ def cmd_restore(args, root: Path) -> int:
 
 
 def cmd_setup(args, root: Path) -> int:
+    if args.codex:
+        return say(allow_codex(root))
     with change_config() as c:
         if args.channel:
             if not args.forget and not is_on(Path(args.root or root)):
@@ -845,6 +1044,8 @@ def cmd_setup(args, root: Path) -> int:
             shutil.rmtree(backup.home() / "sessions", ignore_errors=True)
         if args.auto:
             c["auto_start"] = args.auto == "on"
+        if args.own_commands:
+            c["own_commands"] = args.own_commands == "on"
         if args.timezone:
             c["timezone"] = args.timezone
         if args.messages:
@@ -857,9 +1058,25 @@ def cmd_setup(args, root: Path) -> int:
     return say({"ok": True, "auto_start": bool(c.get("auto_start")), "channels": c.get("channels", {}), "what": "on: every git project without a plan gets one in its first conversation"})
 
 
+MESSAGE_RULES = ("capture", "settle_fits", "second_look", "stop_gate", "session_start", "backup")
+
+
+def codex_silent_since(ran: dict | None) -> str:
+    """When Codex was last used here after its hooks last ran, by an hour or more; only for a computer where they ran at least once."""
+    if not ran:
+        return ""
+    base = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
+    at = datetime.strptime(ran["at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    newest = max((f.stat().st_mtime for f in base.glob("*/*/*/*.jsonl")), default=0)
+    return datetime.fromtimestamp(newest).strftime("%Y-%m-%d %H:%M") if newest > at + 3600 else ""
+
+
 def cmd_doctor(args, root: Path) -> int:
     problems, facts = [], {}
-    if not is_on(root):
+    broken = backup.unusable(root / ".watchpost" / "db.sqlite") if is_on(root) and not backup.has_own(root) else ""
+    if broken:
+        problems.append(f"the task database is {broken}, and there is no copy of it in its place. `restore --list` shows what copies there are")
+    elif not is_on(root):
         problems.append("this project is not on master-plan (`start` turns it on)")
     else:
         with plan_db.open_db(root) as conn:
@@ -867,7 +1084,10 @@ def cmd_doctor(args, root: Path) -> int:
             facts["tasks"] = conn.execute("select count(*) from tasks").fetchone()[0]
             last = conn.execute("select max(at) from requests where source = 'typed'").fetchone()[0]
             facts["last_message_recorded"] = last
-            facts["rules_off"] = [k for k in rules.RULES if not rules.on(conn, k)]
+            only = rules.meta(conn, "messages_only") == "on"
+            facts["messages_only"] = only
+            facts["rules_off"] = [k for k in rules.RULES if not rules.on(conn, k) and not (only and k not in MESSAGE_RULES)]
+            fresh = conn.execute("select ? > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-30 minutes')", (rules.meta(conn, "rules_since") or "",)).fetchone()[0]
             facts["open_messages"] = len(rules.open_requests(conn))
         if ok != "ok":
             problems.append(f"the task database is damaged: {ok}. Use `restore`")
@@ -880,7 +1100,9 @@ def cmd_doctor(args, root: Path) -> int:
                 problems.append(f"the backup has {n} tasks and the project {facts['tasks']}")
         except (OSError, sqlite3.Error) as e:
             problems.append(f"no usable backup: {e}")
-        if not last:
+        if not last and fresh:
+            facts["next"] = "it was turned on just now, so no message is here yet: send one message in this project, then run doctor again"
+        elif not last:
             problems.append("no message was ever recorded here: the hooks do not run in this project")
     for t in ("claude", "codex"):
         try:
@@ -889,6 +1111,11 @@ def cmd_doctor(args, root: Path) -> int:
             facts[f"{t}_hooks_last_ran"] = None
     if not any(facts[f"{t}_hooks_last_ran"] for t in ("claude", "codex")):
         problems.append("the hooks never ran on this computer. Claude Code: enable the plugin. Codex: also trust it once with /hooks")
+    late = codex_silent_since(facts["codex_hooks_last_ran"])
+    if late:
+        problems.append(f"Codex was used {late} and its Master Plan hooks did not run since. Open Codex, type /hooks and trust them; an update of the plugin asks for it again")
+    if (note := codex_note(root)):
+        problems.append(note)
     print(json.dumps({"ok": not problems, "problems": problems, **facts}, ensure_ascii=False, indent=2))
     return 1 if problems else 0
 
@@ -926,6 +1153,7 @@ def add_commands(sub) -> None:
     p.add_argument("--only", nargs="+", choices=tuple(rules.RULES), help="start with only these rules; the rest stay off")
     p.add_argument("--messages-only", action="store_true", help="only record and settle the owner's messages; the project keeps its tasks where they are and is not written")
     p.add_argument("--how-to-work", help="the line agents get about claiming and closing, when another tool does that here")
+    p.add_argument("--untrack", action="store_true", help="git stops following MASTER_PLAN.md, which stays here (only with the owner's yes)")
     p.add_argument("--adopt", action="store_true", help="the project already has a plan-db database (only with the owner's yes)")
     by(p, False)
     p.set_defaults(fn=cmd_start)
@@ -1017,6 +1245,7 @@ def add_commands(sub) -> None:
     p = sub.add_parser("approve", help="The owner tried it and said yes, in a message of theirs")
     p.add_argument("id")
     p.add_argument("--request", required=True, help="the message where the owner says so")
+    p.add_argument("--words", metavar="\"…\"", help="when it was refused: the owner's exact words, copied from that message, that say so")
     p.add_argument("--because", help="when it was refused and is a yes: how the words say that it works")
     by(p)
     p.set_defaults(fn=cmd_approve)
@@ -1029,6 +1258,7 @@ def add_commands(sub) -> None:
     p.add_argument("name", nargs="?", choices=tuple(rules.RULES))
     p.add_argument("state", nargs="?", choices=("on", "off"), default="on")
     p.add_argument("--request")
+    p.add_argument("--words", metavar="\"…\"", help="when it was refused: the owner's exact words, copied from that message, that say so")
     p.add_argument("--because", help="when it was refused and is right: how the words are about this rule")
     by(p, False)
     p.set_defaults(fn=cmd_rule)
@@ -1038,12 +1268,24 @@ def add_commands(sub) -> None:
 
     p = sub.add_parser("restore", help="Put a copy back; what is there now is moved aside")
     p.add_argument("--from", dest="from_copy", default="latest", help="latest, or a day like 2027-01-31")
+    p.add_argument("--list", action="store_true", help="every project that has a copy on this computer")
+    p.add_argument("--project", metavar="FOLDER", help="take the copy of this folder, for a project that was moved or renamed")
+    by(p, False)
+    p.add_argument("--why")
+    p.set_defaults(fn=cmd_restore)
+
+    p = sub.add_parser("off", help="Turn master-plan off for this project: MASTER_PLAN.md is an ordinary file again, the list and its copies are kept")
+    p.add_argument("--request", help="the owner's message that asks for it")
+    p.add_argument("--words", metavar="\"…\"", help="when it was refused: the owner's exact words, copied from that message, that say so")
+    p.add_argument("--because", help="when it was refused and is right: how the words ask for it")
     by(p)
     p.add_argument("--why", required=True)
-    p.set_defaults(fn=cmd_restore)
+    p.set_defaults(fn=cmd_off)
 
     p = sub.add_parser("setup", help="Computer-wide setting: start by itself in every git project")
     p.add_argument("--auto", choices=("on", "off"))
+    p.add_argument("--codex", action="store_true", help="let Codex's sandbox write where master-plan keeps this project's list (after the owner's yes)")
+    p.add_argument("--own-commands", choices=("on", "off"), help="Claude Code does not ask the owner before master-plan's own everyday commands (after the owner's yes)")
     p.add_argument("--timezone", metavar="Asia/Jerusalem", help="where the owner is, on a server whose clock is elsewhere: decides what is due today")
     p.add_argument("--channel", help="a claude.ai project (chan_...) whose sessions work on one project from another folder")
     p.add_argument("--root", help="that project's folder")

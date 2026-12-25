@@ -129,7 +129,38 @@ def has_own(root: Path) -> bool:
     if not (f / "latest.sqlite").exists():
         return False
     was, now = of(f)[1], first_commit(root)
-    return not (was and now) or was == now
+    return not (was and now) or was == now or here_too(root, was)
+
+
+def here_too(root: Path, commit: str) -> bool:
+    """That commit is in this repository, also when the history was rewritten and no branch leads to it any more."""
+    try:
+        return bool(re.fullmatch(r"[a-f0-9]{40,64}", commit)) and subprocess.run(["git", "-C", str(root), "cat-file", "-e", f"{commit}^{{commit}}"], capture_output=True, timeout=15).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def doubtful(root: Path) -> bool:
+    """There is a copy for this folder and no list, and the git history does not say that it is the same project."""
+    return (folder(root) / "latest.sqlite").exists() and not (root / ".watchpost" / "db.sqlite").exists() and not has_own(root)
+
+
+def number(root: Path) -> str:
+    """What the disk calls the list's folder: the same after a rename, another one in a copy."""
+    try:
+        x = (root / ".watchpost").stat()
+        return f"{x.st_dev}:{x.st_ino}"
+    except OSError:
+        return ""
+
+
+def is_a_copy(root: Path, of_folder: Path) -> bool:
+    """`root` says it is `of_folder`, but on the same disk it is another folder: copied, not moved."""
+    try:
+        was = (folder(of_folder) / "project.txt").read_text(encoding="utf-8").splitlines()[2]
+    except (OSError, IndexError):
+        return False
+    return bool(was) and was != number(root)
 
 
 def folder(root: Path) -> Path:
@@ -168,9 +199,11 @@ def after_write(conn: sqlite3.Connection, root: Path) -> None:
     latest = f / "latest.sqlite"
     copy(conn, latest)
     at, commit = of(f)
-    if at != str(root) or not commit:
-        (f / "project.txt").write_text(f"{root}\n{commit or first_commit(root)}\n", encoding="utf-8")
     day = f / f"{datetime.now(timezone.utc):%Y-%m-%d}.sqlite"
+    said = (f / "project.txt").read_text(encoding="utf-8").splitlines() if at else []
+    if at != str(root) or not commit or said[2:3] != [number(root)] or not day.exists():
+        now = first_commit(root) if not commit or not day.exists() else commit
+        (f / "project.txt").write_text(f"{root}\n{now or commit}\n{number(root)}\n", encoding="utf-8")
     if not day.exists():
         copy(conn, day)
         for old in days(root)[:-KEEP_DAYS]:
@@ -196,6 +229,26 @@ def highest(root: Path) -> dict:
         except sqlite3.Error:
             continue
     return top
+
+
+def everywhere() -> list:
+    """Every project that has a copy on this computer, the newest first."""
+    out = []
+    for f in sorted((home() / "backups").glob("*/latest.sqlite"), key=lambda f: -f.stat().st_mtime) if (home() / "backups").exists() else []:
+        try:
+            n = count(f)
+        except (OSError, sqlite3.Error):
+            continue
+        at, commit = of(f.parent)
+        out.append({"folder": at, "tasks": n, "at": datetime.fromtimestamp(f.stat().st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "days": [x.stem for x in sorted(f.parent.glob("????-??-??.sqlite"))], "copy": str(f.parent), "first_commit": commit})
+    return out
+
+
+def relatives(root: Path) -> list:
+    """Copies of this same project (the same first commit) that were made under a folder that is gone."""
+    mine = first_commit(root)
+    return [x for x in everywhere() if mine and x["first_commit"] == mine and x["folder"] != str(root) and not Path(x["folder"]).exists()]
 
 
 def restore(root: Path, which: str = "latest", source: Path | None = None) -> dict:
@@ -225,4 +278,6 @@ def restore(root: Path, which: str = "latest", source: Path | None = None) -> di
     tmp = db.with_name("db.sqlite.restoring")
     tmp.write_bytes(src.read_bytes())
     os.replace(tmp, db)
-    return {"tasks": n, "from": str(src), "moved_aside": str(aside) if aside else None}
+    with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=15)) as c:
+        said = c.execute("select count(*) from sqlite_master where name = 'requests'").fetchone()[0] and c.execute("select count(*) from requests").fetchone()[0]
+    return {"tasks": n, "messages": said, "from": str(src), "moved_aside": str(aside) if aside else None}

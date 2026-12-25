@@ -12,17 +12,29 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - { os: ubuntu-24.04, python: "3.9", part: 1/1 }
+          - { os: windows-latest, python: "3.13", part: 1/3 }
+          - { os: windows-latest, python: "3.13", part: 2/3 }
+          - { os: windows-latest, python: "3.13", part: 3/3 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.os == 'ubuntu-latest' && '3.9' || '3.13' }}
-      - run: python tests/run.py 4
+          python-version: ${{ matrix.python }}
+      - run: python tests/run.py 4 ${{ matrix.part }}
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: python3 tests/version_moved.py "origin/${{ github.base_ref || 'master' }}"
   board:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4

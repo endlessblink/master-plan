@@ -9,13 +9,13 @@ Finalize a completed task: verify tests pass, add regression tests, commit chang
 
 ## First: does this project keep its tasks in the database?
 
-Run `master-plan today` inside the project (if the shell does not know `master-plan`, use the command the session start
-message gave you, `python3 "<plugin folder>/plan/mp.py"`).
+Run `python3 "${CLAUDE_PLUGIN_ROOT}/plan/mp.py" today` inside the project (on Windows without `python3`: `python` or `py -3`; the
+session start message gives the whole command that works here). Below, `master-plan` stands for that command.
 
 - It lists what is open: **follow this section only and skip the rest of this page.** Never edit `MASTER_PLAN.md` by
   hand there; it is written from the database after every change.
 - It says the project is not on master-plan: use the file workflow below, and offer the owner once to turn it on
-  (`master-plan check-file MASTER_PLAN.md` shows what an import would do, `master-plan start` does it).
+  (`/master-plan:start`).
 
 1. Run the project's checks. A failing check means it is not done: fix it, or `touch` the task with a note.
 2. Close it with what you checked and what came out, in real sentences:
@@ -24,6 +24,8 @@ message gave you, `python3 "<plugin folder>/plan/mp.py"`).
    - The owner can see the change: `--try "what to try"` instead of `--not-visible`. It then waits; tell the owner what to try.
 3. The owner wrote that it works: `master-plan approve T-012 --request R-020` (the number of that message). If it does not work:
    `master-plan status T-012 open --why "what the owner saw"`.
+   A message that says anything beside a plain yes to this task is refused. Copy the owner's exact words that approve it, `--words "..."`;
+   the rest of the message stays open and is settled by itself. In doubt, ask. The same goes for `drop`, `rule` and `off`.
 4. A task with an open part, or one that waits for another task, does not close. Finish the part; do not drop it to get past this.
 5. Something the owner asked for is dropped only by the owner's own message: `master-plan drop T-012 --why "..." --request R-021`.
 6. Commit, push and merge only as the project's own rules allow.

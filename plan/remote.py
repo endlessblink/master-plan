@@ -31,6 +31,10 @@ class Unreachable(Exception):
     pass
 
 
+class Refusing(Unreachable):
+    """The server is there and answered this very request with an error."""
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k):  # the key goes to the address it was given for and nowhere else
         return None
@@ -52,7 +56,9 @@ def post(path: str, body: dict) -> dict:
                 raise ValueError("answer")
             return got
     except urllib.error.HTTPError as e:
-        raise Unreachable({401: "the key was refused", 403: "the key was refused"}.get(e.code, f"the task server answered {e.code}")) from None
+        if e.code in (401, 403, 429):
+            raise Unreachable("the key was refused" if e.code != 429 else "the task server asks to wait") from None
+        raise Refusing(f"the task server answered {e.code}") from None
     except (OSError, ValueError, http.client.HTTPException) as e:  # the last one: cut off in the middle of the answer
         raise Unreachable(f"no answer from the task server ({type(e).__name__})") from None
 
@@ -86,6 +92,19 @@ def change(f: Path, add: list = (), gone: set = frozenset()) -> list:
     return rows
 
 
+def shorten(text: str) -> str:
+    """No longer than the server takes. The rest stands in the conversation, and the message says so."""
+    if len(text) <= LONGEST:
+        return text
+    return text[:LONGEST] + "\n(the rest was too long to send; it stands in the conversation)" + ("</message>" if "<message" in text[:LONGEST] else "")
+
+
+def busy(row: dict) -> bool:
+    """Its own hook is still at work with it."""
+    import hook
+    return row.get("busy", 0) >= time.time() and hook.alive(row.get("pid"))
+
+
 def missed(p: dict, sent: list) -> list:
     """Events for the owner's messages that stand in the conversation and were never sent from here, oldest first."""
     import hook
@@ -94,7 +113,7 @@ def missed(p: dict, sent: list) -> list:
     for mid, text in hook.from_the_conversation(p):
         if mid not in known and f'"{mid}"' not in now:
             rows.setdefault(text, []).append(mid)
-    return [{"hook_event_name": "UserPromptSubmit", "session_id": p.get("session_id"), "prompt": text, "delivery": uuid.uuid4().hex, "ids": ids, "quoted": "yes"}
+    return [{"hook_event_name": "UserPromptSubmit", "session_id": p.get("session_id"), "prompt": shorten(text), "delivery": uuid.uuid4().hex, "ids": ids, "quoted": "yes"}
             for text, ids in rows.items()]
 
 
@@ -124,6 +143,13 @@ def keep(f: Path, rows: list) -> None:
     backup.put(part, f)
 
 
+def note(f: Path, rows: list) -> None:
+    try:
+        keep(f, rows)
+    except OSError as e:
+        print(f"master-plan: this could not be written down here ({e})", file=sys.stderr)
+
+
 def hook(p: dict, tool: str) -> None:
     event, session = p.get("hook_event_name"), str(p.get("session_id") or "")
     f = waiting(session)
@@ -138,42 +164,77 @@ def hook(p: dict, tool: str) -> None:
     owner = event == "UserPromptSubmit" and any(source == "typed" for _, source, _ in sorter.sort_out(p, text))
     body["ids"] = [m[2] for m in sorter.sort_out(p, text) if m[1] == "typed" and str(m[2]).startswith("cmsg_")] if owner else []
     for k in ("prompt", "user_prompt"):
-        if len(str(body.get(k) or "")) > LONGEST:
-            body[k] = body[k][:LONGEST] + "\n(the rest was too long to send; it stands in the conversation)" + ("</message>" if "<message" in body[k] else "")
+        if isinstance(body.get(k), str):
+            body[k] = shorten(body[k])
     # A note from another agent or a program is not worth keeping. A message is written down here before it is sent, and for as long as
     # its own hook may be at work ("busy") no other hook of this conversation sends it.
     worth = owner or event == "UserPromptSubmit" and bool(sorter.OPENED.match(text))
     had = read(f)
     waits = {i for r in had for i in r.get("ids", [])}
     add = [dict(m, tool=tool, kind=body["kind"]) for m in missed(p, sent) if not waits & set(m["ids"])] if event in ("UserPromptSubmit", "Stop") else []
+    kept = True
     try:
-        had = change(f, [*add, *([{**body, "busy": time.time() + 30}] if worth else [])])
+        had = change(f, [*add, *([{**body, "busy": time.time() + 30, "pid": os.getpid()}] if worth else [])])
     except (OSError, TimeoutError) as e:
         print(f"master-plan: the message could not be written down first ({e})", file=sys.stderr)
-        had += add
-    rows = [r for r in had if r["delivery"] != body["delivery"] and r.get("busy", 0) < time.time()]
+        had, kept = had + add, False
+    rows = [r for r in had if r["delivery"] != body["delivery"] and not busy(r)]
     done, now = set(), []
-    out, failed = "", ""
+    out, failed, held, sent_one = "", "", [], False
+
+    def send(row: dict) -> None:
+        nonlocal sent_one, outage
+        before.append(post("/hook", row).get("out", ""))
+        sent_one = True
+        now.extend(row.get("ids", []))
+        done.add(row["delivery"])
+        if outage:
+            outage = outage + [{"late": w} for w in words(row)]
     try:
-        while rows and time.monotonic() < until:  # in order, so the first message of the conversation is the one that names its project
-            before.append(post("/hook", rows[0]).get("out", ""))
-            row = rows.pop(0)
-            now += row.get("ids", [])
-            done.add(row["delivery"])
-            if outage:
-                outage += [{"late": w} for w in words(row)]
+        for row in [r for r in rows if r.get("tries", 0) < 3]:  # in order, so the first message of the conversation is the one that names its project
+            if time.monotonic() > until or len(held) > 1 and not sent_one:
+                break
+            try:
+                send(row)
+            except Refusing:  # one that the server cannot take does not hold the others
+                held.append(row)
         out = post("/hook", body).get("out", "")
+        sent_one = True
         now += body["ids"]
         done.add(body["delivery"])
-        out = joined([*before, out]) if event == "UserPromptSubmit" else out
     except Unreachable as e:
         failed = str(e)
-        rows += [body] if worth else []
-    change(f, [body] if failed and worth else [], {*done, *([body["delivery"]] if failed else [])})
-    if now:
-        with backup.alone(f"sent-{log.stem}", 5):
-            known = [r["id"] for r in read(log) if "id" in r]
-            keep(log, [{"id": i} for i in dict.fromkeys([*known, *now])])
+    if not failed:
+        for row in [r for r in rows if r.get("tries", 0) >= 3]:
+            if time.monotonic() > until:
+                break
+            try:
+                send(row)
+            except Unreachable:
+                held.append(row)
+        out = joined([*before, out]) if event == "UserPromptSubmit" else out
+    tried = [{**r, "tries": r.get("tries", 0) + 1} for r in held if sent_one]
+    stuck = [r for r in tried if r["tries"] >= 3]
+    rows = [r for r in rows if r["delivery"] not in done and r["delivery"] not in {x["delivery"] for x in stuck}]
+    tell_stuck = [r for r in stuck if not r.get("told")] if event == "Stop" and not failed and not p.get("stop_hook_active") else []
+    for r in tell_stuck:
+        r["told"] = True
+    try:
+        change(f, [*tried, *([body] if failed and worth else [])], {*done, *(r["delivery"] for r in tried), *([body["delivery"]] if failed else [])})
+        kept = True
+        if now:
+            with backup.alone(f"sent-{log.stem}", 5):
+                known = [r["id"] for r in read(log) if "id" in r]
+                keep(log, [{"id": i} for i in dict.fromkeys([*known, *now])])
+    except (OSError, TimeoutError) as e:
+        print(f"master-plan: this could not be written down here ({e})", file=sys.stderr)
+    if failed and worth:
+        rows += [body]
+    if tell_stuck:
+        said = json.loads(out) if out else {}
+        why = (f"Master Plan: the server does not take {len(tell_stuck)} earlier message(s) of this conversation, so they are NOT in the task list: "
+               + "; ".join(f'"{w}"' for r in tell_stuck for w in words(r)) + f". Write each down yourself: {tool} report --text \"the owner's exact words\", and tell the owner in one line only if that fails.")
+        out = json.dumps({**said, "decision": "block", "reason": "\n".join(x for x in (said.get("reason"), why) if x)}, ensure_ascii=False)
     if not failed and not rows and any("told" in o for o in outage):
         late = "; ".join(o["late"] for o in outage if "late" in o)
         back = f"Master Plan: the connection is back. Stored late: {late or 'nothing was waiting'}. Nothing to write to the owner about it."
@@ -190,7 +251,7 @@ def hook(p: dict, tool: str) -> None:
     if out:
         print(out)
     if not failed:
-        keep(down, outage)
+        note(down, outage)
         return
     told = any("told" in o for o in outage)
     if not outage:
@@ -198,10 +259,11 @@ def hook(p: dict, tool: str) -> None:
     tell = event == "Stop" and rows and not told and not p.get("stop_hook_active")  # the only place that asks for a notice
     if tell:
         outage.append({"told": True})
-    keep(down, outage)
+    note(down, outage)
     print(f"master-plan: {failed}", file=sys.stderr)
     if owner:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext":
+              f"Master Plan: {failed}, and nothing can be written on this disk, so this message is NOT recorded anywhere. Tell the owner in one line, and that they should send it again later." if not kept else
               f"Master Plan: {failed}. This message is NOT in the task list yet; it is kept here and sent again at every step. "
               "Do not write to the owner about it" + (", they were already told" if told else ": if it is needed you will be asked once, when you finish")
               + ". Do not say it was recorded."}}))

@@ -13,13 +13,13 @@ Save work-in-progress and push to remote repository. Unlike `/master-plan:done`,
 
 ## First: does this project keep its tasks in the database?
 
-Run `master-plan today` inside the project (if the shell does not know `master-plan`, use the command the session start
-message gave you, `python3 "<plugin folder>/plan/mp.py"`).
+Run `python3 "${CLAUDE_PLUGIN_ROOT}/plan/mp.py" today` inside the project (on Windows without `python3`: `python` or `py -3`; the
+session start message gives the whole command that works here). Below, `master-plan` stands for that command.
 
 - It lists what is open: **follow this section only and skip the rest of this page.** Never edit `MASTER_PLAN.md` by
   hand there; it is written from the database after every change.
 - It says the project is not on master-plan: use the file workflow below, and offer the owner once to turn it on
-  (`master-plan check-file MASTER_PLAN.md` shows what an import would do, `master-plan start` does it).
+  (`/master-plan:start`).
 
 1. `master-plan touch T-012 --note "what is done, what is left" --branch <branch> --next "the next step"`.
 2. Stopping for good, or handing over: `master-plan release T-012 --note "..."`, so the next agent gets it with your note.
