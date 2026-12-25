@@ -89,6 +89,24 @@ def read_text(f: Path) -> str:
     return b.decode("utf-8-sig", "replace").replace("\r\n", "\n")
 
 
+def reader(db: Path, timeout: float) -> sqlite3.Connection:
+    """The list, opened to read. A program that was killed in the middle of a write leaves the way back beside the file, and SQLite lets no
+    reader in until somebody who may write has taken it back: that is done here, once."""
+    conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=timeout)
+    try:
+        conn.execute("select 1 from sqlite_master").fetchone()
+    except sqlite3.OperationalError as e:
+        if "readonly" in str(e):
+            try:
+                with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=rw", uri=True, timeout=timeout)) as w:
+                    w.execute("select 1 from sqlite_master").fetchone()
+            except sqlite3.Error:
+                pass  # no right to write here: the reader says so itself
+    except sqlite3.Error:
+        pass  # damaged: whoever reads finds out and says what it means there
+    return conn
+
+
 def unusable(db: Path) -> str:
     """Why this database file cannot be used; empty when it can."""
     if not db.exists():
@@ -97,7 +115,7 @@ def unusable(db: Path) -> str:
     if db.stat().st_size == 0 and not (wal.exists() and wal.stat().st_size):
         return "empty"
     try:
-        with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as c:
+        with closing(reader(db, 5)) as c:
             c.execute("select count(*) from sqlite_master").fetchone()
     except sqlite3.OperationalError:  # busy, or without the right to read it: not damaged
         return ""
@@ -170,7 +188,7 @@ def folder(root: Path) -> Path:
 
 def count(path: Path) -> int:
     """Number of tasks in a copy; raises when the copy is not a whole, readable task database."""
-    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=15)) as c:
+    with closing(reader(path, 15)) as c:
         got = c.execute("pragma integrity_check").fetchone()[0]
         if got != "ok":
             raise sqlite3.DatabaseError(f"{path.name}: {got}")
@@ -222,7 +240,7 @@ def highest(root: Path) -> dict:
         if not f.exists():
             continue
         try:
-            with closing(sqlite3.connect(f"{f.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as c:
+            with closing(reader(f, 5)) as c:
                 for k, table in (("T", "tasks"), ("R", "requests")):
                     n = c.execute(f"select max(cast(substr(id, 3) as integer)) from {table} where id like '{k}-%' and id not like '{k}-9_______%'").fetchone()[0]
                     top[k] = max(top[k], n or 0)
@@ -278,6 +296,6 @@ def restore(root: Path, which: str = "latest", source: Path | None = None) -> di
     tmp = db.with_name("db.sqlite.restoring")
     tmp.write_bytes(src.read_bytes())
     os.replace(tmp, db)
-    with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=15)) as c:
+    with closing(reader(db, 15)) as c:
         said = c.execute("select count(*) from sqlite_master where name = 'requests'").fetchone()[0] and c.execute("select count(*) from requests").fetchone()[0]
     return {"tasks": n, "messages": said, "from": str(src), "moved_aside": str(aside) if aside else None}

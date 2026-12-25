@@ -693,9 +693,9 @@ def check_drop(conn, tid: str, why: str, request_id: str | None, duplicate_of: s
             raise Refused(f"refused: {r['id']} is the message that asked for {tid}, so it cannot be the one that drops it")
         d = details(conn, tid)
         about = subject(" ".join([conn.execute("select title from tasks where id = ?", (tid,)).fetchone()[0], d["done_when"], d["details"]]))
-        if not (re.search(rf"\b{re.escape(tid)}\b", r["text"], re.I) and not gives_up(r["text"], tid, set())):  # "drop T-012" and nothing else
-            exact_words(r, quote, because, f"drop {tid}", lambda x: gives_up(x, tid, about))
-            doubt(conn, tid, by, f"{tid} was dropped on the owner's words \"{' '.join(quote.split())[:160]}\" in {r['id']}")
+        said = exact_words(r, quote, f"drop {tid}", NOT_DROP)
+        one_for_one(conn, r, tid, said, about)
+        doubt(conn, tid, by, f"{tid} was dropped on the owner's words \"{said[:160]}\" in {r['id']}")
 
 
 def owner_words(conn, request_id: str | None, after: str | None, what: str) -> dict:
@@ -710,76 +710,41 @@ def owner_words(conn, request_id: str | None, after: str | None, what: str) -> d
     return r
 
 
-# Closing, dropping, switching a rule and turning off lose something when they are read into a message by mistake, so a program does not
-# guess here. A whole message made only of these words is taken as it is; for anything else the agent copies the owner's sentence,
-# and the owner hears of it. A word that is missing here costs one more question, never a lost request.
-SMALL = set("""the a an it its this that is are was and to for of on in at me my i please now here all everything one just with task
-את זה זו זאת לי של על כאן עכשיו בבקשה הכל הכול משימה המשימה לנו""".split())
-WORKS = set("works working worked approve approved lgtm עובד עובדת עובדים מאשר מאשרת מאושר מאושרת".split())
-PRAISE = set("yes ok okay great good perfect excellent nice thanks thank you fine well כן אוקיי אוקי מעולה מצוין מצויין מושלם נהדר טוב יופי סבבה תודה".split())
-GIVE_UP = set("""drop dropped cancel cancelled forget skip remove delete need not needed never mind about give up
-תבטל לבטל בטל מבטל מבטלת תשכח תעזוב עזוב תוותר לוותר מוותר מוותרת תוריד להוריד תמחק למחוק לא צריך צריכה אין צורך""".split())
-SWITCH = {"off": set("turn switch off stop disable תכבה לכבות כבה תפסיק להפסיק תבטל לבטל תסיר להסיר".split()),
-          "on": set("turn switch on enable again back תדליק להדליק תפעיל להפעיל תחזיר להחזיר".split())}
-RULE = set("rule rules חוק החוק כלל הכלל".split())
-ITS_NAME = set("master plan masterplan plugin project מאסטר פלן פלאן מאסטרפלן תוסף התוסף פרויקט בפרויקט הפרויקט".split())
+# A program cannot tell what a sentence means, so it does not try. What can be taken back (approve, drop, a rule) needs the owner's message and
+# their whole sentence, copied; one sentence closes one task; the owner hears of it at once, and `undo` takes it back in one step.
+# What cannot (off, a list taken off the server) needs one fixed sentence with the project's name, typed by the owner and nothing else.
+YES = set("""the a it its it's this that is all everything now here works working work approved approve ok okay great good perfect excellent nice thanks thank you
+very much so and fine well yes looks look close lgtm
+זה זו הכל הכול עכשיו לי אצלי עובד עובדת מצוין מצויין מעולה מושלם נהדר טוב יופי סבבה אחלה תודה רבה כן אוקיי אוקי נראה נראית אפשר לסגור תסגור מאשר מאשרת מאושר בדקתי""".split())
+NO = r"(?:not|never|no longer|cannot|can't|cant|\w+n't|dont|doesnt|didnt|isnt|לא|אל|אין)"
+NOT_WORKING = re.compile(rf"\b{NO}\s+(?:\w+\s+)?(?:work|working|works|approved?|עובד|עובדת|עובדים|עבד|מאשר|מאשרת|מאושר)\b", re.I)
+NOT_DROP = re.compile(rf"\b{NO}\s+(?:drop|remove|delete|cancel|skip|להוריד|למחוק|לבטל|להסיר|לוותר|תוריד|תמחק|תבטל|תסיר|תוותר)\b", re.I)
 
 
-def beyond(text: str, *known: set, about: set = frozenset()) -> list:
-    """What a text says beside the known words and what the thing is about, as it is written there."""
-    said = set().union(SMALL, *known)
-    return [w for w in dict.fromkeys(words(re.sub(r"\bT-\d+\b", " ", text or "", flags=re.I))) if w not in said and not (about and share_a_word(subject(w) or {w}, about))]
+def fold(text: str) -> str:
+    """The same letters whatever keyboard wrote the quotation marks."""
+    return (text or "").translate({0x2018: "'", 0x2019: "'", 0x05F3: "'", 0x201C: '"', 0x201D: '"', 0x201E: '"', 0x05F4: '"'})
 
 
-def has(text: str, known: set) -> bool:
-    return bool(known & set(words(text)))
-
-
-def says_more(text: str, need: set, *known: set, about: set = frozenset(), missing: str) -> str:
-    """Why a text does not plainly say it; empty when it does."""
-    if not has(text, need):
-        return missing
-    rest = beyond(text, need, *known, about=about)
-    return f"it also says: {', '.join(rest[:8])}" if rest else ""
-
-
-def is_yes(text: str) -> bool:
-    """The whole message says that it works, and nothing else. "yes" alone answers whatever was asked last, so it is not enough."""
-    return "?" not in text and not says_more(text, WORKS, PRAISE, missing="no")
-
-
-def works(text: str, about: set) -> str:
-    return says_more(text, WORKS, PRAISE, about=about, missing="nothing in it says that it works")
-
-
-def gives_up(text: str, tid: str, about: set) -> str:
-    if not re.search(rf"\b{re.escape(tid)}\b", text, re.I) and not share_a_word(subject(text), about):
-        return "it does not name the task"
-    return says_more(text, GIVE_UP, about=about, missing="nothing in it gives something up")
-
-
-def about_rule(text: str, name: str, state: str) -> str:
-    about = {x for x in name.split("_") if len(x) > 3} | subject(RULES[name])
-    if not share_a_word(set(words(text)), {x for x in name.split("_") if len(x) > 3}) and not has(text, RULE):
-        return "it does not name the rule"
-    return says_more(text, SWITCH[state], RULE, about=about, missing=f"nothing in it asks to switch something {state}")
-
-
-def asks_off(text: str) -> str:
-    return says_more(text, SWITCH["off"], ITS_NAME, missing="nothing in it asks to turn something off") if has(text, ITS_NAME) else "it does not name master-plan"
+def short_yes(text: str) -> bool:
+    """The whole message is a short yes. It only saves the agent a step, and only when one task waits; the owner hears of it all the same."""
+    w = words(re.sub(r"['’]", "", text))
+    return "?" not in text and not NOT_WORKING.search(fold(text)) and (text.strip().rstrip("\ufe0f🏻🏼🏽🏾🏿") == "👍" or 0 < len(w) <= 8 and all(x in YES or x in ("its", "ive") for x in w))
 
 
 def sentence_around(text: str, quote: str) -> str | None:
-    """The whole sentences of `text` in which these words stand; None when they do not stand there."""
-    m = re.search(r"\s+".join(re.escape(x) for x in quote.split()), text, re.I)
+    """The whole sentences of `text` in which these words stand, with their end mark; None when they do not stand there. A line that ends
+    with a colon belongs to the next one."""
+    m = re.search(r"\s+".join(re.escape(x) for x in fold(quote).split()), fold(text), re.I)
     if not m:
         return None
-    cuts = [0, *(x.end() for x in re.finditer(r"\n|[.!?;…]+(?=\s|$)", text)), len(text)]
+    cuts = [0, *(x.end() for x in re.finditer(r"(?<!:)[ \t]*\n+|[.!?…]+(?=\s|$)", fold(text)) if not re.search(r":\s*$", text[:x.end()])), len(text)]
     return text[max(c for c in cuts if c <= m.start()):min(c for c in cuts if c >= m.end())]
 
 
-def exact_words(r: dict, quote: str | None, because: str | None, what: str, plainly, more: str = "") -> None:
-    """The agent copies the owner's whole sentence that says it. `plainly` tells why a text does not plainly say so; then the agent says how it does."""
+def exact_words(r: dict, quote: str | None, what: str, never=None, question: bool = False, more: str = "") -> str:
+    """The agent copies the owner's whole sentence. Refused here is only what needs no understanding: words that do not stand there, half a
+    sentence, somebody else's words, a question, and a plain no."""
     wrote = " ".join(r["text"].split())[:400]
     if not (quote or "").strip():
         raise Refused(f"refused: to {what}, copy the owner's own sentence that says so: --words \"…\". The owner wrote: \"{wrote}\". Read it again: is it about exactly this? "
@@ -787,16 +752,43 @@ def exact_words(r: dict, quote: str | None, because: str | None, what: str, plai
     around = sentence_around(r["text"], quote.strip())
     if around is None:
         raise Refused(f"refused: \"{quote[:200]}\" does not stand in {r['id']}. --words takes the owner's own words, copied and not retold: \"{wrote}\"")
-    if re.sub(r"^\d+\s+", "", " ".join(words(around))) != re.sub(r"^\d+\s+", "", " ".join(words(quote))):
+    if re.sub(r"^\d+\s+", "", " ".join(words(fold(around)))) != re.sub(r"^\d+\s+", "", " ".join(words(fold(quote)))):
         raise Refused(f"refused: these words are cut out of a longer sentence, which may say something else. Copy the whole sentence: \"{' '.join(around.split())[:400]}\"")
-    if (why := plainly(quote)) and not says_something(because):
-        raise Refused(f"refused: \"{quote[:200]}\" does not plainly {what} ({why}). If you are not sure, leave it open and ask the owner. If they did mean that, add --because \"how these words say so\".")
+    if around.lstrip().startswith(">"):
+        raise Refused(f"refused: \"{quote[:200]}\" is a line the owner quotes from somebody else")
+    if question and "?" in around:
+        raise Refused(f"refused: \"{' '.join(around.split())[:200]}\" is a question, not a yes. Leave it open and answer the owner. {more}".rstrip())
+    if never and never.search(fold(around)):
+        raise Refused(f"refused: \"{' '.join(around.split())[:200]}\" says the opposite, and nothing overrules that. {more}".rstrip())
+    return " ".join(around.split())
+
+
+def one_for_one(conn, r: dict, tid: str, quote: str, about: set) -> None:
+    """One sentence closes one task, unless it names the next one too."""
+    had = [x[0] for x in conn.execute("select distinct e.task_id from plan_events e join tasks t on t.id = e.task_id where e.action = 'doubt' and e.task_id != ? "
+                                      "and e.reason like ? and t.status in ('done', 'dropped')", (tid, f"% in {r['id']}"))]
+    if had and not re.search(rf"\b{re.escape(tid)}\b", quote, re.I) and not share_a_word(subject(quote), about):
+        raise Refused(f"refused: {r['id']} closed {', '.join(had)} already, and this sentence does not name {tid}. Ask the owner about {tid}; if the wrong one was closed, `undo {had[0]}` first.")
+
+
+def fixed_words(r: dict, name: str, said: tuple, what: str) -> None:
+    """The whole message is one of these sentences, with the project's name in it."""
+    want = [x.format(name=name) for x in said]
+    if [x for x in words(r["text"]) if x not in ("please", "בבקשה")] not in [words(x) for x in want]:
+        raise Refused(f"refused: {what} needs the owner to write exactly this, as a message of its own: \"{want[0]}\" (or \"{want[1]}\"). {r['id']} says something else. "
+                      "If they want it, give them the sentence to send. They can also run the command themselves in a terminal.")
+
+
+def by_hand(by: str | None) -> bool:
+    """A person typed the command at a terminal of this computer. An agent that only calls itself a person did not."""
+    import mp
+    return bool(by) and not mp.me() and by == mp.terminal_user()
 
 
 def doubt(conn, tid: str, by: str, what: str) -> None:
-    """Something was done on words that could be read another way: it is written down, shown for three days, and the owner hears of it now."""
+    """Something was done on the owner's words: it is written down, shown for three days, and the owner hears of it now."""
     event(conn, tid, "doubt", None, None, by, what)
-    print(f"Tell the owner in one line, so that they can say if you read them wrong: {what}.", file=sys.stderr)
+    print(f"Tell the owner in your answer, in one line, so that they can say if you read them wrong: {what}." + (f" Wrong: `undo {tid}`." if tid != "-" else ""), file=sys.stderr)
 
 
 # ---------- lines written by hand in MASTER_PLAN.md ----------

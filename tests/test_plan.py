@@ -277,9 +277,10 @@ class Closing(Case):
         self.db_time("R-001", "2020-01-01T00:00:00Z")
         self.no("approve", t, "--by", A, "--request", "R-001", says="before you asked")
         self.assertIn(t, self.hook("UserPromptSubmit", prompt="מעולה, עובד לי בספארי")["hookSpecificOutput"]["additionalContext"])
-        self.assertIn("עובד לי", self.mp("approve", t, "--by", A, "--request", "R-002", "--words", "מעולה, עובד לי בספארי", "--because", "the owner tried it in Safari, as asked")["owner_wrote"])
+        self.assertIn("עובד לי", self.mp("approve", t, "--by", A, "--request", "R-002", "--words", "מעולה, עובד לי בספארי")["owner_wrote"])
         self.assertEqual(self.db("select status from tasks"), [("done",)])
         self.mp("settle", "R-002", "--by", A, "--link", t)
+        self.assertIn(f"{t} was closed on the owner's words", self.hook("Stop")["reason"])
         self.assertEqual(self.hook("Stop"), {})
 
     def db_time(self, rid, at):

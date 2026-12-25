@@ -1781,7 +1781,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--request", help="the owner's message that says so, when the owner asked for the task")
     p.add_argument("--duplicate-of", help="another live task that covers it")
     p.add_argument("--words", metavar="\"…\"", help="the owner's own sentence that drops it, copied whole from that message")
-    p.add_argument("--because", help="when it was refused and is right: how the other one covers it, or how the words drop it")
+    p.add_argument("--because", help="when it was refused and is right: how the other task covers it")
     status_args(p)
     p.set_defaults(fn=lambda a, r: cmd_status(argparse.Namespace(**{**vars(a), "new_status": "dropped",
                                                                    "proof": {"request": a.request, "duplicate_of": a.duplicate_of, "because": a.because, "words": a.words}}), r))
@@ -1844,7 +1844,7 @@ def main(argv: list[str] | None = None) -> int:
 # Writes that a project whose plan file is the source would undo on Watchpost's next sync (14.12.2026: two tasks lost).
 # Since 15.12.2026 claims, leases and statuses work in markdown mode too (the lease in the database, the status in the
 # plan file); only adding a task must go through the plan file.
-WRITE_COMMANDS = {"add", "task", "edit", "settle", "approve", "conflict"}
+WRITE_COMMANDS = {"add", "task", "edit", "settle", "approve", "undo", "conflict"}
 
 
 def plan_file_owns_tasks(root: Path) -> bool:
@@ -1854,7 +1854,7 @@ def plan_file_owns_tasks(root: Path) -> bool:
     if not db_path.exists():
         return True
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=15.0)
+        conn = backup.reader(Path(db_path), 15)
         try:
             row = conn.execute("select value from plan_meta where key = 'mode'").fetchone()
         finally:

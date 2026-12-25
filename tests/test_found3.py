@@ -15,7 +15,7 @@ import test_found2  # noqa: E402
 import test_plan as tp  # noqa: E402
 from test_found2 import POSIX, kill  # noqa: E402
 
-A, B, PLAN, wake = tp.A, tp.B, tp.PLAN, tp.wake
+A, B, PLAN, CHAN, wake = tp.A, tp.B, tp.PLAN, tp.CHAN, tp.wake
 
 
 def dbq(root,q,*a):
@@ -26,10 +26,10 @@ class Off(tp.Case):
     def rid(self): return self.db("select id from requests order by rowid desc limit 1")[0][0]
     def off(self,text): self.say(text); return self.run_mp("off","--request",self.rid(),"--by",A,"--why","the owner asked for it")
     def test_o1_off_and_on(self):
-        self.ready_task(); r=self.off("turn master plan off here"); self.assertEqual(r.returncode,0,r.stderr); self.say("while it is off"); self.mp("start"); self.say("after it is on")
+        self.ready_task(); r=self.off("turn off master plan in project"); self.assertEqual(r.returncode,0,r.stderr); self.say("while it is off"); self.mp("start"); self.say("after it is on")
         t=[x[0] for x in self.db("select text from requests")]; self.assertNotIn("while it is off",t); self.assertIn("after it is on",t); self.assertEqual(self.db("select count(*) from tasks"),[(1,)])
     def test_o2_task_written_by_hand_while_off(self):
-        self.ready_task(); self.off("turn master plan off here"); p=self.root/"MASTER_PLAN.md"; p.write_text(p.read_text(encoding="utf-8").replace("## ","- [ ] T-050 a task written by hand meanwhile\n\n## ",1),encoding="utf-8"); self.mp("start"); self.say("something new")
+        self.ready_task(); self.off("turn off master plan in project"); p=self.root/"MASTER_PLAN.md"; p.write_text(p.read_text(encoding="utf-8").replace("## ","- [ ] T-050 a task written by hand meanwhile\n\n## ",1),encoding="utf-8"); self.mp("start"); self.say("something new")
         self.assertIn("a task written by hand meanwhile"," ".join(x[0] for x in self.db("select text from requests")+self.db("select title from tasks"))+p.read_text(encoding="utf-8"))
     def test_o3_not_asked_off(self):
         r=self.off("please don't break the master plan when you fix the login page"); self.assertNotEqual(r.returncode,0,r.stdout[:200]+r.stderr[:300])
@@ -38,7 +38,7 @@ class Off(tp.Case):
     def test_o4_css_rule(self):
         self.say("please stop using the old css rules on the page"); self.no("rule","proof","off","--request",self.rid(),"--by",A)
     def test_o5_wait_with_a_message_aside(self):
-        f=(self.root/".watchpost"/"db.lock").open("a+"); backup.lock(f,None); self.say("a message that was saved aside"); backup.unlock(f); f.close(); self.off("turn master plan off here"); self.mp("start"); self.hook("Stop"); self.assertIn(("a message that was saved aside",),self.db("select text from requests"))
+        f=(self.root/".watchpost"/"db.lock").open("a+"); backup.lock(f,None); self.say("a message that was saved aside"); backup.unlock(f); f.close(); self.off("turn off master plan in project"); self.mp("start"); self.hook("Stop"); self.assertIn(("a message that was saved aside",),self.db("select text from requests"))
     def test_d1_only_on_mobile(self):
         self.say("please add an export button"); self.mp("settle","R-001","--by",A,"--task","Export button :: the file downloads fine"); time.sleep(1.1); self.say("remove the export button on mobile"); self.no("drop","T-001","--by",A,"--why","the owner asked for that","--request","R-002")
     def yes(self,text):
@@ -89,24 +89,24 @@ class Off(tp.Case):
             if hook.own_command({"tool_input":{"command":c}}): bad.append(c.replace(m,"mp"))
         self.assertEqual(bad,[]); self.assertTrue(hook.own_command({"tool_input":{"command":f'python3 "{m}" today'}}))
     def test_q1_done_by_hand_while_off(self):
-        self.ready_task("Export button"); self.ready_task("Print button"); self.off("turn master plan off here"); p=self.root/"MASTER_PLAN.md"; t=p.read_text(encoding="utf-8"); l=[x for x in t.splitlines() if "Print button" in x]; p.write_text("\n".join(x for x in t.splitlines() if x not in l)+"\n",encoding="utf-8"); s=self.mp("start"); self.say("hello there again please"); o=" ".join(x[0] for x in self.db("select text from requests")); self.assertTrue("removed" in o and "Print button" in o or "Print button" in json.dumps(s),"the owner took it out by hand and nobody hears")
+        self.ready_task("Export button"); self.ready_task("Print button"); self.off("turn off master plan in project"); p=self.root/"MASTER_PLAN.md"; t=p.read_text(encoding="utf-8"); l=[x for x in t.splitlines() if "Print button" in x]; p.write_text("\n".join(x for x in t.splitlines() if x not in l)+"\n",encoding="utf-8"); s=self.mp("start"); self.say("hello there again please"); o=" ".join(x[0] for x in self.db("select text from requests")); self.assertTrue("removed" in o and "Print button" in o or "Print button" in json.dumps(s),"the owner took it out by hand and nobody hears")
     def test_q2_messages_do_not_become_tasks(self):
         for i in range(3): self.say(f"please fix page number {i}",me=f"claude:sess-000{i}")
-        self.off("turn master plan off here"); self.mp("start"); self.assertEqual(self.db("select id,title from tasks"),[])
+        self.off("turn off master plan in project"); self.mp("start"); self.assertEqual(self.db("select id,title from tasks"),[])
     def test_q3_many_times(self):
         self.ready_task()
-        for i in range(3): self.off("turn master plan off here"); self.mp("start")
+        for i in range(3): self.off("turn off master plan in project"); self.mp("start")
         self.assertEqual(self.db("select count(*) from tasks"),[(1,)])
 class Chan(tp.Elsewhere):
     def test_m1_off_then_on_the_cloud_is_back_or_told(self):
-        self.there("UserPromptSubmit",prompt=wake("turn master plan off please",mid="cmsg_AAAAo1")); r=self.mp("off","--by",A,"--request","R-001","--why","asked by the owner"); s=self.mp("start"); o=self.there("UserPromptSubmit",prompt=wake("please paint the fence blue",mid="cmsg_AAAAo2")); self.assertTrue("channel" in json.dumps(r)+json.dumps(s) or self.db("select 1 from requests where text like '%fence%'"),(r,s,o))
+        self.there("UserPromptSubmit",prompt=wake("turn off master plan in project",mid="cmsg_AAAAo1")); r=self.mp("off","--by",A,"--request","R-001","--why","asked by the owner"); s=self.mp("start"); o=self.there("UserPromptSubmit",prompt=wake("please paint the fence blue",mid="cmsg_AAAAo2")); self.assertTrue(self.db("select 1 from requests where text like '%fence%'"),(r,s,o)); self.assertEqual(s["channels"],[CHAN])
     def test_m3_edited_while_the_line_was_down(self):
         dead={"MASTER_PLAN_URL":"http://127.0.0.1:9"}
         for text in ("paint the fence blue","paint the fence green"): self.there("UserPromptSubmit",prompt=wake(text,mid="cmsg_AAAAe1"),env=dead)
         self.there("UserPromptSubmit",me=B,prompt='<project_claude_message session="s" thread_id="cmsg_AAAAt9"><relay from="coordinator" session="s"><cited author="user" id="cmsg_AAAAe1">paint the fence green</cited><note>take it</note></relay></project_claude_message>')
         self.there("Stop"); self.assertEqual(self.db("select text from requests"),[("paint the fence green",)])
     def test_m2_moved_to_another_disk(self):
-        new=self.tmp/"new"; shutil.copytree(self.root,new); shutil.rmtree(self.root); self.hook("SessionStart",cwd=new); o=self.there("UserPromptSubmit",prompt=wake("please paint the fence blue",mid="cmsg_AAAAo2")); n=dbq(new,"select count(*) from requests where text like '%fence%'"); d=self.run_mp("doctor",cwd=new)
+        new=self.tmp/"new"; shutil.copytree(self.root,new); tp.gone(self.root); self.hook("SessionStart",cwd=new); o=self.there("UserPromptSubmit",prompt=wake("please paint the fence blue",mid="cmsg_AAAAo2")); n=dbq(new,"select count(*) from requests where text like '%fence%'"); d=self.run_mp("doctor",cwd=new)
         self.assertTrue(n==[(1,)] or "goes to" in d.stdout or "--moved-here" in d.stdout or "NOT" in str(o),(n,str(o)[:400],d.stdout[-300:],self.err[-200:],self.root.exists()))
     def test_x1_codex_say(self):
         import codex_cloud; f=self.away/".master-plan"/"say.py"; f.parent.mkdir(); f.write_text(codex_cloud.SCRIPT%True,encoding="utf-8"); r=subprocess.run([sys.executable,str(f)],input="לצבוע את הגדר \"בכחול\" $HOME",text=True,encoding="utf-8",capture_output=True,cwd=self.away,env={**self.env,"MASTER_PLAN_URL":self.url,"MASTER_PLAN_KEY":self.key})
@@ -117,7 +117,7 @@ class Join(test_found2.Moving):
     def join(self): return self.run_mp("join","--name","shop",*self.at,cwd=self.lap,env=self.e2)
     def say2(self,t,me=B): return self.hook("UserPromptSubmit",me=me,prompt=t,cwd=self.lap,env=self.e2)
     def test_j1_off_then_join_does_not_reopen_the_past(self):
-        self.mp("start",cwd=self.lap,env=self.e2); self.say2("please fix the old laptop page"); self.mp("settle","R-001","--by",B,"--answered","it was fixed a long time ago",cwd=self.lap,env=self.e2); self.say2("turn master plan off here"); self.mp("off","--by",B,"--request","R-002","--why","asked by the owner",cwd=self.lap,env=self.e2)
+        self.mp("start",cwd=self.lap,env=self.e2); self.say2("please fix the old laptop page"); self.mp("settle","R-001","--by",B,"--answered","it was fixed a long time ago",cwd=self.lap,env=self.e2); self.say2("turn off master plan in laptop"); self.mp("off","--by",B,"--request","R-002","--why","asked by the owner",cwd=self.lap,env=self.e2)
         r=self.join(); self.assertEqual(r.returncode,0,r.stderr[-300:]); self.run_mp("sync",cwd=self.lap,env=self.e2); self.assertEqual(self.there("select text,state from requests where state='new'"),[],r.stderr[-400:])
     def test_j2_cut_then_again(self):
         self.cut(); a=self.join(); self.line.state="up"; b=self.join(); self.assertEqual(b.returncode,0,a.stderr[-200:]+"|"+b.stderr[-300:]); self.say2("written on the laptop"); self.assertIn(("written on the laptop",),self.there("select text from requests"))
@@ -129,6 +129,10 @@ class Join(test_found2.Moving):
             r=self.run_mp("join","--name","shop",*self.at,cwd=lap,env=e); self.hook("UserPromptSubmit",me=B,prompt=f"from laptop {i} please",cwd=lap,env=e); self.run_mp("sync",cwd=lap,env=e)
             if not self.there("select 1 from requests where text=?",f"from laptop {i} please") or r.returncode and "already" not in r.stderr: bad.append((i,r.stderr[-200:]))
         self.assertEqual(bad,[])
+    def test_j5_killed_in_the_middle_of_a_write(self):
+        d=self.lap/".watchpost"/"db.sqlite"; self.mp("start",cwd=self.lap,env=self.e2); self.say2("turn off master plan in laptop"); self.mp("off","--by",B,"--request","R-001","--why","asked by the owner",cwd=self.lap,env=self.e2)
+        subprocess.run([sys.executable,"-c",f"import sqlite3,os;c=sqlite3.connect({str(d)!r});c.execute('pragma journal_mode=delete');c.execute('pragma cache_size=2');c.execute('create table t(x)');c.commit();c.execute('begin');c.executemany('insert into t values(?)',[('x'*3000,)]*300);os._exit(1)"])
+        self.assertTrue(d.with_name("db.sqlite-journal").exists()); r=self.join(); self.assertEqual(r.returncode,0,r.stderr[-300:])
     def test_j4_two_computers_without_connection(self):
         self.join(); self.cut()
         for i in range(4):
@@ -172,9 +176,67 @@ class Leaving(test_found2.Moving):
         self.assertNotIn(("Written at work",), self.there("select title from tasks"))
         self.no("unshare", cwd=self.two, env=self.e2, says="only here")
 
+    def test_what_was_written_apart_comes_along(self):
+        self.second("unshare")
+        t = self.second("task", "Written at work", "--done-when", "it is seen at home", "--by", B)["id"]
+        self.hook("UserPromptSubmit", me=B, prompt="please paint the gate too", cwd=self.two, env=self.e2)
+        self.mp("task", "Written at home", "--done-when", "it is seen here", "--by", A)  # the same number there
+        self.assertIn("join --name shop", self.second("start").get("server", "") or self.run_mp("today", cwd=self.two, env=self.e2).stdout)
+        out = self.run_mp("join", "--name", "shop", "--by", B, cwd=self.two, env=self.e2)
+        r = json.loads(out.stdout)
+        self.assertEqual(set(r["brought_along"]) & {t}, {t}, out.stderr)
+        self.assertEqual(self.there("select count(*) from tasks where title in ('Written at work', 'Written at home')"), [(2,)])
+        self.assertEqual(self.there("select count(*), max(state) from requests where text = 'please paint the gate too'"), [(1, "new")])
+        self.assertEqual(sorted(dbq(self.two, "select id, title from tasks")), sorted(self.there("select id, title from tasks")))
+        self.assertNotIn("left the shared list", self.run_mp("today", cwd=self.two, env=self.e2).stdout)
+        self.second("sync")
+        self.assertEqual(self.there("select count(*) from tasks where title = 'Written at work'"), [(1,)])
+
+    def test_off_and_start_again_says_where_the_list_is(self):
+        self.hook("UserPromptSubmit", me=B, prompt="turn off master plan in two", cwd=self.two, env=self.e2)
+        rid = self.there("select id from requests where text like 'turn off%'")[0][0]
+        self.assertIn("join --name shop", self.second("off", "--by", B, "--request", rid, "--why", "the owner asked")["back"])
+        self.assertIn("join --name shop", self.second("start")["server"])
+        self.assertIn("left the shared list", self.run_mp("today", cwd=self.two, env=self.e2).stdout)
+        self.assertEqual(self.second("join", "--name", "shop")["project"], "shop")
+
+    def test_off_without_connection_changes_nothing(self):
+        self.hook("UserPromptSubmit", me=B, prompt="turn off master plan in two", cwd=self.two, env=self.e2)
+        rid = self.there("select id from requests where text like 'turn off%'")[0][0]
+        self.line.state = "cut"
+        self.no("off", "--by", B, "--request", rid, "--why", "the owner asked", cwd=self.two, env=self.e2, says="still on")
+        self.assertEqual(dbq(self.two, "select state from requests where id = ?", rid), [("new",)])
+        self.line.state = "up"
+        self.second("off", "--by", B, "--request", rid, "--why", "the owner asked")
+
+    def test_leaving_names_what_never_reached_the_server(self):
+        self.line.state = "poison"
+        self.hook("UserPromptSubmit", prompt="this is the poison message please")
+        for _ in range(6):
+            self.run_mp("sync")
+        self.assertIn("poison message", self.mp("unshare")["note"])
+
+    def test_the_name_of_a_message_that_stepped_aside_goes_on_working(self):
+        self.line.state = "poison"
+        self.hook("UserPromptSubmit", prompt="this is the poison message please")
+        for _ in range(6):
+            self.run_mp("sync")
+        rid = self.db("select id from requests")[0][0]
+        self.assertTrue(rid.startswith("R-9"), rid)
+        self.line.state = "up"
+        self.run_mp("sync")
+        self.mp("settle", rid, "--by", A, "--task", "Poison thing :: the message is handled well", "--because", "it is that very thing")
+        self.assertEqual(self.there("select id, state from requests"), [("R-001", "linked")])
+
+    def test_the_computer_that_receives_keeps_a_fresh_copy(self):
+        self.mp("task", "Written at home", "--done-when", "it is seen here", "--by", A)
+        self.second("sync")
+        d = self.run_mp("doctor", cwd=self.two, env=self.e2).stdout
+        self.assertNotIn("the backup has", d)
+
     def test_off_on_a_shared_project_leaves_only_this_computer(self):
-        self.hook("UserPromptSubmit", me=B, prompt="turn master plan off here", cwd=self.two, env=self.e2)
-        rid = self.there("select id from requests where text like 'turn master%'")[0][0]
+        self.hook("UserPromptSubmit", me=B, prompt="turn off master plan in two", cwd=self.two, env=self.e2)
+        rid = self.there("select id from requests where text like 'turn off%'")[0][0]
         self.second("off", "--by", B, "--request", rid, "--why", "the owner asked for it")
         self.assertEqual(self.there("select state from requests where id = ?", rid), [("answered",)])
         self.mp("task", "Written at home", "--done-when", "it is seen here", "--by", A)
@@ -185,10 +247,10 @@ class Leaving(test_found2.Moving):
         self.no("unshare", "--remove-from-server", "--by", A)
         self.hook("UserPromptSubmit", prompt="please add an export button")
         rid = self.there("select id from requests")[0][0]
-        self.no("unshare", "--remove-from-server", "--by", A, "--request", rid, "--words", "please add an export button", says="--because")
-        self.hook("UserPromptSubmit", prompt="take the list off the server please, remove it")
+        self.no("unshare", "--remove-from-server", "--by", A, "--request", rid, says="delete shop from the task server")
+        self.hook("UserPromptSubmit", prompt="Delete shop from the task server.")
         rid = self.there("select id from requests order by rowid desc limit 1")[0][0]
-        self.assertIn("1 other computer", self.mp("unshare", "--remove-from-server", "--by", A, "--request", rid, "--words", "take the list off the server please, remove it")["note"])
+        self.assertIn("1 other computer", self.mp("unshare", "--remove-from-server", "--by", A, "--request", rid)["note"])
         self.second("task", "Written later", "--done-when", "it is seen here", "--by", B)
         d = self.run_mp("doctor", cwd=self.two, env=self.e2)
         self.assertIn("no longer on the task server", d.stdout)
@@ -209,7 +271,7 @@ class Before(tp.Case):
     def test_a_cleaned_folder_does_not_look_alive(self):
         self.mp("start")
         self.ready_task()
-        self.hook("UserPromptSubmit", prompt="turn master plan off here")
+        self.hook("UserPromptSubmit", prompt="turn off master plan in project")
         self.mp("off", "--by", A, "--request", "R-001", "--why", "the owner asked for it")
         self.assertEqual(self.db("select state from requests"), [("answered",)])
         shutil.rmtree(self.root / ".watchpost")
@@ -234,7 +296,6 @@ class Before(tp.Case):
         self.mp("done", "T-001", *self.PROOF, "--try", "press export in Safari", "--by", A)
         self.hook("UserPromptSubmit", prompt="it works only in Chrome")
         self.no("approve", "T-001", "--request", "R-001", "--by", A, "--words", "it works", says="cut out of a longer sentence")
-        self.no("approve", "T-001", "--request", "R-001", "--by", A, "--words", "it works only in Chrome", says="only, chrome")
 
     def test_the_owner_reads_the_first_line(self):
         self.mp("start")

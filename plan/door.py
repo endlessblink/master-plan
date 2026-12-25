@@ -32,7 +32,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-COMMANDS = {"task", "edit", "settle", "approve", "claim", "next", "touch", "release", "handoff", "done", "drop", "today", "requests", "show", "list", "report", "compare", "conflict", "link"}
+COMMANDS = {"task", "edit", "settle", "approve", "undo", "claim", "next", "touch", "release", "handoff", "done", "drop", "today", "requests", "show", "list", "report", "compare", "conflict", "link"}
 EVENTS = {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"}
 LIMIT = 24_000_000  # one long message, or a long line of them; the size of a request is looked at only after the key
 WRONG, WITHIN, SHUT_OUT = 20, 600, 900  # so many wrong keys in so many seconds, and the address waits this long

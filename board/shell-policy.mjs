@@ -15,6 +15,25 @@ export function realTarget(file) {
 }
 export const contains = (root, file) => file === root || file.startsWith(`${root}${path.sep}`);
 
+/** The text of a here-document is data, unless a shell reads it. Its substitutions run when the end word is not quoted. */
+export function withoutHereDocuments(text) {
+  const lines = text.split('\n'), out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const docs = [...lines[i].matchAll(/(?<!<)<<(?!<)(-?)[ \t]*(\\?)(['"]?)([A-Za-z_][A-Za-z_0-9.-]*)\3/g)];
+    let line = lines[i], at = i; const after = [];
+    for (const [whole, tabs, escaped, quoted, end] of docs) {
+      const last = lines.findIndex((l, n) => n > at && (tabs ? l.replace(/^\t+/, '') : l) === end);
+      if (last < 0) break; // not a here-document after all, or an unfinished one: read as it stands
+      const body = lines.slice(at + 1, last).join('\n'), before = line.slice(0, line.indexOf(whole));
+      if (/(^|[;&|(\s/])(ba|z|da)?sh(\s+-\S+)*\s*$/.test(before)) after.push(`(\n${body}\n)`);
+      else if (!quoted && !escaped) after.push(...(body.match(/\$\((?!\()[^()]*\)|`[^`]*`/g) || []).map((x) => `: ${x}`));
+      line = line.replace(whole, ' '); at = last;
+    }
+    out.push(line, ...after); i = at;
+  }
+  return out.join('\n');
+}
+
 /** Keep quote provenance until expansion, so literal dollars remain paths. */
 function tokenizeShell(text) {
   const commands = []; let words = [], pieces = [], quote = null, active = false, inner = [];
@@ -97,7 +116,7 @@ function withoutRedirects(words) {
 // Words that stand before a command and do not change what it does. A number: how many words of its own come first; then the options that take a value.
 const KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', '{']);
 const BEFORE = { nohup: [0], setsid: [0], time: [0, '-f', '-o'], builtin: [0], stdbuf: [0, '-i', '-o', '-e'], nice: [0, '-n'], ionice: [0, '-c', '-n', '-p'],
-  timeout: [1, '-s', '-k', '--signal', '--kill-after'], sudo: [0, '-u', '-g', '-U', '-C', '-h', '-p', '-D', '-R', '-T'], doas: [0, '-u', '-C'] };
+  xargs: [0, '-I', '-n', '-P', '-L', '-d', '-a', '-s', '-E'], timeout: [1, '-s', '-k', '--signal', '--kill-after'], sudo: [0, '-u', '-g', '-U', '-C', '-h', '-p', '-D', '-R', '-T'], doas: [0, '-u', '-C'] };
 function withoutWrappers(w) {
   for (;;) {
     if (KEYWORDS.has(w[0]?.value)) { w.shift(); continue; }
@@ -117,7 +136,7 @@ export function shellCommands(text, depth = 0, environment = process.env) {
   const variables = new Map(Object.entries(environment).filter(([, v]) => typeof v === 'string').map(([key, value]) => [key, { value, reason: null }]));
   const exported = new Map(variables), commands = [];
   const known = map => Object.fromEntries([...map].filter(([, entry]) => !entry.reason).map(([key, entry]) => [key, entry.value]));
-  for (const original of tokenizeShell(text)) {
+  for (const original of tokenizeShell(withoutHereDocuments(text))) {
     if (original.scope) { commands.push(original); continue; }
     if (original.inner) commands.push(Object.assign([], { scope: 'open' }), ...original.inner.flatMap(part => shellCommands(part, depth + 1, known(variables))), Object.assign([], { scope: 'close' }));
     let w = original.map(pieces => expandWord(pieces, variables));
@@ -138,6 +157,7 @@ export function shellCommands(text, depth = 0, environment = process.env) {
       if (redirectsOf(w).length) commands.push(commandWords(w));
       continue;
     }
+    let inside = null;
     const childEnv = new Map(exported); for (const item of prefix) assign(childEnv, item);
     while (['env', 'command', 'exec', 'rtk'].includes(path.basename(w[0]?.value || ''))) {
       const wrapper = path.basename(w.shift().value);
@@ -148,11 +168,21 @@ export function shellCommands(text, depth = 0, environment = process.env) {
         if (wrapper === 'env' && ['-i', '--ignore-environment'].includes(arg.value)) childEnv.clear();
         if (wrapper === 'env' && ['-u', '--unset'].includes(arg.value)) childEnv.delete(w.shift()?.value);
         if (wrapper === 'env' && arg.value.startsWith('--unset=')) childEnv.delete(arg.value.slice(8));
-        if (wrapper === 'env' && ['-C', '--chdir', '-S', '--split-string'].includes(arg.value)) throw Error('env directory/string wrapper needs a shell-specific check');
+        if (wrapper === 'env' && ['-C', '--chdir'].includes(arg.value)) inside = w.shift();
+        if (wrapper === 'env' && arg.value.startsWith('--chdir=')) inside = { ...arg, value: arg.value.slice(8) };
+        if (wrapper === 'env' && ['-S', '--split-string'].includes(arg.value)) throw Error('env string wrapper needs a shell-specific check');
       }
     }
     withoutWrappers(w);
     const name = path.basename(w[0]?.value || '');
+    if (name === 'git') for (const [key, option] of [['GIT_WORK_TREE', '--work-tree'], ['GIT_DIR', '--git-dir']]) { // the same as the option, said in the environment
+      const set = childEnv.get(key);
+      if (set && set.value !== environment[key]) w.splice(1, 0, { value: option, reason: null }, { value: set.value, reason: set.reason });
+    }
+    if (inside) {
+      const rest = commandWords(w), wrap = (kind) => Object.assign([], { scope: kind });
+      commands.push(wrap('open'), commandWords([{ value: 'cd', reason: null }, inside]), rest, wrap('close')); continue;
+    }
     if (name === 'eval' && w.length > 1) {
       const unknown = w.find(word => word.reason);
       if (unknown) { const result = [name]; result.unresolved = new Map([[0, unknown.reason]]); result.coverageNotes = [unknown.reason]; commands.push(result); continue; }

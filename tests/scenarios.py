@@ -160,6 +160,9 @@ class World(ts.Shared):
         to = self.tmp / "old"
         with tarfile.open(fileobj=io.BytesIO(r.stdout)) as t:
             t.extractall(to)
+        if sys.version_info < (3, 10):  # that version could not start on it; what is tried here is what it stored, not that
+            for f in (to / "plan").glob("*.py"):
+                f.write_text("from __future__ import annotations\n" + f.read_text(encoding="utf-8").replace("from __future__ import annotations\n", ""), encoding="utf-8")
         return to / "plan"
 
     # ---------- what is written ----------

@@ -77,7 +77,7 @@ function commandText(value) {
   if (/^(ba|z|da)?sh$/.test(path.basename(list[0] || '')) && /^-[a-z]*c$/.test(list[1] || '') && list[2]) return list[2];
   return list.map((w) => (/[\s;&|]/.test(w) ? `'${w}'` : w)).join(' ');
 }
-const IN_WORKTREE = new Set(['stash', 'reset', 'checkout', 'switch', 'restore', 'clean', 'commit', 'pull', 'am', 'merge', 'rebase', 'cherry-pick', 'revert', 'mv', 'rm']);
+const IN_WORKTREE = new Set(['stash', 'reset', 'checkout', 'switch', 'restore', 'clean', 'commit', 'pull', 'am', 'merge', 'rebase', 'cherry-pick', 'revert', 'mv', 'rm', 'apply']);
 const ON_BRANCH = new Set(['merge', 'rebase', 'cherry-pick']);
 
 const when = (t) => new Date(t).toISOString().replace('T', ' ').slice(0, 16);
@@ -233,7 +233,7 @@ function main(payload) {
         const board = gdir ? boardFor(gdir) : null;
         const destructive = destructiveGit(sub, args);
         if (!board) { if (destructive) block(`Refused destructive command: ${destructive}. Nothing was changed.`); continue; }
-        const readOnly = gitDryRun(sub, args) || (sub === 'stash' && ['list', 'show'].includes(plain[0]));
+        const readOnly = gitDryRun(sub, args) || (sub === 'stash' && ['list', 'show'].includes(plain[0])) || (sub === 'apply' && args.some((a) => /^--(check|stat|numstat|summary)$/.test(a)) && !args.includes('--apply'));
         if (IN_WORKTREE.has(sub) && !readOnly) {
           const holder = board.holderOf({ path: gdir });
           if (holder && !mine(holder)) refuse(holder, `git ${sub} in ${worktreeOf(gdir)}`);

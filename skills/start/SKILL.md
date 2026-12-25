@@ -25,9 +25,9 @@ yourself inside the project; never ask the owner to run a command.
 
 ## Off
 
-`master-plan off --by <you> --why "..." --request R-...` with the owner's own message that asks for it (and `--words "..."`, the owner's sentence, when it is refused without). `MASTER_PLAN.md` becomes an ordinary
+`master-plan off --by <you> --why "..." --request R-...` only after the owner wrote exactly "turn off master plan in <project folder>" (or "כבה את מאסטר פלן בפרויקט <project folder>") as a message of its own. `MASTER_PLAN.md` becomes an ordinary
 file, the list and its copies stay, and `start` picks up from there. When the list is on a server, only this computer leaves
-it; the list stays there for the other computers. `unshare --remove-from-server` takes it off there for everyone: only when the owner asked for exactly that.
+it; the list stays there for the other computers. `unshare --remove-from-server` takes it off there for everyone: only after the owner wrote exactly "delete <name> from the task server" (or "מחק את <name> משרת המשימות").
 
 ## A second computer
 

@@ -232,7 +232,7 @@ class Far1(ts.Shared):
         # the computer's clock is ten minutes behind the server's
         behind=time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime(time.time()-600))
         self.hook("UserPromptSubmit",prompt="I tried it, the export works",env={"MASTER_PLAN_AT":behind})
-        rid=self.db("select id from requests")[0][0]; self.mp("approve",self.first,"--request",rid,"--by",A,"--words","I tried it, the export works","--because","the owner tried exactly this")
+        rid=self.db("select id from requests")[0][0]; self.mp("approve",self.first,"--request",rid,"--by",A,"--words","I tried it, the export works")
     def test_n08_not_stored_there_is_not_forgotten_here(self):
         for k in ("MASTER_PLAN_HOME","MASTER_PLAN_TEST_ROOT"): os.environ[k]=self.env[k]
         import shared; self.cut(); self.hook("UserPromptSubmit",prompt="please add a print button")

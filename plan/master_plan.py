@@ -103,7 +103,7 @@ def find_moved(root: Path, sure: str = "") -> None:
     old, db = sure, root / ".watchpost" / "db.sqlite"
     if db.exists() and not sure:
         try:
-            with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=5)) as x:
+            with closing(backup.reader(db, 5)) as x:
                 old = (x.execute("select path from this_place").fetchone() or [""])[0]
         except sqlite3.Error:
             pass
@@ -149,7 +149,7 @@ def messages_only(root: Path) -> bool:
     if not db.exists():
         return False
     try:
-        with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=5)) as c:
+        with closing(backup.reader(db, 5)) as c:
             return rules.meta(c, "messages_only") == "on"
     except sqlite3.Error:
         return False
@@ -170,7 +170,7 @@ def own_task(project: Path, tid: str) -> str | None:
     db = project / ".watchpost" / "db.sqlite"
     if db.exists() and db.parent.parent != store(project):
         try:
-            with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=5)) as c:
+            with closing(backup.reader(db, 5)) as c:
                 r = c.execute("select id, title from tasks where id = ?", (tid,)).fetchone()
                 return plan_db.one_line(f"{r[0]} {r[1]}") if r else None
         except sqlite3.Error:
@@ -245,7 +245,7 @@ def is_on(root: Path) -> bool:
     if backup.unusable(db):  # broken, and it was on: then it is said aloud, never taken as "not here"
         return backup.has_own(root) or was_on(root)
     try:
-        with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=5)) as c:
+        with closing(backup.reader(db, 5)) as c:
             return rules.rules_on(c)
     except sqlite3.Error:  # it is here and cannot be read now (a full disk, no right to it): not the same as "not here"
         return backup.has_own(root) or was_on(root)
@@ -274,7 +274,7 @@ def cmd_start(args, root: Path) -> int:
         with change_config() as c:
             c["off"] = [x for x in c["off"] if x != str(root)]
     if db.exists() and not is_on(root) and not was_off:
-        with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=15)) as c:
+        with closing(backup.reader(db, 15)) as c:
             try:
                 n = c.execute("select count(*) from tasks").fetchone()[0]
                 other = [r[0] for r in c.execute("select distinct status from tasks") if r[0] not in plan_db.VALID_STATUSES]
@@ -298,7 +298,7 @@ def cmd_start(args, root: Path) -> int:
     plan_was = plan.read_bytes() if plan.exists() else None
     if db.exists():
         was = sqlite3.connect(":memory:")
-        with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=15)) as c:
+        with closing(backup.reader(db, 15)) as c:
             c.backup(was)
     was_something = bool(was and was.execute("select count(*) from sqlite_master where name = 'tasks'").fetchone()[0] and was.execute("select count(*) from tasks").fetchone()[0])
     try:
@@ -317,6 +317,9 @@ def cmd_start(args, root: Path) -> int:
         out["old_plan_file"] = f"{src} is no longer read; tell the owner, so nobody edits a stale copy"
     out["plan"] = str(plan)
     out.update(channels_back(root))
+    import shared
+    if (note := shared.apart(root)):
+        out["server"] = f"Tell the owner in one line: {note}"
     if (not was or not was_off and not was_something) and (old := backup.relatives(root)):
         out["copies_of_the_same_project"] = [{"folder": x["folder"], "tasks": x["tasks"], "last_change": x["at"]} for x in old]
         out["next"] = "tasks of this project were kept under another folder. Tell the owner; `restore --project <that folder>` brings them here"
@@ -528,12 +531,12 @@ def cmd_approve(args, root: Path) -> int:
         d = rules.details(conn, args.id)
         about = rules.subject(" ".join([conn.execute("select title from tasks where id = ?", (args.id,)).fetchone()[0], d["done_when"], d["details"], a["what_to_try"]]))
         others = conn.execute("select count(*) from approvals where task_id != ? and asked_at <= ?", (args.id, r["at"])).fetchone()[0]
-        more = False
-        if others or not rules.is_yes(r["text"]):
-            rules.exact_words(r, args.words, args.because, f"say that {args.id} works", lambda x: f"{others} more wait for a yes and it names none" if others and not rules.share_a_word(rules.subject(x), about) and args.id.lower() not in x.lower() else rules.works(x, about),
-                              f"If it does not work, `status {args.id} open --why …`. The rest of the message stays open and is settled by itself.")
-            rules.doubt(conn, args.id, args.by, f"{args.id} was closed on the owner's words \"{plan_db.one_line(args.words, 160)}\" in {r['id']}")
-            more = bool(rules.works(r["text"], about))
+        yes = rules.short_yes(r["text"])
+        said = rules.exact_words(r, args.words or (r["text"] if yes and not others else None), f"say that {args.id} works" + (f" ({others} more wait for a yes)" if others else ""),
+                                 rules.NOT_WORKING, True, f"If it does not work, `status {args.id} open --why …`. The rest of the message stays open and is settled by itself.")
+        rules.one_for_one(conn, r, args.id, said, about)
+        rules.doubt(conn, args.id, args.by, f"{args.id} was closed on the owner's words \"{plan_db.one_line(said, 160)}\" in {r['id']}")
+        more = not yes and any(w not in rules.YES and not rules.share_a_word(rules.subject(w) or {w}, about) for w in rules.words(r["text"]))
         ts = plan_db.now_iso()
         with conn:
             conn.execute("update tasks set status = 'done', updated_at = ?, closed_at = ? where id = ?", (ts, ts, args.id))
@@ -545,6 +548,45 @@ def cmd_approve(args, root: Path) -> int:
         plan_db.render_markdown(conn, root)
     return say({"ok": True, "id": args.id, "status": "done", "owner_wrote": r["text"][:300],
                 **({"next": f"{r['id']} may ask for something else too, so it is still open: settle it"} if more and r["state"] == "new" else {})})
+
+
+def cmd_undo(args, root: Path) -> int:
+    """The owner's words were read wrong: what was closed, dropped or switched on them is as it was, and their message is open again."""
+    with plan_db.open_db(root) as conn:
+        need_rules(conn)
+        if args.id in rules.RULES:
+            e = conn.execute("select reason from plan_events where action = 'rule' and reason like ? order by id desc limit 1", (f"{args.id} %",)).fetchone()
+            if not e:
+                raise Refused(f"refused: the rule {args.id} was not switched")
+            back = "on" if e[0].split()[1] == "off" else "off"
+            if rules.on(conn, args.id) == (back == "on"):
+                raise Refused(f"refused: the rule {args.id} is {back} already")
+            with conn:
+                rules.set_meta(conn, f"rule.{args.id}", back)
+                rules.event(conn, "-", "undo", None, None, args.by, f"the rule {args.id} is {back} again: {args.why}")
+            return say({"ok": True, "rule": args.id, "is": back})
+        tid = args.id.upper()
+        e = conn.execute("select id, reason from plan_events where task_id = ? and action = 'doubt' order by id desc limit 1", (tid,)).fetchone()
+        now = conn.execute("select status from tasks where id = ?", (tid,)).fetchone()
+        move = e and conn.execute("select id, action, old_status, new_status from plan_events where task_id = ? and new_status in ('done', 'dropped') and id >= ? order by id desc limit 1", (tid, e[0])).fetchone()
+        if not now or not move or now[0] != move["new_status"]:
+            raise Refused(f"refused: {tid} was not closed on the owner's words" + (f" (it is {now[0]}); `status {tid} open --why …` opens it" if now else ""))
+        ts, was = plan_db.now_iso(), move["old_status"] if move["old_status"] in ("open", "blocked") else "open"
+        proof = rules.live_receipt(conn, tid)
+        waits = bool(proof and was == "blocked" and not str(proof["visible"]).startswith("not visible:"))
+        rid = e[1].rsplit(" ", 1)[-1]
+        with conn:
+            conn.execute("update tasks set status = ?, updated_at = ?, closed_at = null where id = ?", (was if waits or move["action"] != "approve" else "open", ts, tid))
+            if waits:  # it waits for the owner's yes again, as before
+                conn.execute("insert or replace into approvals (task_id, receipt_id, what_to_try, asked_at, asked_by) values (?, ?, ?, ?, ?)", (tid, proof["id"], proof["visible"], proof["at"], proof["actor"]))
+            rules.event(conn, tid, "undo", now[0], was, args.by, args.why)
+            if move["action"] == "approve":
+                conn.execute("delete from request_tasks where request_id = ? and task_id = ?", (rid, tid))
+            if not conn.execute("select 1 from request_tasks where request_id = ?", (rid,)).fetchone():
+                conn.execute("update requests set state = 'new', closed_at = null where id = ?", (rid,))
+                conn.execute("insert into request_also (request_id, session, at) values (?, ?, ?) on conflict(request_id, session) do update set settled_at = null", (rid, args.by, ts))
+        plan_db.render_markdown(conn, root)
+    return say({"ok": True, "id": tid, "status": "waiting_for_owner" if waits else was, "next": f"{rid} is open again: read it once more and settle it"})
 
 
 # ---------- requests ----------
@@ -697,7 +739,7 @@ def compare_batches(argv: list, project: Path) -> list:
         db = store(project) / ".watchpost" / "db.sqlite"
         since = ""
         if db.exists():
-            with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=5)) as c:
+            with closing(backup.reader(db, 5)) as c:
                 since = rules.meta(c, "rules_since") or ""
         rows = [[k, *v] for k, v in on_this_computer(project, since).items()]
     out, part, size = [], [], 0
@@ -867,7 +909,7 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
         out += [f"- {shared.conflict_line(c, 200)}" for c in clashes[:limit]]
     here = Path(conn.execute("pragma database_list").fetchone()[2]).parent.parent
     if not os.environ.get("MASTER_PLAN_ROOT") and not os.environ.get("MASTER_PLAN_ONLY_CHANNELS"):
-        out += [f"Tell the owner in one line: {x}" for x in (shared.trouble(here), left_behind_line(here)) if x]
+        out += [f"Tell the owner in one line: {x}" for x in (shared.trouble(here), shared.apart(here), left_behind_line(here)) if x]
     kept = list((backup.home() / "spool").glob("*.bad")) if not os.environ.get("MASTER_PLAN_ROOT") else []
     if kept:
         out.append(f"Could not be stored and are kept as files ({len(kept)}). Read each, `report` what it holds, then delete it: " + ", ".join(str(f) for f in kept[:limit]))
@@ -883,7 +925,7 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
         out += [f"- and {len(waits) - limit} more"] if len(waits) > limit else []
     unsure = conn.execute("select substr(at, 1, 10), reason from plan_events where action = 'doubt' and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-3 days') order by id desc").fetchall()
     if unsure:
-        out.append(f"Done on words of the owner that could be read another way ({len(unsure)}); they were told, and a wrong one is opened again with `status`:")
+        out.append(f"Closed or switched on the owner's own words in the last days ({len(unsure)}). If the owner says one is wrong, `undo` takes it back:")
         out += [f"- {u[0]}: {line(u[1], 300)}" for u in unsure[:limit]]
     today = owners_day(conn)
     due = conn.execute("select t.id, t.title, d.due from task_details d join tasks t on t.id = d.task_id where d.due is not null and d.due <= ? "
@@ -944,8 +986,8 @@ def cmd_rule(args, root: Path) -> int:
         if args.name:
             with conn:
                 r = rules.owner_words(conn, args.request, None, f"switching the rule {args.name} {args.state}")
-                rules.exact_words(r, args.words, args.because, f"switch the rule {args.name} {args.state}", lambda x: rules.about_rule(x, args.name, args.state))
-                rules.doubt(conn, "-", args.by, f"the rule \"{rules.RULES[args.name]}\" was switched {args.state} on the owner's words \"{plan_db.one_line(args.words, 160)}\" in {r['id']}")
+                said = rules.exact_words(r, args.words, f"switch the rule {args.name} {args.state}")
+                rules.doubt(conn, "-", args.by, f"the rule \"{rules.RULES[args.name]}\" was switched {args.state} (`undo {args.name}` takes it back) on the owner's words \"{plan_db.one_line(said, 160)}\" in {r['id']}")
                 rules.set_meta(conn, f"rule.{args.name}", args.state)
                 rules.event(conn, "-", "rule", None, None, args.by, f"{args.name} {args.state} ({args.request})")
         return say({"ok": True, "rules": {k: {"on": rules.on(conn, k), "what": v} for k, v in rules.RULES.items()}})
@@ -961,6 +1003,9 @@ def cmd_backup(args, root: Path) -> int:
     return say({"ok": n == live, "tasks": live, "tasks_in_copy": n, "folder": str(f), "days": [d.stem for d in backup.days(root)]})
 
 
+OFF = ("turn off master plan in {name}", "כבה את מאסטר פלן בפרויקט {name}")
+
+
 def cmd_off(args, root: Path) -> int:
     """This project goes back to an ordinary MASTER_PLAN.md. The database and its copies are kept, and `start` picks up from there."""
     import shared
@@ -969,24 +1014,28 @@ def cmd_off(args, root: Path) -> int:
         raise Refused("refused: this project is not on master-plan")
     out, asked = {"ok": True, "root": str(project)}, None
     with plan_db.open_db(root) as conn:
-        if not str(args.by or "").startswith("person:"):
-            r = rules.owner_words(conn, args.request, None, "turning master-plan off here")
-            if rules.asks_off(r["text"]):
-                rules.exact_words(r, args.words, args.because, "ask to turn master-plan off here", rules.asks_off)
-            asked = r
+        if not rules.by_hand(args.by):
+            asked = rules.owner_words(conn, args.request, None, "turning master-plan off here")
+            rules.fixed_words(asked, project.name, OFF, "turning master-plan off")
+            if conn.execute("select 1 from plan_events where action = 'off' and reason like ?", (f"% ({asked['id']})",)).fetchone():
+                raise Refused(f"refused: {asked['id']} turned it off once already, and it was turned on again since. It needs a new message")
     done = ["--answered", "master-plan was turned off on this computer, as asked"]
-    whole = asked and asked["state"] == "new" and not rules.asks_off(asked["text"])
+    whole = asked and asked["state"] == "new"
     if (far := shared.link(root)):  # only this computer leaves; the list stays on the server for the others
-        if whole:
-            with contextlib.redirect_stdout(io.StringIO()):
-                shared.command(["settle", asked["id"], *done], root, far, args.by)
-        out["server"] = shared.leave(root)["note"]
+        try:
+            shared.reach(root, far)  # nothing is settled before it is sure that this can be finished
+            if whole:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    shared.command(["settle", asked["id"], *done], root, far, args.by)
+            out["server"] = shared.leave(root)["note"]
+        except shared.Unreachable as e:
+            raise Refused(f"refused: {e}. The newest state is on the server, so this waits for the connection; master-plan is still on") from None
         whole = None
     with plan_db.open_db(root) as conn:
         if whole:
             with conn:
                 rules.settle_request(conn, asked["id"], args.by, [], done[1], None, None, because="the owner asked for exactly this")
-        rules.event(conn, "-", "off", None, None, args.by, args.why)
+        rules.event(conn, "-", "off", None, None, args.by, args.why + (f" ({asked['id']})" if asked else ""))
         conn.commit()
         if project == root:
             plan = plan_db.render(conn, root)
@@ -1009,7 +1058,9 @@ def cmd_off(args, root: Path) -> int:
     if where and Path(where).exists():
         f = Path(where)
         f.write_text("".join(x + "\n" for x in f.read_text(encoding="utf-8").splitlines() if x != "/MASTER_PLAN.md"), encoding="utf-8")
-    return say({**out, "kept": str(root / ".watchpost"), "copies": str(backup.folder(root)), "back": "start"})
+    if asked:
+        print(f"Tell the owner in your answer: master-plan is off in {project.name} on this computer, as they wrote (\"{plan_db.one_line(asked['text'], 160)}\"); messages are not recorded here from now on.", file=sys.stderr)
+    return say({**out, "kept": str(root / ".watchpost"), "copies": str(backup.folder(root)), "back": f"join --name {shared.left(root)['name']}" if shared.left(root) else "start"})
 
 
 def codex_note(root: Path) -> str:
@@ -1199,9 +1250,8 @@ def cmd_doctor(args, root: Path) -> int:
     if (note := left_behind_line(root)):
         problems.append(note)
     import shared
-    if shared.link(store(root)):
-        if (note := shared.trouble(store(root))):
-            problems.append(note)
+    if (note := shared.trouble(store(root)) or shared.apart(store(root))):
+        problems.append(note)
     late = codex_silent_since(facts["codex_hooks_last_ran"])
     if late:
         problems.append(f"Codex was used {late} and its Master Plan hooks did not run since. Open Codex, type /hooks and trust them; an update of the plugin asks for it again")
@@ -1338,9 +1388,14 @@ def add_commands(sub) -> None:
     p.add_argument("id")
     p.add_argument("--request", required=True, help="the message where the owner says so")
     p.add_argument("--words", metavar="\"…\"", help="the owner's own sentence that says so, copied whole from that message")
-    p.add_argument("--because", help="when it was refused and is a yes: how the words say that it works")
     by(p)
     p.set_defaults(fn=cmd_approve)
+
+    p = sub.add_parser("undo", help="The owner's words were read wrong: a task closed or dropped on them, or a rule switched, is as it was")
+    p.add_argument("id", help="T-012, or the name of a rule")
+    p.add_argument("--why", default="the owner's words were read wrong")
+    by(p)
+    p.set_defaults(fn=cmd_undo)
 
     p = sub.add_parser("today", help="What is open, most urgent first")
     by(p, False)
@@ -1351,7 +1406,6 @@ def add_commands(sub) -> None:
     p.add_argument("state", nargs="?", choices=("on", "off"), default="on")
     p.add_argument("--request")
     p.add_argument("--words", metavar="\"…\"", help="the owner's own sentence that says so, copied whole from that message")
-    p.add_argument("--because", help="when it was refused and is right: how the words are about this rule")
     by(p, False)
     p.set_defaults(fn=cmd_rule)
 
@@ -1367,9 +1421,7 @@ def add_commands(sub) -> None:
     p.set_defaults(fn=cmd_restore)
 
     p = sub.add_parser("off", help="Turn master-plan off for this project: MASTER_PLAN.md is an ordinary file again, the list and its copies are kept")
-    p.add_argument("--request", help="the owner's message that asks for it")
-    p.add_argument("--words", metavar="\"…\"", help="the owner's own sentence that says so, copied whole from that message")
-    p.add_argument("--because", help="when it was refused and is right: how the words ask for it")
+    p.add_argument("--request", help="the owner's message that says exactly: " + OFF[0].format(name="<project>"))
     by(p)
     p.add_argument("--why", required=True)
     p.set_defaults(fn=cmd_off)

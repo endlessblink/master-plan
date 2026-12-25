@@ -13,10 +13,10 @@ for stream in (sys.stdout, sys.stderr):  # Hebrew on a Windows console
     if hasattr(stream, "reconfigure"):
         stream.reconfigure(encoding="utf-8", errors="replace")
 
-NAMED = {"add", "task", "edit", "settle", "approve", "claim", "next", "touch", "release", "handoff", "status", "done", "start", "today",
+NAMED = {"add", "task", "edit", "settle", "approve", "undo", "claim", "next", "touch", "release", "handoff", "status", "done", "start", "today",
          "restore", "rule", "off", "join", "import", "drop", "report", "compare", "conflict", "share", "unshare", "link"}
 
-NEEDS_IT = {"today", "requests", "task", "edit", "settle", "approve", "report", "link", "sweep", "compare", "rule", "backup"}
+NEEDS_IT = {"today", "requests", "task", "edit", "settle", "approve", "undo", "report", "link", "sweep", "compare", "rule", "backup"}
 
 
 def me() -> str:
@@ -118,7 +118,10 @@ def run(argv: list) -> int:
             return 2
         far = shared.link(root)
         if far:
-            return shared.command(argv[at:], root, far, me() or terminal_user())
+            who = me() or terminal_user()
+            if who and argv[at:at + 1] and argv[at] in NAMED & shared.HERE_ONLY and not any(a == "--by" or a.startswith("--by=") for a in argv):
+                argv += ["--by", who]
+            return shared.command(argv[at:], root, far, who)
         os.environ["MASTER_PLAN_LOCAL"] = "1"
     given = any(a == "--by" or a.startswith("--by=") for a in argv)
     who = me() or terminal_user()

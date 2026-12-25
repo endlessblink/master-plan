@@ -24,9 +24,9 @@ session start message gives the whole command that works here). Below, `master-p
    - The owner can see the change: `--try "what to try"` instead of `--not-visible`. It then waits; tell the owner what to try.
 3. The owner wrote that it works: `master-plan approve T-012 --request R-020 --words "..."` (the number of that message, and the owner's whole sentence that says so). If it does not work:
    `master-plan status T-012 open --why "what the owner saw"`.
-   Only a message that is nothing but "it works" needs no `--words`. The program refuses half a sentence, and asks for `--because` when the sentence
-   does not plainly say it. The rest of the message stays open. Never stretch the owner's words: in doubt leave it open and ask. The same goes for
-   `drop`, `rule` and `off`.
+   A short yes needs no `--words` when one task waits. One sentence closes one task, and the rest of the message stays open. The program does not
+   judge what the words mean, you do: in doubt leave it open and ask. Tell the owner in your answer what you closed on which words. If they say it
+   was wrong: `master-plan undo T-012`. The same goes for `drop` and `rule`.
 4. A task with an open part, or one that waits for another task, does not close. Finish the part; do not drop it to get past this.
 5. Something the owner asked for is dropped only by the owner's own message: `master-plan drop T-012 --why "..." --request R-021 --words "..."`.
 6. Commit, push and merge only as the project's own rules allow.

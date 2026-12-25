@@ -28,7 +28,7 @@ class Shells(tp.Case):
         self.where = {"CLAUDE_PLUGIN_ROOT": str(REPO), "PLUGIN_ROOT": str(REPO)}
 
     def shell(self, argv, env=None):
-        p = {"hook_event_name": "UserPromptSubmit", "session_id": "shell-1234", "cwd": str(self.root), "prompt": f"תוסיף כפתור with {Path(argv[0]).stem} \"x\" $HOME %PATH% {time.time_ns()}"}
+        p = {"hook_event_name": "UserPromptSubmit", "session_id": "shell-1234", "cwd": str(self.root), "prompt": f"תוסיף כפתור with {Path(argv[0]).stem if isinstance(argv, list) else 'cmd'} \"x\" $HOME %PATH% {time.time_ns()}"}
         return p["prompt"], subprocess.run(argv, input=json.dumps(p, ensure_ascii=False), capture_output=True, text=True, encoding="utf-8", errors="replace", env={**self.env, **self.where, **(env or {})})
 
     def stored(self, argv, env=None):
@@ -65,7 +65,7 @@ class Shells(tp.Case):
             self.stored(["pwsh", "-NoProfile", "-Command", self.line])
         self.stored([GIT_BASH, "-c", self.line])
         codex = json.loads((REPO / "hooks" / "codex.json").read_text(encoding="utf-8"))["hooks"]["UserPromptSubmit"][0]["hooks"][0]["commandWindows"]
-        said, r = self.shell(["cmd.exe", "/d", "/s", "/c", codex.replace("%PLUGIN_ROOT%", str(REPO))])
+        said, r = self.shell("cmd.exe /d /s /c \"" + codex.replace("%PLUGIN_ROOT%", str(REPO)) + "\"")  # one line: a list would get its quotes escaped, which cmd does not know
         self.assertIn("Stored as", r.stdout, r.stderr)
         away = {"PATH": r"C:\Windows\System32;C:\Windows"}
         said, r = self.shell([r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "-NoProfile", "-Command", self.line], away)
@@ -80,8 +80,8 @@ class OnAndOff(tp.Case):
     def test_off_and_on_again(self):
         self.mp("start")
         self.say("please add an export button")
-        self.no("off", "--by", A, "--why", "the owner asked for it", "--request", "R-001", says="--words")
-        self.say("turn master-plan off in this project")
+        self.no("off", "--by", A, "--why", "the owner asked for it", "--request", "R-001", says="exactly this")
+        self.say("Turn off Master Plan in project.")
         self.mp("off", "--by", A, "--why", "the owner asked for it", "--request", "R-002")
         self.assertEqual(self.say("a message while it is off"), {})
         (self.root / "MASTER_PLAN.md").write_text("mine again\n", encoding="utf-8")
@@ -215,55 +215,135 @@ class Typed(tp.Case):
 
 
 class ExactWords(tp.Case):
-    """Words alone cannot tell what a yes is about. Anything beside a plain yes has to be quoted, stays open, and the owner is told."""
+    """A program cannot tell what a sentence means. It takes the owner's whole sentence, once, says so to the owner, and takes it back in one step."""
 
-    def yes(self, text):
+    def yes(self, text, tasks=1):
         self.mp("start")
-        self.ready_task()
-        self.mp("done", "T-001", *self.PROOF, "--try", "press export in Safari", "--by", A)
+        for i in range(tasks):
+            t = self.ready_task(f"Page number {i + 1}")
+            self.mp("done", t, *self.PROOF, "--try", "press export in Safari", "--by", A)
         self.hook("UserPromptSubmit", prompt=text)
 
+    def approve(self, *more, task="T-001"):
+        return self.run_mp("approve", task, "--request", "R-001", "--by", A, *more)
+
     def test_a_yes_with_a_wish(self):
-        self.yes("the export works great, remove the red button from the page")
-        self.no("approve", "T-001", "--request", "R-001", "--by", A, says="--words")
-        self.no("approve", "T-001", "--request", "R-001", "--by", A, "--words", "it all works perfectly", says="does not stand in")
-        r = self.run_mp("approve", "T-001", "--request", "R-001", "--by", A, "--words", "the export works great, remove the red button from the page", "--because", "the first half says that the export works")
+        text = "the export works great, remove the red button from the page"
+        self.yes(text)
+        self.assertIn("--words", self.approve().stderr)
+        self.assertIn("does not stand in", self.approve("--words", "it all works perfectly").stderr)
+        self.assertIn("Copy the whole sentence", self.approve("--words", "the export works great").stderr)
+        r = self.approve("--words", text)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("Tell the owner in one line", r.stderr)
+        self.assertIn("Tell the owner in your answer", r.stderr)
         self.assertEqual(self.db("select state from requests"), [("new",)], "the wish in it is still open")
-        self.assertIn("could be read another way (1)", self.mp("today"))
-        self.assertEqual(self.hook("Stop")["decision"], "block")
+        self.assertIn(f'T-001 was closed on the owner\'s words "{text}" in R-001', self.mp("today"))
+        self.assertIn("T-001 was closed", self.hook("Stop")["reason"])
 
-    def test_a_yes_that_is_not_plain_needs_a_reason(self):
-        self.yes("I guess that will do for the client")
-        self.no("approve", "T-001", "--request", "R-001", "--by", A, "--words", "that will do", says="Copy the whole sentence")
-        self.no("approve", "T-001", "--request", "R-001", "--by", A, "--words", "I guess that will do for the client", says="--because")
-        self.mp("approve", "T-001", "--request", "R-001", "--by", A, "--words", "I guess that will do for the client", "--because", "the owner accepts the export as it is")
-
-    def test_plain_yeses_need_nothing_more(self):
-        for text in ("works", "עובד", "מעולה, עובד לי", "great, it works now", "yes, everything works 👍", "הכל עובד, תודה", "approved"):
+    def test_a_short_yes_is_one_step_when_one_task_waits(self):
+        for text in ("works", "עובד", "מעולה, עובד לי", "yes, everything works 👍", "כן", "נראה טוב", "אחלה, תסגור", "בדקתי, עובד", "זה עובד עכשיו, תודה רבה!", "אפשר לסגור", "looks good", "it’s working", "👍"):
             with self.subTest(text):
                 shutil.rmtree(self.root / ".watchpost", ignore_errors=True)
                 shutil.rmtree(self.tmp / "home", ignore_errors=True)
                 (self.root / "MASTER_PLAN.md").unlink(missing_ok=True)
                 self.yes(text)
-                self.mp("approve", "T-001", "--request", "R-001", "--by", A)
-                self.assertEqual(self.hook("Stop"), {})
+                r = self.approve()
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertNotIn("still open", r.stdout)
+                self.assertEqual(self.hook("Stop", last_assistant_message="T-001 is closed, as you wrote"), {})
+
+    def test_the_owner_is_told_once(self):
+        self.yes("works")
+        self.approve()
+        said = self.hook("Stop")
+        self.assertIn("T-001 was closed", said["reason"])
+        self.assertEqual(self.hook("Stop"), {})
+
+    def test_a_no_and_a_question_never_close(self):
+        for text in ("לא עובד", "it does not work", "the export doesn’t work at all", "not really working", "works?", "it works? I will check tomorrow"):
+            with self.subTest(text):
+                shutil.rmtree(self.root / ".watchpost", ignore_errors=True)
+                shutil.rmtree(self.tmp / "home", ignore_errors=True)
+                (self.root / "MASTER_PLAN.md").unlink(missing_ok=True)
+                self.yes(text)
+                for more in ((), ("--words", text), ("--words", text.split("?")[0])):
+                    self.assertNotEqual(self.approve(*more).returncode, 0, more)
+                self.assertEqual(self.db("select status from tasks"), [("blocked",)])
+
+    def test_one_yes_closes_one_task(self):
+        self.yes("it works", tasks=2)
+        self.assertIn("1 more wait", self.approve().stderr)
+        self.assertEqual(self.approve("--words", "it works").returncode, 0)
+        r = self.approve("--words", "it works", task="T-002")
+        self.assertIn("closed T-001 already", r.stderr)
+        self.mp("undo", "T-001", "--by", A)
+        self.assertEqual(self.approve("--words", "it works", task="T-002").returncode, 0)
+
+    def test_undo_a_yes(self):
+        self.yes("עובד על זה עכשיו")
+        self.assertEqual(self.approve("--words", "עובד על זה עכשיו").returncode, 0)
+        self.assertEqual(self.mp("undo", "T-001", "--by", A)["status"], "waiting_for_owner")
+        self.assertEqual(self.db("select status from tasks"), [("blocked",)])
+        self.assertEqual(self.db("select task_id, what_to_try from approvals"), [("T-001", "press export in Safari")])
+        self.assertEqual(self.db("select state from requests"), [("new",)])
+        self.assertEqual(self.db("select count(*) from request_tasks"), [(0,)])
+        self.no("undo", "T-001", "--by", A, says="was not closed on the owner's words")
+        self.assertIn("R-001", self.hook("Stop")["reason"])
+        self.assertIn("press export", self.mp("today"))
 
     def test_dropping(self):
         self.mp("start")
         self.hook("UserPromptSubmit", prompt="please add an export button")
         self.mp("settle", "R-001", "--by", A, "--task", "Export button :: the file downloads fine")
         time.sleep(1.1)
-        self.hook("UserPromptSubmit", prompt="remove the old logo from the export page")
-        self.no("drop", "T-001", "--by", A, "--why", "the owner gave it up", "--request", "R-002", says="--words")
-        self.no("drop", "T-001", "--by", A, "--why", "the owner gave it up", "--request", "R-002", "--words", "remove the old logo from the export page", says="it also says: old, logo, from")
-        self.hook("UserPromptSubmit", prompt="we will do without that one. fix the login instead")
-        self.no("drop", "T-001", "--by", A, "--why", "the owner gave it up", "--request", "R-003", "--words", "we will do without that one", says="--because")
-        r = self.run_mp("drop", "T-001", "--by", A, "--why", "the owner gave it up", "--request", "R-003", "--words", "we will do without that one", "--because", "that one is the export we just spoke of")
+        drop = ("drop", "T-001", "--by", A, "--why", "the owner gave it up", "--request")
+        self.hook("UserPromptSubmit", prompt="never remove T-001")
+        self.no(*drop, "R-002", says="--words")
+        self.no(*drop, "R-002", "--words", "never remove T-001", says="says the opposite")
+        self.hook("UserPromptSubmit", prompt="Don't write this:\ndrop T-001")
+        self.no(*drop, "R-003", "--words", "drop T-001", says="cut out of a longer")
+        self.hook("UserPromptSubmit", prompt="> drop T-001\nthat is what he wrote to me")
+        self.no(*drop, "R-004", "--words", "drop T-001", says="quotes from somebody else")
+        self.hook("UserPromptSubmit", prompt="we don’t need “that one” anymore. fix the login instead")
+        r = self.run_mp(*drop, "R-005", "--words", "we don't need \"that one\" anymore")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("Tell the owner in one line", r.stderr)
-        self.assertEqual(self.db("select state from requests where id = 'R-003'"), [("new",)])
+        self.assertIn("Tell the owner in your answer", r.stderr)
+        self.mp("undo", "T-001", "--by", A)
+        self.assertEqual(self.db("select status from tasks"), [("open",)])
+        self.assertEqual(self.db("select task_id from request_tasks where request_id = 'R-001'"), [("T-001",)])
+
+    def test_a_rule_is_switched_back(self):
+        self.mp("start")
+        self.hook("UserPromptSubmit", prompt="you can close without proof here")
+        self.mp("rule", "proof", "off", "--request", "R-001", "--by", A, "--words", "you can close without proof here")
+        self.assertEqual(self.mp("undo", "proof", "--by", A)["is"], "on")
+        self.assertTrue(self.mp("rule")["rules"]["proof"]["on"])
+
+    def test_off_takes_one_fixed_sentence_from_the_owner(self):
+        self.mp("start")
+        for i, text in enumerate(("switch on master plan here", "please paint the garden fence blue", "don't turn off master plan in project", "turn off master plan in another"), 1):
+            self.hook("UserPromptSubmit", prompt=text)
+            self.no("off", "--by", A, "--why", "the owner asked", "--request", f"R-{i:03d}", says="exactly this")
+        self.no("off", "--by", "person:owner", "--why", "quiet please now", says="owner's own message")
+        self.hook("UserPromptSubmit", prompt="כבה את מאסטר פלן בפרויקט project, בבקשה")
+        r = self.run_mp("off", "--by", A, "--why", "the owner asked", "--request", "R-005")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Tell the owner", r.stderr)
+        self.mp("start")
+        self.no("off", "--by", A, "--why", "the owner asked", "--request", "R-005", says="new message")
+
+    @unittest.skipIf(os.name == "nt", "a terminal of another kind")
+    def test_a_person_at_a_terminal_needs_no_message(self):
+        import pty
+        self.mp("start")
+        a, b = pty.openpty()
+        env = {k: v for k, v in self.env.items() if not k.startswith(("CLAUDE", "CODEX")) and k != "MASTER_PLAN_BY"}
+        run = lambda **more: subprocess.run([sys.executable, str(tp.PLAN / "mp.py"), "off", "--why", "I want it off"], cwd=self.root, env={**env, **more}, stdin=b, capture_output=True, text=True)
+        self.assertNotEqual(run(CLAUDE_CODE_SESSION_ID="session-aaaa").returncode, 0)
+        r = run()
+        os.close(a), os.close(b)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
 
 
 class SecondComputer(ts.Shared):

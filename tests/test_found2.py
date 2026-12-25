@@ -81,9 +81,9 @@ class Local(tp.Case):
     def test_a06_unlisted_wish_en(self):
         ok,st,o=self.yes("great, remove the red button from the page"); self.assertFalse(ok and st!="new",o)
     def test_a07_not_bad_works_great(self):
-        ok,st,o=self.yes("לא רע בכלל, עובד מצוין","--words","לא רע בכלל, עובד מצוין","--because","the owner says that it works very well"); self.assertTrue(ok,o)
+        ok,st,o=self.yes("לא רע בכלל, עובד מצוין","--words","לא רע בכלל, עובד מצוין"); self.assertTrue(ok,o)
     def test_a08_no_problems_works(self):
-        ok,st,o=self.yes("works great, no problems","--words","works great, no problems","--because","the owner says that it works"); self.assertTrue(ok,o)
+        ok,st,o=self.yes("works great, no problems","--words","works great, no problems"); self.assertTrue(ok,o)
     def test_a09_yes_about_another_thing(self):
         ok,st,o=self.yes("thanks, the login page looks good, I will test the export tomorrow"); self.assertFalse(ok,o)
     def test_a10_drop_by_unrelated_message(self):

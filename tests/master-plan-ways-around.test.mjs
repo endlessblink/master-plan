@@ -37,9 +37,11 @@ test('a held worktree stays held however the command is written', (t) => {
     `if true; then git -C ${r} checkout -- a.txt; fi`, `for x in 1; do rm ${r}/a.txt; done`, `pushd ${r}; git checkout -- a.txt`, `{ git -C ${r} checkout -- a.txt; }`,
     `echo x >| ${r}/a.txt`, `echo x &> ${r}/a.txt`, `echo x 2>${r}/a.txt`, `echo x >&${r}/a.txt`, `git --git-dir=${r}/.git --work-tree=${r} checkout -- a.txt`, `git --git-dir ${r}/.git checkout -- a.txt`,
     `echo $(git -C ${r} checkout -- a.txt)`, `X=$(rm ${r}/a.txt)`, `echo "\`rm ${r}/a.txt\`"`, `perl -i -pe s/o/x/ ${r}/a.txt`, `rsync x ${r}/a.txt`, `find ${r} -name a.txt -delete`,
+    `echo a.txt | xargs git -C ${r} checkout --`, `env -C ${r} git checkout -- a.txt`, `env --chdir=${r} rm a.txt`, `GIT_DIR=${r}/.git GIT_WORK_TREE=${r} git checkout -- a.txt`, `git -C ${r} apply x.patch`,
+    `cat <<EOF\ndon't\nEOF\ngit -C ${r} checkout -- a.txt`, `bash <<'EOF'\ncd ${r}\ngit checkout -- a.txt\nEOF`, `cat <<EOF\n$(rm ${r}/a.txt)\nEOF`,
     `find ${r} -name a.txt -exec rm {} \;`, `eval 'git -C ${r} checkout -- a.txt'`];
   for (const c of refused) assert.equal(pre(other, 'sess-two', c).status, 2, c);
-  const fine = [`git -C ${r} status`, `(cd ${r} && git log); touch mine.txt`, `cd ${r}; cd ${other}; rm -f mine.txt`, `find ${r} -name a.txt -exec grep one {} \;`, `timeout 5 cat ${r}/a.txt 2>&1`,
+  const fine = [`git commit -m "$(cat <<'EOF'\nfix: cleaner\n\ngit reset --hard is not used any more\nDon't (ever\nEOF\n)"`, `cat > mine.txt <<'EOF'\nrm ${r}/a.txt $(rm ${r}/a.txt)\nEOF`, `echo $((1 << 2))`, `env -C ${r} ls`, `git -C ${r} apply --check x.patch`, `git -C ${r} status`, `(cd ${r} && git log); touch mine.txt`, `cd ${r}; cd ${other}; rm -f mine.txt`, `find ${r} -name a.txt -exec grep one {} \;`, `timeout 5 cat ${r}/a.txt 2>&1`,
     `echo $(cat ${r}/a.txt) > mine.txt`, `echo $((1 + 2))`, `perl -ne print ${r}/a.txt`, `bash -c 'cd ${r}; ls'; touch mine.txt`, `pushd ${r}; popd; touch mine.txt`, 'echo "(rm a)" \'$(rm b)\''];
   for (const c of fine) { const x = pre(other, 'sess-two', c); assert.equal(x.status, 0, `${c}: ${x.stderr}`); }
 });

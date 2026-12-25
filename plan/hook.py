@@ -493,7 +493,7 @@ def written_twice(conn, me: str) -> tuple:
     return [m for m in mine if any(soon_after(m[2], o[2]) for o in other)], other
 
 
-def on_stop(conn, me: str, t: str) -> None:
+def on_stop(conn, me: str, t: str, answer: str = "") -> None:
     import plan_db
     import rules
     if not me:
@@ -511,14 +511,20 @@ def on_stop(conn, me: str, t: str) -> None:
     from_me, twice = written_twice(conn, me)
     links = conn.execute("select c.request_id, c.task_id from link_checks c join request_tasks q on q.request_id = c.request_id and q.task_id = c.task_id "
                          "where c.session = ? and c.verdict = ''", (me,)).fetchall()
-    if not mine and not held and not clashes and not twice and not links:
+    # What was closed or switched on the owner's words has to reach them; asked once, unless the answer names it already.
+    done_on = [x for x in conn.execute("select id, task_id, reason from plan_events where action = 'doubt' and agent = ? and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day') order by id", (me,)).fetchall()
+               if not conn.execute("select 1 from gate_blocks where session = ? and what = ?", (me, f"told:{x[0]}")).fetchone()]
+    with conn:
+        conn.executemany("insert or ignore into gate_blocks (session, what, times) values (?, ?, 1)", [(me, f"told:{x[0]}") for x in done_on])
+    done_on = [x for x in done_on if not (x[1] != "-" and x[1] in answer)]
+    if not mine and not held and not clashes and not twice and not links and not done_on:
         return
     what = ",".join([r["id"] for r in mine] + [h[0] for h in held] + [c["id"] for c in clashes] + [f"{x[0]}>{x[1]}" for x in links])
     with conn:
         conn.execute("insert into gate_blocks (session, what, times) values (?, ?, 1) on conflict(session, what) do update set times = times + 1", (me, what))
         conn.executemany("insert or ignore into gate_blocks (session, what, times) values (?, ?, 1)", [(me, f"twice:{o[0]}") for o in twice])
     times = conn.execute("select times from gate_blocks where session = ? and what = ?", (me, what)).fetchone()[0]
-    if times > rules.MAX_BLOCKS and not twice:
+    if times > rules.MAX_BLOCKS and not twice and not done_on:
         print(json.dumps({"systemMessage": f"Master Plan: still open, goes to the next conversation that is active: {what}"}, ensure_ascii=False))
         return
     n = len(mine) + len(held) + len(clashes) + len(links)  # the program shows this text to the owner too, so it starts with a line for them
@@ -528,6 +534,10 @@ def on_stop(conn, me: str, t: str) -> None:
     else:
         lines = [(f"Master Plan: {n} thing{'s' * (n != 1)} of this conversation {'are' if n != 1 else 'is'} not settled yet, so the agent goes on for a moment." if n else "Master Plan: one more look, then done.")
                  + " Nothing for you to do; the rest is for the agent."]
+    if done_on:
+        lines.append("Done on the owner's words. If your answer did not say so, say it now in one line each, so that they can say if it is wrong:")
+        lines += [f"- {plan_db.one_line(x[2], 300)}" for x in done_on[:8]]
+        lines.append(f"If they say so: {t} undo T-… --by {me}.")
     if mine:
         lines.append("Not settled:")
         lines += [f"- {r['id']}: {plan_db.one_line(r['text'], 300)}" + (f" (another conversation wrote: {plan_db.one_line(said, 200)})" if (said := rules.became(conn, r)) else "")
@@ -732,7 +742,7 @@ def on_event(p: dict, event: str, me: str, root: Path, t: str, first: bool) -> N
         elif event == "UserPromptSubmit" and rules.on(conn, "capture"):
             on_prompt(conn, root, me, found, t, first and rules.on(conn, "session_start"), opened, bool(me) and not is_automated_run(p), bool(p.get("quoted")) or only_quotes(p))
         elif event == "Stop" and rules.on(conn, "stop_gate") and not is_automated_run(p):
-            on_stop(conn, me, t)
+            on_stop(conn, me, t, str(p.get("last_assistant_message") or ""))
 
 
 def main() -> int:

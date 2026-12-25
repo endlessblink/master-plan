@@ -18,8 +18,9 @@ Agents say "I'll remember" and then forget. From version 3 the plan does the rem
 - **A message is tied to the right thing.** A task that shares no word with it is refused until the agent says why it fits, a task that was closed earlier cannot carry it, and "someone is still on it" does not settle it. When two tools wrote the same work as two tasks, the agent is asked about it once.
 - **What never reached the list is looked for.** `compare` holds what you wrote in the project's chat against what is recorded and adds what is missing. Once a day a conversation is asked to do it, and `today` says so when it was not done.
 - **Nothing closes without proof**: what was checked, what came out, and which commit. A change you can see waits until you write that it works.
-- **A yes is a yes to one thing.** When your message says anything beside a plain "it works", the agent has to copy your exact words that approve this
-  task, the rest of the message stays open, and you are told in one line what was closed on which words. The same for dropping a task or switching a rule off.
+- **A yes is a yes to one thing.** A short yes ("it works", "נראה טוב") closes the one task that waits for you. For anything else the agent copies your whole
+  sentence; one sentence closes one task, and the rest of the message stays open. A question or a plain "does not work" never closes anything. You are told each time what was
+  closed on which words, and `undo` puts it back in one step, with your message open again. The same for dropping a task or switching a rule off.
 - **Changing what is asked cancels the old proof.** A task with an open part stays open. What you asked for is dropped only by you.
 - **One agent per task**, with a time limit, so a task held by an agent that vanished is free again.
 - **`MASTER_PLAN.md` is written for you to read.** If you do change it by hand, your lines are kept and shown to the agent, not overwritten.
@@ -29,7 +30,7 @@ What it cannot promise:
 
 - The agent still decides how to split a message into tasks, and a wrong link that happens to share a word is not caught. Your words stay next to the task, so you can see when something is missing.
 - A hook sees only what the program shows it. A message in a conversation without the hook, or in a cloud computer that closed before the connection came back, is found by `compare`, not at once.
-- An agent can quote words of yours that do not mean what it says they mean. It cannot invent them, you are told, and `today` shows it for three days.
+- An agent can quote words of yours that do not mean what it says they mean; no program can judge that. It cannot invent them, it is stopped once so that you are told, `today` shows it for three days, and `undo` takes it back.
 - When the disk is full nothing can be written; then the agent is told that your message was not kept, and tells you.
 - The text that stops an agent is shown to you too; the program has no way to show it only to the agent.
 - An agent stopped twice may still finish. What it left open is shown to the next conversation, first in line.
@@ -65,7 +66,7 @@ master-plan doctor         # is it really working here: hooks, database, backup
 **Update**: Claude Code: `/plugin marketplace update master-plan`, then `/reload-plugins`, or turn on auto-update for the marketplace in `/plugin`. Codex:
 `codex plugin marketplace upgrade`, then trust the hooks again. Conversations that were open before keep the old version until they are started again.
 
-**Turn it off**: write *"turn master-plan off here"*. `MASTER_PLAN.md` becomes an ordinary file, the list and its copies are kept, and `start` goes on from there.
+**Turn it off**: write exactly *"turn off master plan in &lt;project folder&gt;"* or *"כבה את מאסטר פלן בפרויקט &lt;project folder&gt;"* as a message of its own, or run `off` yourself in a terminal. Nothing an agent says can stand in for it. `MASTER_PLAN.md` becomes an ordinary file, the list and its copies are kept, and `start` goes on from there.
 Removing the plugin stops the recording everywhere and deletes nothing. `MASTER_PLAN=off` in the environment switches the hooks off for one session.
 
 **Another computer**: put the list on a server (below), then `join --name <project>` in a clone of the same project there.
@@ -116,6 +117,7 @@ A real claude.ai cloud thread has not been tried yet; the tests use the real com
 | `next`, `claim`, `touch`, `release`, `handoff` | take a task, say where it stands, give it back |
 | `done`, `approve` | close with proof; you said it works |
 | `backup`, `restore`, `doctor` | copy now, put a copy back (`--list` shows all of them), check that everything runs |
+| `undo` | a task closed or dropped on your words, or a rule switched on them, is as it was |
 | `rule`, `off` | show the rules or switch one off, or turn it all off here, each with your own message |
 
 ---
@@ -125,7 +127,8 @@ A real claude.ai cloud thread has not been tried yet; the tests use the real com
 `share --name <project> --url https://... --admin "ssh <host> <command>"` moves a project's list to the server in one step and keeps a whole
 copy here. If anything differs on the other side, nothing changes. The next project needs only `share --name <project>`; add
 `--channel chan_...` for its claude.ai project and `--open-to <key>` for a key that cloud conversations already use. `unshare` is for one computer: it goes on
-with a list of its own, and the server and the other computers keep theirs. `unshare --remove-from-server` takes the list off the server for everyone.
+with a list of its own, and the server and the other computers keep theirs. `join` goes back and brings along the open tasks and messages
+written meanwhile. `unshare --remove-from-server` takes the list off the server for everyone, and only when you wrote exactly *"delete &lt;name&gt; from the task server"* or *"מחק את &lt;name&gt; משרת המשימות"*.
 
 | | What happens |
 |---|---|
@@ -198,6 +201,8 @@ From inside your project repository:
 ```bash
 # 1. Enable the Git floor (protects held branches & stashes from ANY agent or raw git command)
 master-plan-board floor on
+
+# The floor cannot hold a single `git stash drop`: git takes the entry out before it asks. The agent hooks below do refuse it.
 
 # 2. Register hooks for the coding agents you use
 master-plan-board agent codex on          # Registers hooks in ~/.codex/hooks.json (keeps existing hooks)
