@@ -258,14 +258,29 @@ def expect(conn, message: str, session: str) -> dict | None:
     return None
 
 
-def changed(conn, r, text: str, session: str, key: str, quoted: bool = False) -> dict | None:
-    """The same message came again with other words: the rest of a text that was cut on the way, or the owner changed it."""
+def flat(text: str) -> str:
+    """The words without the marks that only change how they look, which one tool returns and another does not."""
+    import html
+    return " ".join(re.sub(r"[*_`~\\]", "", html.unescape(plain(text))).split())
+
+
+def changed(conn, r, text: str, session: str, key: str, quoted: bool = False, source: str = "typed") -> dict | None:
+    """The same message came again with other words: the rest of a text that was cut on the way, or the owner changed it.
+
+    `source` is where the new words come from: only a hook saw the owner type them. What an agent brings from the chat stays "reported"."""
     head = f"(the owner changed {r['id']}, it now says) "
     said = [x[0][len(head):] for x in conn.execute("select text from requests where substr(text, 1, ?) = ? order by rowid", (len(head), head))]
-    old, new = plain(said[-1] if said else r["text"]), plain(text)
-    if not new or old == new or r["source"] != "typed":
+    old, new = flat(said[-1] if said else r["text"]), flat(text)
+    if said and old == new and source == "typed":  # an agent had brought this change; now the message itself is here
+        conn.execute("update requests set source = 'typed' where source = 'reported' and text = ?", (head + said[-1],))
+    if not new or old == new or r["source"] not in ("typed", "reported"):
         return None
-    if quoted and new in [plain(x) for x in (r["text"], *said)]:  # an earlier wording that still stands in a conversation, not a change back
+    if r["source"] == "reported" and r["state"] == "new" and not said:  # nobody acted on the agent's copy yet: the right words take its place
+        if source == "reported":
+            conn.execute("update requests set text = ? where id = ?", (text, r["id"]))
+            return request(conn, r["id"])
+        return None
+    if quoted and new in [flat(x) for x in (r["text"], *said)]:  # an earlier wording that still stands in a conversation, not a change back
         return None
     a, b = old.rstrip(". …"), new.rstrip(". …")
     if len(a) >= WHOLE and b.startswith(a):
@@ -273,7 +288,7 @@ def changed(conn, r, text: str, session: str, key: str, quoted: bool = False) ->
         return None
     if len(b) >= WHOLE and a.startswith(b):
         return None
-    out = record_request(conn, f"{head}{text}", session, "typed", f"{key}#{len(said)}-{hashlib.sha256(new.encode()).hexdigest()[:16]}")
+    out = record_request(conn, f"{head}{text}", session, source, f"{key}#{len(said)}-{hashlib.sha256(new.encode()).hexdigest()[:16]}")
     return out and {**out, "said": text}  # the server is sent what was written, and says itself which message it changes
 
 
@@ -306,8 +321,9 @@ def record_request(conn, text: str, session: str, source: str = "typed", key: st
         if source == "typed":  # an agent had copied it from the chat, or only its id was known; now the message itself is here
             if "#" not in key and (new := changed(conn, was, text, session, key, quoted)):
                 return new
-            conn.execute("update requests set source = 'typed', text = ?, session = case when source = 'unseen' then session else ? end "
-                         "where text_hash = ? and source in ('reported', 'unseen')", (text, session or "", digest))
+            if not conn.execute("select 1 from requests where substr(text, 1, ?) = ?", (len(h := f"(the owner changed {was['id']}, it now says) "), h)).fetchone():
+                conn.execute("update requests set source = 'typed', text = ?, session = case when source = 'unseen' then session else ? end "
+                             "where text_hash = ? and source in ('reported', 'unseen')", (text, session or "", digest))
             r = conn.execute("select * from requests where text_hash = ?", (digest,)).fetchone()
             # Settled over an hour ago means it is only quoted here, as background.
             fresh = r["state"] == "new" or (r["state"] in ("linked", "answered", "nothing") and conn.execute(
@@ -488,6 +504,9 @@ def settle_request(conn, rid: str, by: str, task_ids: list[str], answered: str |
             doubt(conn, r["id"], by, text)
         else:
             event(conn, r["id"], "aside", None, None, by, text)
+    if state == "nothing" and r["state"] == "new" and r["source"] == "unseen":  # often another agent's; whoever comes next sees that nobody read it
+        event(conn, r["id"], "aside", None, None, by, f"{r['id']} opened a conversation and was put away before anyone read its words ({' '.join((note or '').split())[:160]}). "
+              f"If you can read the chat and it is the owner's: report --message {r['text'].rsplit(' ', 1)[-1].rstrip(')')} --text \"…\"")
     return {"id": r["id"], "state": state, "tasks": sorted(linked)}
 
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
-import html
 import io
 import json
 import os
@@ -843,8 +842,8 @@ def cmd_compare(args, root: Path) -> int:
                 had = conn.execute("select * from requests where text_hash = ?", (hashlib.sha256(str(mid).encode()).hexdigest(),)).fetchone()
                 if had and had["source"] != "unseen":
                     # The chat shows how a message stands now, so a change that no hook told of is seen here. A long one may have been cut by the tool that read it.
-                    a, b = (html.unescape(rules.plain(x)) for x in (had["text"], rules.clean(text)))
-                    if args.from_chat and NO_WORDS not in text and max(len(a), len(b)) < 2000 and a != b and (r := rules.changed(conn, had, rules.clean(text), args.by or "", str(mid), quoted=True)):
+                    if args.from_chat and NO_WORDS not in text and max(len(had["text"]), len(text)) < 2000 and (
+                            r := rules.changed(conn, had, rules.clean(text), args.by or "", str(mid), quoted=True, source="reported")):
                         rules.event(conn, r["id"], "report", None, r["state"], args.by, f"changed, and missing until the chat was compared: {mid}")
                         missing.append({"id": r["id"], "at": at, "text": plan_db.one_line(r["text"], 200)})
                     continue
@@ -1262,6 +1261,8 @@ def cmd_setup(args, root: Path) -> int:
             with plan_db.open_db(store(old)) as conn:
                 asked = rules.owner_words(conn, args.request, None, "disconnecting this chat")
                 rules.fixed_words(asked, old.name, CUT, "disconnecting this chat")
+                if conn.execute("select 1 from plan_events where action = 'cut' and reason like ?", (f"% ({asked['id']})",)).fetchone():
+                    raise Refused(f"refused: {asked['id']} disconnected it once already, and it was connected again since. It needs a new message")
                 rules.event(conn, "-", "cut", None, None, args.by or "", f"the chat {args.channel} was disconnected ({asked['id']})")
                 conn.commit()
             print(f"Tell the owner in your answer: what is written in that chat is not recorded in {old.name} from now on, as they wrote.", file=sys.stderr)

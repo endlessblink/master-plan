@@ -197,6 +197,10 @@ class Capture(Case):
         self.no("setup", "--channel", "chan_AAAA", "--forget", "--by", A, "--request", "R-001", says="exactly this")
         self.hook("UserPromptSubmit", prompt="disconnect the claude.ai chat from project")
         self.mp("setup", "--channel", "chan_AAAA", "--forget", "--by", A, "--request", "R-003")
+        self.mp("setup", "--channel", "chan_AAAA", "--root", str(self.root))
+        self.no("setup", "--channel", "chan_AAAA", "--forget", "--by", A, "--request", "R-003", says="once already")
+        self.hook("UserPromptSubmit", prompt="please disconnect the claude.ai chat from project")
+        self.mp("setup", "--channel", "chan_AAAA", "--forget", "--by", A, "--request", "R-004")
         self.assertIn("chan_AAAA is NOT recorded", str(self.hook("SessionStart", me=B)))
         self.assertEqual(self.hook("UserPromptSubmit", prompt=self.wake("chan_AAAA", "m4", "after it was disconnected"), cwd=other), {})
 

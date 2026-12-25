@@ -493,15 +493,19 @@ def written_twice(conn, me: str) -> tuple:
     return [m for m in mine if any(soon_after(m[2], o[2]) for o in other)], other
 
 
-SAYS_CLOSED = re.compile(r"\b(?:clos\w+|dropp\w+|approv\w+|undo|switch\w+|turned|put away|done|finished|completed?|בוצע\w*|הושל\w*|נסגר\w*|סגר\w*|סוגר\w*|אושר\w*|ירד\w*|הורד\w*|הוסר\w*|הסר\w*|כוב\w*|כיבי\w*|בוטל\w*)\b", re.I)
+SAYS_CLOSED = re.compile(r"\b(?:clos\w+|dropp\w+|approv\w+|undo|switch\w+|turned|put away|נסגר\w*|סגר\w*|סוגר\w*|אושר\w*|ירד\w*|הורד\w*|הוסר\w*|הסר\w*|כוב\w*|כיבי\w*|בוטל\w*)\b", re.I)
+SAYS_DONE = re.compile(SAYS_CLOSED.pattern[:-3] + r"|done|finished|completed?|בוצע\w*|הושל\w*)\b", re.I)
+SAYS_DROPPED = re.compile(r"\b(?:dropp\w+|duplicates?|same (?:work|task|thing)|ירד\w*|הורד\w*|הוסר\w*|הסר\w*|כפול\w*|כפילות|אותה (?:עבודה|משימה)|אותו דבר)\b", re.I)
+SAYS_REWORDED = re.compile(r"\b(?:reword\w*|rewrote|rewritten|rephras\w*|renam\w*|chang\w+|נוסח\w*|ניסח\w*|ניסוח\w*|שינ\w*|שונ\w*)\b", re.I)
 
 
-def says_so(answer: str, name: str) -> bool:
+def says_so(answer: str, name: str, what: str = "") -> bool:
     """The answer says of this very thing that it was closed; "I worked on T-001 and closed the dialog" does not."""
     between = r"(?:[\s:,*`\"'()–—-]|\b(?:was|is|has|been|now|the|task|message|rule|הייתה|היה|עכשיו|המשימה|משימה|ההודעה|הודעה|הכלל|את)\b){0,8}"
     n = re.escape(name)
-    end = r"(?=\W*(?:$|[.,;!?)\n]|(?:on|as|because|by|and|since|without|today|now|per|again|לפי|כי|בלי|עכשיו|היום)\b))"  # and not "T-001: closed the dialog"
-    return bool(re.search(rf"{SAYS_CLOSED.pattern}{between}{n}\b|\b{n}\b{between}{SAYS_CLOSED.pattern}{end}", answer, re.I))
+    end = r"(?=\W*(?:$|[.,;!?)\n]|(?:on|as|of|because|by|and|since|without|today|now|per|again|לפי|כי|בלי|עכשיו|היום)\b))"  # and not "T-001: closed the dialog"
+    words = (SAYS_DROPPED if "was dropped" in what else SAYS_REWORDED if "was reworded" in what else SAYS_DONE if name.startswith("T") else SAYS_CLOSED).pattern  # "it is done" does not tell that it was dropped
+    return bool(re.search(rf"{words}{between}{n}\b|\b{n}\b{between}{words}{end}", answer, re.I))
 
 
 def for_owner(what: str, hebrew: bool) -> str:
@@ -547,13 +551,13 @@ def on_stop(conn, me: str, t: str, answer: str = "") -> None:
     # What was closed, switched or put away has to reach the owner, also with the stop check off. The program shows `systemMessage` to them itself;
     # the agent is asked once too, unless its answer says it already. What nobody told within half an hour, the next conversation tells.
     half_an_hour = conn.execute("select strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-30 minutes')").fetchone()[0]
-    news = [e for e in reversed(rules.in_force(conn, 1)) if (e["agent"] == me or e["at"] < half_an_hour) and rules.not_told(conn, e)]
+    news = [e for e in reversed(rules.in_force(conn, 1)) if (e["agent"] == me or e["at"] < half_an_hour) and rules.not_told(conn, e) and "before anyone read its words" not in e["reason"]]  # that one is for whoever can read the chat
     with conn:
         conn.executemany("insert or ignore into gate_blocks (session, what, times) values (?, ?, 1)", [(me, f"told:{e['id']}") for e in news])
     rule = lambda e: (re.search(r"`undo (\w+)`", e["reason"]) or ["", e["task_id"]])[1] if e["task_id"] == "-" else e["task_id"]
     # In a claude.ai project the owner sees only what the agent posts there: neither this program's line nor the agent's last words.
     unseen = bool(conn.execute("select 1 from from_chat f join requests r on r.id = f.request_id where r.session = ? union select 1 from from_chat f join request_also a on a.request_id = f.request_id where a.session = ? limit 1", (me, me)).fetchone())
-    news = [e for e in news if unseen or not says_so(answer, rule(e))]
+    news = [e for e in news if unseen or not says_so(answer, rule(e), e["reason"] or "")]
     done_on = [e for e in news if gate and (unseen or e["action"] == "doubt")]
     hebrew = bool(re.search("[\u05d0-\u05ea]", " ".join(str(r[0]) for r in conn.execute("select text from requests where source = 'typed' order by rowid desc limit 5"))))
     show = {"systemMessage": ("מאסטר פלן, לידיעתך: " if hebrew else "Master Plan, so you know: ") + "; ".join(for_owner(plan_db.one_line(e["reason"], 400), hebrew) for e in news[:5])

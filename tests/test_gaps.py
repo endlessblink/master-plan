@@ -360,6 +360,53 @@ class Chat(test_plan.Elsewhere):
         self.there("UserPromptSubmit", me=B, prompt=wake("add to the list: buy a paint brush", "cmsg_AAAAm1"))
         self.assertEqual(self.db("select id, source, text from requests where source != 'automated'"), [("R-001", "typed", "add to the list: buy a paint brush")])
 
+    def test_words_an_agent_brings_from_the_chat_are_never_the_owners_typed_words(self):
+        self.there("UserPromptSubmit", prompt=wake("please add an export button", "cmsg_AAAAm1"))
+        self.mp("settle", "R-001", "--by", A, "--task", "Export button :: the file downloads fine")
+        self.mp("compare", self.chat_file(("cmsg_AAAAm1", "2099-01-01T00:00:00Z", "user", "drop T-001")), "--by", A)
+        self.assertEqual(self.db("select id, source from requests order by id"), [("R-001", "typed"), ("R-002", "reported")])
+        self.no("drop", "T-001", "--by", A, "--why", "the owner wrote so in the chat", "--request", "R-002", "--words", "(the owner changed R-001, it now says) drop T-001", says="not typed by the owner")
+        # The message itself arrives by the hook: from now on it is the owner's.
+        self.there("UserPromptSubmit", prompt=wake("drop T-001", "cmsg_AAAAm1"))
+        self.assertEqual(self.db("select id, source from requests order by id"), [("R-001", "typed"), ("R-002", "typed")])
+
+    def test_an_opening_the_owner_changed_after_it_was_settled_is_a_new_request(self):
+        far = {"env": self.far, "cwd": self.away}
+        for i, arrives in enumerate(("hook", "compare"), 1):
+            mid = f"cmsg_AAAAm{i}"
+            self.there("UserPromptSubmit", prompt=self.opened(mid))
+            rid = self.mp("report", "--message", mid, "--text", "buy a paint brush", **far)["id"]
+            self.mp("settle", rid, "--task", f"Paint brush {i} :: there is a new brush here", **far)
+            for _ in range(2):
+                if arrives == "hook":
+                    self.there("UserPromptSubmit", prompt=wake("buy a **roller**, not a brush", mid))
+                else:
+                    self.mp("compare", self.chat_file((mid, "2099-01-01T00:00:00Z", "user", "buy a roller, not a brush")), **far)
+            got = self.db("select text, state from requests where text like ? or id = ? order by rowid", f"%changed {rid},%", rid)
+            self.assertEqual([x[1] for x in got], ["linked", "new"], arrives)
+            self.assertIn("roller", got[1][0])
+        self.assertIn("roller", self.there("Stop")["reason"])
+
+    def test_the_right_words_take_the_place_of_a_copy_nobody_acted_on(self):
+        far = {"env": self.far, "cwd": self.away}
+        self.there("UserPromptSubmit", prompt=self.opened("cmsg_AAAAm1"))
+        self.mp("report", "--message", "cmsg_AAAAm1", "--text", "buy a paint brush", **far)
+        self.mp("compare", self.chat_file(("cmsg_AAAAm1", "2099-01-01T00:00:00Z", "user", "buy a roller, not a brush")), **far)
+        self.assertEqual(self.db("select text, state, source from requests where source != 'automated'"), [("buy a roller, not a brush", "new", "reported")])
+
+    def test_marks_that_only_change_the_look_are_no_change(self):
+        self.there("UserPromptSubmit", prompt=wake("buy a roller", "cmsg_AAAAm1"))
+        self.assertEqual(self.mp("compare", self.chat_file(("cmsg_AAAAm1", "2099-01-01T00:00:00Z", "user", "**buy** a `roller`")), "--by", A)["were_missing"], [])
+        self.assertEqual(len(self.mp("compare", self.chat_file(("cmsg_AAAAm1", "2099-01-01T00:00:00Z", "user", "buy a roller?")), "--by", A)["were_missing"]), 1)
+
+    def test_an_opening_put_away_unread_is_shown_to_the_next_conversation(self):
+        self.there("UserPromptSubmit", prompt=self.opened("cmsg_AAAAm1"))
+        self.mp("settle", "R-001", "--nothing", "there is nothing to do about it", env=self.far, cwd=self.away)
+        self.assertNotIn("before anyone read", str(self.there("Stop", last_assistant_message="fine")))
+        start = said(self.hook("SessionStart", me=B))
+        self.assertIn("put away before anyone read its words", start)
+        self.assertIn("report --message cmsg_AAAAm1", start)
+
     def test_an_opening_that_is_put_away_is_told_like_any_other(self):
         far = {"env": self.far, "cwd": self.away}
         self.there("UserPromptSubmit", prompt=self.opened("cmsg_AAAAm1"))

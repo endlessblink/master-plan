@@ -321,6 +321,10 @@ class ExactWords(tp.Case):
         import hook
         for text, told in (("T-001: closed the dialog and made it red", False), ("I worked on T-001 and closed the dialog", False), ("T-001 is closed.", True), ("I closed T-001 as you wrote", True), ("T-001 נסגרה לפי המילים שלך", True), ("סגרתי את T-001", True)):
             self.assertEqual(hook.says_so(text, "T-001"), told, text)
+        dropped, reworded = 'T-001 "x" was dropped as the same work as T-002 "y"', 'What you asked for in T-001 was reworded: "x" is now "y"'
+        for text, what, told in (("T-001 is done.", dropped, False), ("T-001 was dropped as the same work as T-002.", dropped, True), ("T-001 כפולה.", dropped, True),
+                                 ("T-001 is done.", reworded, False), ("I reworded T-001.", reworded, True), ("T-001 is done.", 'T-001 "x" was closed without asking the owner to try it (y)', True)):
+            self.assertEqual(hook.says_so(text, "T-001", what), told, (text, what))
         said = self.hook("Stop", last_assistant_message="I worked on T-001 and closed the dialog when it is pressed")
         self.assertIn("T-001 was closed", said["reason"])
         self.assertIn('T-001 נסגרה לפי המילים שלך "עובד"', said["systemMessage"])
