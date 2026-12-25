@@ -32,7 +32,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-COMMANDS = {"task", "edit", "settle", "approve", "claim", "next", "touch", "release", "handoff", "done", "drop", "today", "requests", "show", "list", "report", "conflict"}
+COMMANDS = {"task", "edit", "settle", "approve", "claim", "next", "touch", "release", "handoff", "done", "drop", "today", "requests", "show", "list", "report", "compare", "conflict"}
 EVENTS = {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"}
 LIMIT = 1_000_000
 WRONG, WITHIN, SHUT_OUT = 20, 600, 900  # so many wrong keys in so many seconds, and the address waits this long

@@ -17,6 +17,7 @@ from pathlib import Path
 
 RULES = {
     "capture": "every message the owner types is recorded, word for word",
+    "settle_fits": "a message is tied to a task that is about it, and is not closed while the work on it goes on",
     "stop_gate": "an agent is stopped before it finishes with something of this conversation left open",
     "held_note": "an agent that holds a task says where it stands before it finishes, and its hold is kept while it works",
     "session_start": "every conversation opens with what is still open",
@@ -103,6 +104,19 @@ pass verified it is was the and now everything task closed ready great success s
 בוצע הושלם נבדק תוקן עובד סיימתי גמור מוכן כן הכל הכול טוב תקין עבר זה אוקיי""".split())
 ACKS = set("""ok okay yes no thanks thank you great good cool nice go continue proceed approved approve
 כן לא תודה מעולה סבבה אוקיי אוקי מאשר מאושר תמשיך תמשיכי המשך יופי טוב""".split())
+# Words that say nothing about the subject. Hebrew and English.
+COMMON_WORDS = set("""the and for with that this from not are was has have its into when then only also all any one can will you your
+של על את זה זו לא כן גם אם או כי אני אתה הוא היא יש אין כל עם רק מה איך שלי שלו שלך כמו יותר אבל אז עוד צריך רוצה דבר משהו למה עכשיו לפי אחרי לפני בלי""".split())
+# A reason for closing a message that itself says the work goes on.
+GOES_ON = re.compile(
+    r"\b(?:owned|handled|taken|covered|tracked|continued|continues|worked on)\b.{0,40}\b(?:thread|session|conversation|chat|agent|elsewhere)\b"
+    r"|\bnot (?:yet )?(?:live|merged|released|done|finished|fixed)\b|\bstill (?:open|waits?|waiting|in progress|running|being|working)\b"
+    r"|\b(?:holds?|has|have) the fix|\bkeeps? (?:the )?(?:PR|pull request)|\bin progress\b"
+    r"|בטיפול|עדיין (?:פתוח|בעבודה|מחכה|לא)|עוד לא (?:תוקן|עלה|באוויר|הסתיים|נגמר)|ממשיכ(?:ה|ים) ב?(?:שרשור|שיחה)", re.I | re.S)
+# A short yes or no decides something, so work follows from it. Thanks alone does not.
+DECIDES = set("""yes no go continue proceed approved approve כן לא מאשר מאושר תמשיך תמשיכי המשך""".split())
+UNSEEN = "(the message that opened this conversation; its words did not come with it: %s)"
+WHOLE = 1000  # a text cut on the way is long; two shorter texts that differ are two texts
 SECRETS = re.compile(
     r"(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}"
     r"|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}"
@@ -160,6 +174,26 @@ def says_something(text: str | None) -> bool:
     return len(w) >= 3 and len(set(w)) >= 3 and any(x not in EMPTY_WORDS for x in w)
 
 
+def subject(text: str) -> set[str]:
+    """The words that say what a text is about, without the small letters Hebrew puts before a word."""
+    text = re.sub(r"<attachment\b[^>]*>|</attachment>|@\"[^\"\n]+\"", " ", text or "")
+    out = set()
+    for w in words(re.sub(r"(?<=\w)['’׳\"״](?=\w)", "", text)):
+        while len(w) > 4 and w[0] in "והבלכמש":
+            w = w[1:]
+        if len(w) > 2 and w not in COMMON_WORDS and not w.isdigit():
+            out.add(w)
+    return out
+
+
+def share_a_word(a: set[str], b: set[str]) -> bool:
+    """One word in common, or two that differ only in their ending."""
+    def same(x: str, y: str) -> bool:
+        n = min(len(x), len(y))
+        return x == y or (n >= 4 and x[:max(4, n - 2)] == y[:max(4, n - 2)])
+    return any(same(x, y) for x in a for y in b)
+
+
 # ---------- requests: the owner's own words ----------
 
 def next_request_id(conn) -> str:
@@ -172,7 +206,40 @@ def next_request_id(conn) -> str:
 
 def is_ack(text: str) -> bool:
     w = words(text)
-    return 0 < len(w) <= 4 and all(x in ACKS for x in w)
+    return 0 < len(w) <= 4 and all(x in ACKS and x not in DECIDES for x in w)
+
+
+def plain(text: str) -> str:
+    """The words alone: the same message names its files differently in each conversation, or not at all."""
+    from hook import NO_WORDS
+    return " ".join(re.sub(r"<attachment\b[^>]*>|</attachment>|@\"[^\"\n]+\"", " ", (text or "").replace(NO_WORDS, " ")).split())
+
+
+def expect(conn, message: str, session: str) -> dict | None:
+    """A conversation began with a message whose words it was not given. Known: this conversation answers for it too. Not known: it is
+    missing, and that is written down, so that nobody finishes before the words are here."""
+    digest = hashlib.sha256(message.encode()).hexdigest()
+    r = conn.execute("select * from requests where text_hash = ?", (digest,)).fetchone()
+    if not r:
+        return record_request(conn, UNSEEN % message, session, "unseen", message)
+    if r["source"] == "typed" and r["session"] != session and conn.execute(
+            "insert or ignore into request_also (request_id, session, at) values (?, ?, ?)", (r["id"], session, now_iso())).rowcount:
+        return {**dict(r), "also": True}
+    return None
+
+
+def changed(conn, r, text: str, session: str, key: str) -> dict | None:
+    """The same message came again with other words: the rest of a text that was cut on the way, or the owner changed it."""
+    old, new = plain(r["text"]), plain(text)
+    if not new or old == new or r["source"] != "typed":
+        return None
+    a, b = old.rstrip(". …"), new.rstrip(". …")
+    if len(a) >= WHOLE and b.startswith(a):
+        conn.execute("update requests set text = ? where id = ?", (text, r["id"]))
+        return None
+    if len(b) >= WHOLE and a.startswith(b):
+        return None
+    return record_request(conn, f"(the owner changed {r['id']}, it now says) {text}", session, "typed", f"{key}#{hashlib.sha256(new.encode()).hexdigest()[:16]}")
 
 
 def record_request(conn, text: str, session: str, source: str = "typed", key: str | None = None) -> dict | None:
@@ -184,9 +251,16 @@ def record_request(conn, text: str, session: str, source: str = "typed", key: st
     if not text:
         return None
     digest = hashlib.sha256((key or text).encode()).hexdigest()
-    if key and conn.execute("select 1 from requests where text_hash = ?", (digest,)).fetchone():
-        if source == "typed":  # an agent had copied it from the chat; now the message itself is here
-            conn.execute("update requests set source = 'typed', text = ?, session = ? where text_hash = ? and source = 'reported'", (text, session or "", digest))
+    was = conn.execute("select * from requests where text_hash = ?", (digest,)).fetchone() if key else None
+    if was:
+        if source == "reported" and was["source"] == "unseen":
+            conn.execute("update requests set source = 'reported', text = ? where id = ?", (text, was["id"]))
+            return dict(request(conn, was["id"]))
+        if source == "typed":  # an agent had copied it from the chat, or only its id was known; now the message itself is here
+            if "#" not in key and (new := changed(conn, was, text, session, key)):
+                return new
+            conn.execute("update requests set source = 'typed', text = ?, session = case when source = 'unseen' then session else ? end "
+                         "where text_hash = ? and source in ('reported', 'unseen')", (text, session or "", digest))
             r = conn.execute("select * from requests where text_hash = ?", (digest,)).fetchone()
             # Settled over an hour ago means it is only quoted here, as background.
             fresh = r["state"] == "new" or (r["state"] in ("linked", "answered", "nothing") and conn.execute(
@@ -238,13 +312,16 @@ def request(conn, rid: str) -> dict:
 
 
 def settle_request(conn, rid: str, by: str, task_ids: list[str], answered: str | None, nothing: str | None,
-                   covers: str | None, own: str = "") -> dict:
+                   covers: str | None, own: str = "", because: str | None = None) -> dict:
     """Say what became of a message: tasks, an answer, or nothing to do and why."""
     r = request(conn, rid)
+    if r["source"] == "unseen" and not nothing:
+        raise Refused(f"{r['id']}: nobody has read this message yet. Copy its words exactly as they stand in the conversation: "
+                      f"report --message {r['text'].rsplit(' ', 1)[-1].rstrip(')')} --text \"…\". If someone else opened the conversation, settle it with --nothing \"who opened it\".")
     if not task_ids and not answered and not nothing:
         raise Refused(f"{r['id']}: say what became of it: --task \"title :: how we know it is done\", --link T-001, "
                       "--answered \"what you answered\" or --nothing \"why there is nothing to do\"")
-    for label, val in (("--answered", answered), ("--nothing", nothing)):
+    for label, val in (("--answered", answered), ("--nothing", nothing), ("--because", because)):
         if val is not None and not says_something(val):
             raise Refused(f"{r['id']}: {label} needs a real sentence, not \"{val}\"")
     if nothing and task_ids:
@@ -254,10 +331,12 @@ def settle_request(conn, rid: str, by: str, task_ids: list[str], answered: str |
     if items > 1 and len(linked) + (1 if answered else 0) < items and not says_something(covers):
         raise Refused(f"{r['id']} lists {items} things and you covered {len(linked) + (1 if answered else 0)}. Add the missing tasks in "
                       "the same call, or say with --covers how they were grouped.")
+    if not because and on(conn, "settle_fits"):
+        check_fits(conn, r, task_ids, own, "" if linked else " ".join(x for x in (answered, nothing) if x))
     for t in task_ids:
         conn.execute("insert or ignore into request_tasks (request_id, task_id) values (?, ?)", (r["id"], t))
     state = "linked" if linked else ("answered" if answered else "nothing")
-    note = " | ".join(x for x in (f"in the project's own list: {own}" if own else None, answered, nothing, f"covers: {covers}" if covers else None) if x)
+    note = " | ".join(x for x in (f"in the project's own list: {own}" if own else None, answered, nothing, f"covers: {covers}" if covers else None, f"because: {because}" if because else None) if x)
     conn.execute("update request_also set settled_at = ? where request_id = ? and session = ? and settled_at is null", (now_iso(), r["id"], by))
     # It reached two conversations and the other one settled it already: its word stays.
     if r["state"] != "new" and conn.execute("select 1 from request_also where request_id = ?", (r["id"],)).fetchone():
@@ -266,6 +345,34 @@ def settle_request(conn, rid: str, by: str, task_ids: list[str], answered: str |
     conn.execute("update requests set state = ?, note = ?, closed_at = ? where id = ?", (state, note, now_iso(), r["id"]))
     event(conn, r["id"], "request", r["state"], state, by, note or ", ".join(sorted(linked)))
     return {"id": r["id"], "state": state, "tasks": sorted(linked)}
+
+
+def check_fits(conn, r: dict, task_ids: list[str], own: str, closing: str) -> None:
+    """Two ways a message was lost while it looked settled: tied to a task about something else, or closed with a note that says
+    the work goes on somewhere. Words alone cannot decide, so the agent sees both sides and may say why it is right."""
+    if closing and (m := GOES_ON.search(closing)):
+        raise Refused(f"{r['id']}: your note says the work goes on (\"{m.group()}\"), so this message is not finished. Tie it to the task that carries the "
+                      "work, also when another conversation does it: --link T-… (`list` shows them), or --task \"title :: how we know it is done\". "
+                      "If nothing of what was asked is left to do, add --because \"why nothing is left\".")
+    for t in task_ids:
+        old = conn.execute("select status, closed_at, title from tasks where id = ? and status in ('done', 'dropped') and closed_at < ?", (t, r["at"])).fetchone()
+        if old:
+            raise Refused(f"{r['id']}: {t} \"{old['title'][:120]}\" was closed ({old['status']}) before this message was written, so it cannot carry it. Write a task for what is asked now, "
+                          "or `status` the old one open again with a reason. If it only asks about it, use --answered. If the link is right, add --because \"why nothing is left to do\".")
+    asked = subject(r["text"])
+    if not task_ids or len(asked) < 3:
+        return
+    texts = []
+    for t in task_ids:
+        row = conn.execute("select title from tasks where id = ?", (t,)).fetchone()
+        d = details(conn, t)
+        why = conn.execute("select reason from plan_events where task_id = ? and action = 'add' order by id limit 1", (t,)).fetchone()
+        texts.append((f"{t} {row[0]}" if row else own, " ".join([row[0] if row else own, d["done_when"], d["details"], (why[0] or "") if why else ""])))
+    if any(share_a_word(asked, subject(x)) for _, x in texts):
+        return
+    raise Refused(f"{r['id']} and the task have no word in common. Read both again:\n  the message: {' '.join(r['text'].split())[:400]}\n  "
+                  + "\n  ".join(f"the task: {x[:200]}" for x, _ in texts)
+                  + "\nIf the message is about something else, tie it to the right task or write that one. If it is right, add --because \"how this task does what the message asks\".")
 
 
 # ---------- closing ----------

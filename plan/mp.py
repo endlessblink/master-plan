@@ -12,7 +12,7 @@ for stream in (sys.stdout, sys.stderr):  # Hebrew on a Windows console
         stream.reconfigure(encoding="utf-8", errors="replace")
 
 NAMED = {"add", "task", "edit", "settle", "approve", "claim", "next", "touch", "release", "handoff", "status", "done", "start", "today",
-         "restore", "rule", "import", "drop", "report", "conflict", "share"}
+         "restore", "rule", "import", "drop", "report", "compare", "conflict", "share"}
 
 
 def me() -> str:
@@ -28,6 +28,21 @@ def me() -> str:
 
 def main() -> int:
     argv = sys.argv[1:]
+    at = 2 if argv[:1] == ["--cwd"] else 0
+    if argv[at:at + 1] == ["compare"] and "--messages" not in argv and "-h" not in argv and "--help" not in argv:
+        import master_plan
+        import plan_db
+        far = bool(os.environ.get("MASTER_PLAN_URL"))
+        try:
+            parts = master_plan.compare_batches(argv[at:], Path.cwd() if far else plan_db.resolve_root(argv[1] if at else None))
+        except OSError as e:
+            print(f"refused: {e}", file=sys.stderr)
+            return 2
+        return max(run([*argv[:at], *x]) for x in parts)
+    return run(argv)
+
+
+def run(argv: list) -> int:
     if os.environ.get("MASTER_PLAN_URL"):
         import remote
         return remote.command(argv, me())

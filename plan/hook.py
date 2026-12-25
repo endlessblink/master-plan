@@ -18,6 +18,7 @@ import os
 import re
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -30,6 +31,8 @@ BETWEEN_AGENTS = re.compile(r"\s*<(cross-session-message|teammate-message)\b", r
 UPLOADS = re.compile(r"(?:\s*@\"[^\"\n]+\")*\s*")
 CHANNEL = re.compile(r"<project\b[^>]*(?<![\w-])id=\"(chan_\w+)\"")
 THREAD = re.compile(r"\s*<project_claude_message\b[^>]*(?<![\w-])thread_id=\"cmsg_(\w+)\"")
+OPENED = re.compile(r"\s*<wake\b[^>]*>.*?<thread\b[^>]*(?<![\w-])ts=\"(cmsg_\w+)\"[^>]*?(?:/>|>\s*</thread>)", re.S)
+NO_WORDS = "(a message without words, such as a picture or a file: look at it in the conversation)"
 OWNER_INSIDE = re.compile(r"<(message|cited)\b(?=[^>]*(?:from=\"human\"|author=\"user\"))([^>]*)>(.*?)</\1>", re.S)
 
 
@@ -39,11 +42,47 @@ def agent_of(p: dict) -> str:
     return f"{kind}:{sid}" if len(sid) >= 4 else ""
 
 
+def scheduled_here(p: dict) -> bool:
+    """The agent of this conversation set a reminder with exactly these words, so it is talking to itself. Only a long text counts:
+    a short one may be the owner's as well, and a reminder kept by mistake is better than a message lost."""
+    text = str(p.get("prompt") or p.get("user_prompt") or "").strip()
+    if len(text) < 60 or not p.get("transcript_path"):
+        return False
+
+    def prompts(x):
+        if isinstance(x, dict):
+            if isinstance(x.get("prompt"), str):
+                yield x["prompt"].strip()
+            for v in x.values():
+                yield from prompts(v)
+        elif isinstance(x, list):
+            for v in x:
+                yield from prompts(v)
+    try:
+        with open(p["transcript_path"], "rb") as f:
+            for line in f:
+                if not any(w in line for w in (b'"CronCreate"', b'"ScheduleWakeup"', b'create_scheduled_task"', b'"session_cron_carry"')):
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                a = r.get("attachment") or {}
+                said = (r.get("message") or {}).get("content")
+                calls = [b.get("input") for b in said if isinstance(b, dict) and b.get("type") == "tool_use"
+                         and str(b.get("name")).endswith(("CronCreate", "ScheduleWakeup", "create_scheduled_task"))] if r.get("type") == "assistant" and isinstance(said, list) else []
+                if text in prompts([calls, a.get("tasks") if a.get("type") == "session_cron_carry" else None]):
+                    return True
+    except OSError:
+        pass
+    return False
+
+
 def is_automated_run(p: dict) -> bool:
     """A script or another agent started this session, not the owner."""
     if os.environ.get("MASTER_PLAN_CAPTURE") == "off" or str(os.environ.get("CLAUDE_CODE_ENTRYPOINT", "")).startswith("sdk"):
         return True
-    if p.get("agent_id"):
+    if p.get("agent_id") or scheduled_here(p):
         return True
     if not agent_of(p).startswith("codex:") or not p.get("transcript_path"):
         return False
@@ -87,7 +126,8 @@ def sort_out(p: dict, text: str, since: str = "") -> list:
             at = attr(attrs, "sent-at", "at")
             if since and at and at[:19] < since[:19]:
                 old = True
-            elif body.strip() or files.strip():
+            else:
+                body = body if body.strip() or files.strip() else NO_WORDS
                 body = html.unescape(body.strip()) + (f"\n{files.strip()}" if files.strip() else "")
                 found.append((body, "typed", attr(attrs, "id") or body))
         return found or ([] if old else [(text, "automated", None)])
@@ -243,11 +283,15 @@ def start_text(conn, t: str, me: str) -> str:
         "", *master_plan.overview(conn, me)])
 
 
-def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool) -> None:
+def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opened: dict | None = None) -> None:
     lines = [start_text(conn, t, me)] if first else []
     import plan_db
     import rules
-    new, also = [], []
+    new, also = [], [opened] if opened and opened.get("also") else []
+    if opened and not opened.get("also"):
+        mid = opened["text"].rsplit(" ", 1)[-1].rstrip(")")
+        lines.append(f"The message that opened this conversation did not come with its words, so it is kept as {opened['id']} until they are here. Copy the owner's words exactly as they stand "
+                     f"in the conversation: {t} report --message {mid} --by {me} --text \"…\". Then settle {opened['id']} like any other. If someone else opened it: settle {opened['id']} --nothing \"who opened it\".")
     with conn:
         for text, source, key in found:
             if source == "typed" and flood(conn, text, me):
@@ -279,8 +323,44 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool) -> No
         import shared
         lines += [f"Made here without connection and NOT applied: {shared.conflict_line(c)}. Decide: {t} conflict {c['id']} --by {me} --apply or --drop, --why \"…\"."
                   for c in shared.open_conflicts(conn, me)[:3]]
+    if any(str(k or "").startswith("cmsg_") for _, _, k in found):
+        lines += compare_now(conn, t, me)
     if lines:
         context("UserPromptSubmit", "\n\n".join(lines))
+
+
+def compare_now(conn, t: str, me: str) -> list:
+    """Once a day one conversation of the project's chat is asked to compare what the owner wrote there with what is recorded here. A hook
+    sees only what reaches it, so this is the only way to find what never did."""
+    import rules
+    since = rules.meta(conn, "compared_at") or rules.meta(conn, "rules_since") or ""
+    last = max(since, rules.meta(conn, "compare_asked_at") or "")
+    if not since or not conn.execute("select ? < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day') and ? < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-6 hours')", (since, last)).fetchone()[0]:
+        return []
+    with conn:
+        rules.set_meta(conn, "compare_asked_at", rules.now_iso())
+    return [f"The owner's messages were last compared with the list {since[:16].replace('T', ' ')} UTC. Before you finish, if you can read this project's chat: read it and the threads active since then, "
+            f"with the whole text of each message, save what the tools returned into files as it is, and run {t} compare FILE [FILE…] --by {me}. It adds what is missing and says so. Nothing to write to the owner unless something was missing."]
+
+
+def written_twice(conn, me: str) -> tuple:
+    """(tasks this conversation wrote from the owner's messages, tasks another tool wrote within the hour after, under no name and tied to no message).
+
+    A project's other task tool writes straight into the database and knows nothing of the message, so the same work is there twice
+    and the message stays with the one nobody works on. Each is asked about once: only the agent knows if it is the same work."""
+    import plan_db
+    mine = conn.execute("select distinct t.id, t.title, t.created_at from tasks t join plan_events e on e.task_id = t.id and e.action = 'add' and e.agent = ? "
+                        "join request_tasks q on q.task_id = t.id where t.status in ('open', 'in_progress', 'blocked') and t.archived_at is null order by t.created_at", (me,)).fetchall()
+    if not mine:
+        return [], []
+    other = conn.execute("select t.id, t.title, t.created_at, (select agent from plan_events e where e.task_id = t.id and e.action = 'add' order by e.id limit 1) from tasks t "
+                         "where t.created_at >= ? and t.status != 'dropped' and t.archived_at is null and not exists (select 1 from request_tasks q where q.task_id = t.id) "
+                         "and not exists (select 1 from gate_blocks g where g.session = ? and g.what = 'twice:' || t.id) order by t.created_at", (mine[0][2], me)).fetchall()
+
+    def soon_after(a: str, b: str) -> bool:
+        return 0 <= (datetime.fromisoformat(b.replace("Z", "+00:00")) - datetime.fromisoformat(a.replace("Z", "+00:00"))).total_seconds() <= 3600
+    other = [o for o in other if o[3] and plan_db.identity_problem(o[3]) and any(soon_after(m[2], o[2]) for m in mine)]
+    return [m for m in mine if any(soon_after(m[2], o[2]) for o in other)], other
 
 
 def on_stop(conn, me: str, t: str) -> None:
@@ -298,13 +378,15 @@ def on_stop(conn, me: str, t: str) -> None:
             held.append(r)
     import shared
     clashes = shared.open_conflicts(conn, me)
-    if not mine and not held and not clashes:
+    from_me, twice = written_twice(conn, me)
+    if not mine and not held and not clashes and not twice:
         return
     what = ",".join([r["id"] for r in mine] + [h[0] for h in held] + [c["id"] for c in clashes])
     with conn:
         conn.execute("insert into gate_blocks (session, what, times) values (?, ?, 1) on conflict(session, what) do update set times = times + 1", (me, what))
+        conn.executemany("insert or ignore into gate_blocks (session, what, times) values (?, ?, 1)", [(me, f"twice:{o[0]}") for o in twice])
     times = conn.execute("select times from gate_blocks where session = ? and what = ?", (me, what)).fetchone()[0]
-    if times > MAX_BLOCKS:
+    if times > MAX_BLOCKS and not twice:
         print(json.dumps({"systemMessage": f"Master Plan: still open and kept for the next conversation: {what}"}, ensure_ascii=False))
         return
     lines = ["Not finished yet."]
@@ -322,6 +404,13 @@ def on_stop(conn, me: str, t: str) -> None:
         lines.append("Changes you made without connection that were NOT applied, because someone else changed the same thing:")
         lines += [f"- {shared.conflict_line(c)}" for c in clashes[:8]]
         lines.append(f"For each: look at the task, then {t} conflict C-… --by {me} --apply (do it on top of what is there) or --drop (leave what is there), with --why \"…\".")
+    if twice:
+        lines.append("You wrote these from the owner's messages:")
+        lines += [f"- {m[0]}: {plan_db.one_line(m[1], 120)}" for m in from_me[:8]]
+        lines.append("and soon after, another tool added these, tied to no message:")
+        lines += [f"- {o[0]}: {plan_db.one_line(o[1], 120)}" for o in twice[:12]]
+        lines.append(f"For each pair that is the same work, keep the one that is worked on: {t} drop T-(the other) --by {me} --duplicate-of T-(the one kept) --why \"the same work\". "
+                     "The owner's message moves with it. If they are different, leave them. This is asked once.")
     lines.append("Then finish. Do not repeat your answer to the owner.")
     print(json.dumps({"decision": "block", "reason": "\n".join(lines)}, ensure_ascii=False))
 
@@ -406,10 +495,16 @@ def on_event(p: dict, event: str, me: str, root: Path, t: str, first: bool) -> N
                 plan_db.render_markdown(conn, root)
             if me and rules.on(conn, "held_note"):
                 renew(conn, me)
+            opening = OPENED.match(str(p.get("prompt") or "")) if event == "UserPromptSubmit" and me and rules.on(conn, "capture") else None
+            opened = None
+            if opening and not any(m[1] == "typed" for m in found) and opening.group(1) not in [k for _, _, k in earlier] \
+                    and not conn.execute("select 1 from requests where session = ? and source != 'typed'", (me,)).fetchone():
+                with conn:
+                    opened = rules.expect(conn, opening.group(1), me)
             if event == "SessionStart" and rules.on(conn, "session_start"):
                 context(event, start_text(conn, t, me))
             elif event == "UserPromptSubmit" and rules.on(conn, "capture"):
-                on_prompt(conn, root, me, found, t, first and rules.on(conn, "session_start"))
+                on_prompt(conn, root, me, found, t, first and rules.on(conn, "session_start"), opened)
             elif event == "Stop" and rules.on(conn, "stop_gate") and not is_automated_run(p):
                 on_stop(conn, me, t)
     except Exception as e:

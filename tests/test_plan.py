@@ -84,7 +84,7 @@ class Capture(Case):
         self.assertIn("R-001", out["hookSpecificOutput"]["additionalContext"])
         self.assertEqual(self.db("select text, state, session from requests"), [(text, "new", A)])
         self.assertIn("Your messages that are not a task yet (1)", self.plan())
-        r = self.mp("settle", "R-001", "--by", A, "--task", "Export button :: the file downloads in Safari")
+        r = self.mp("settle", "R-001", "--by", A, "--task", "Export button :: the file downloads in Safari", "--because", "the button they asked for, in English")
         self.assertEqual(r["tasks"], ["T-001"])
         self.assertIn("You asked (R-001)", self.plan())
         self.assertEqual(self.hook("Stop"), {})
@@ -118,8 +118,8 @@ class Capture(Case):
         self.no("settle", "R-001", "--by", A, "--task", "Meeting", says="no done line")
         self.mp("settle", "R-001", "--by", A, "--answered", "The meeting is at ten")
 
-    def test_short_yes_is_kept_but_does_not_hold_the_agent(self):
-        self.hook("UserPromptSubmit", prompt="כן, תודה")
+    def test_short_thanks_is_kept_but_does_not_hold_the_agent(self):
+        self.hook("UserPromptSubmit", prompt="אוקיי, תודה")
         self.assertEqual(self.db("select state from requests"), [("ack",)])
         self.assertEqual(self.hook("Stop"), {})
 
@@ -585,7 +585,7 @@ class Elsewhere(Case):
         self.assertNotIn("--cwd", text)
         self.assertEqual(self.db("select text, source, session from requests"), [("תוסיפי כפתור שמירה", "typed", A)])
         self.assertEqual(self.there("Stop")["decision"], "block")
-        self.mp("settle", "R-001", "--task", "save button :: the button saves the note", env=self.far, cwd=self.away)
+        self.mp("settle", "R-001", "--task", "save button :: the button saves the note", "--because", "the save button they asked for", env=self.far, cwd=self.away)
         self.assertEqual(self.there("Stop"), {})
         self.mp("claim", "T-002", "--why", "building it", env=self.far, cwd=self.away)
         self.no("done", "T-002", says="without proof", env=self.far, cwd=self.away)

@@ -1,6 +1,8 @@
 """The commands master-plan adds to plan-db: init with rules, task, edit, requests, settle, approve, today, backup, restore, doctor."""
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
 import os
 import re
@@ -44,7 +46,7 @@ def config() -> dict:
 
 # ---------- messages only: the project keeps its tasks where they are ----------
 
-MESSAGE_COMMANDS = {"settle", "requests", "today", "report", "conflict"}
+MESSAGE_COMMANDS = {"settle", "requests", "today", "report", "compare", "conflict"}
 OWN_LIST = ("MASTER_PLAN.md", "docs/MASTER_PLAN.md")
 
 
@@ -110,7 +112,7 @@ def start_messages(root: Path) -> Path:
                 rules.set_meta(conn, k, v)
             conn.execute("insert or ignore into plan_meta (key, value) values ('rules_since', ?)", (rules.now_iso(),))
             for k in rules.RULES:
-                rules.set_meta(conn, f"rule.{k}", "on" if k in ("capture", "stop_gate", "session_start", "backup") else "off")
+                rules.set_meta(conn, f"rule.{k}", "on" if k in ("capture", "settle_fits", "stop_gate", "session_start", "backup") else "off")
         plan_db.render_markdown(conn, place)
     c = config()
     c.setdefault("messages", {})[str(root)] = str(place)
@@ -424,11 +426,120 @@ def cmd_report(args, root: Path) -> int:
     with plan_db.open_db(root) as conn:
         need_rules(conn)
         with conn:
-            r = rules.record_request(conn, args.text, "", "reported", args.message)
+            r = rules.record_request(conn, args.text, args.by, "reported", args.message)
             if r:
                 rules.event(conn, r["id"], "report", None, r["state"], args.by, f"found in the project chat: {args.message}")
         plan_db.render_markdown(conn, root)
-    return say({"ok": True, "new": bool(r), "id": r["id"] if r else None})
+        had = conn.execute("select id from requests where text_hash = ?", (hashlib.sha256(args.message.encode()).hexdigest(),)).fetchone()
+    return say({"ok": True, "new": bool(r), "id": had[0] if had else None})
+
+
+def owners_messages(texts: list) -> dict:
+    """{message id: (when, words)} of the owner's messages in whatever a chat tool returned, saved as it came."""
+    from hook import NO_WORDS
+    found, decode = {}, json.JSONDecoder()
+
+    def walk(x):
+        if isinstance(x, list):
+            for v in x:
+                walk(v)
+        elif isinstance(x, dict):
+            mid, who = str(x.get("id") or x.get("message_id") or ""), str(x.get("author") or x.get("from") or "")
+            if mid.startswith("cmsg_") and who in ("user", "human"):
+                body = next((x[k] for k in ("body", "text") if isinstance(x.get(k), str)), "")
+                found[mid] = (str(x.get("created_at") or x.get("at") or x.get("sent_at") or ""), body if body.strip() else NO_WORDS)
+            for v in x.values():
+                if isinstance(v, str) and '"cmsg_' in v:
+                    scan(v)
+                else:
+                    walk(v)
+
+    def scan(text):
+        at = 0
+        while (m := re.search(r"[\[{]", text[at:])):
+            try:
+                value, end = decode.raw_decode(text, at + m.start())
+                walk(value)
+                at = end
+            except ValueError:
+                at += m.start() + 1
+    for t in texts:
+        scan(t)
+    return found
+
+
+def on_this_computer(project: Path, since: str) -> dict:
+    """The owner's messages of this project's channels in the conversations kept on this computer."""
+    import hook
+    chans = tuple("cmsg_" + c[5:] for c, r in (config().get("channels") or {}).items() if r == str(project))
+    after, found = datetime.fromisoformat(since.replace("Z", "+00:00")).timestamp() if since else 0, {}
+    for f in (Path.home() / ".claude" / "projects").glob("*/*.jsonl") if chans else []:
+        if f.stat().st_mtime < after:
+            continue
+        for _, said in hook.from_the_conversation({"transcript_path": str(f)}):
+            for text, source, key in hook.sort_out({}, said, since):
+                if source == "typed" and str(key).startswith(chans):
+                    found.setdefault(key, ("", text))
+    return found
+
+
+def compare_batches(argv: list, project: Path) -> list:
+    """The `compare` commands to run: the files are read here, where they are, and their messages go in portions a command line can hold."""
+    files, rest, i = [], [], 1
+    while i < len(argv):
+        if argv[i].startswith("-"):
+            rest += argv[i:i + 2] if "=" not in argv[i] else [argv[i]]
+            i += 2 if "=" not in argv[i] else 1
+        else:
+            files.append(argv[i])
+            i += 1
+    if files:
+        rows = [[k, *v] for k, v in owners_messages([Path(f).read_text(encoding="utf-8", errors="replace") for f in files]).items()]
+        rest += ["--from-chat"]
+    else:
+        db = store(project) / ".watchpost" / "db.sqlite"
+        since = ""
+        if db.exists():
+            with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=5)) as c:
+                since = rules.meta(c, "rules_since") or ""
+        rows = [[k, *v] for k, v in on_this_computer(project, since).items()]
+    out, part, size = [], [], 0
+    for r in rows:
+        n = len(json.dumps(r).encode())
+        if part and size + n > 60_000:
+            out.append(part)
+            part, size = [], 0
+        part.append(r)
+        size += n
+    return [["compare", "--messages", json.dumps(x), *rest] for x in [*out, part]]
+
+
+def cmd_compare(args, root: Path) -> int:
+    """What the owner wrote, against what is recorded. A message that is missing is added now, and the agent that compared answers for it."""
+    rows = json.loads(args.messages or "[]")
+    with plan_db.open_db(root) as conn:
+        need_rules(conn)
+        since = rules.meta(conn, "rules_since") or ""
+        mine = tuple("cmsg_" + c[5:] for c, r in (config().get("channels") or {}).items() if store(Path(r)) == root)
+        seen, missing = 0, []
+        with conn:
+            for mid, at, text in rows:
+                if (mine and not str(mid).startswith(mine)) or (at and at[:19] < since[:19]):
+                    continue
+                seen += 1
+                had = conn.execute("select source from requests where text_hash = ?", (hashlib.sha256(str(mid).encode()).hexdigest(),)).fetchone()
+                if had and had[0] != "unseen":
+                    continue
+                r = rules.record_request(conn, str(text), args.by or "", "reported", str(mid))
+                if r:
+                    rules.event(conn, r["id"], "report", None, r["state"], args.by, f"missing until the chat was compared: {mid}")
+                    missing.append({"id": r["id"], "at": at, "text": plan_db.one_line(r["text"], 200)})
+            if args.from_chat and seen:
+                rules.set_meta(conn, "compared_at", rules.now_iso())
+        plan_db.render_markdown(conn, root)
+    return say({"ok": True, "owner_messages_read": seen, "were_recorded": seen - len(missing), "were_missing": missing,
+                **({"next": "settle each of these like any other message"} if missing else {}),
+                **({} if seen else {"warning": "no message of the owner was found in what was given, so nothing was compared"})})
 
 
 def cmd_settle(args, root: Path) -> int:
@@ -455,7 +566,7 @@ def cmd_settle(args, root: Path) -> int:
                 if not rules.says_something(done):
                     raise Refused(f"refused: write the task as \"title :: how we know it is done\"; \"{title.strip()}\" has no done line")
                 ids.append(create_task(conn, title, args.by, f"from {r['id']}", done_when=done.strip(), priority=args.priority))
-            out = rules.settle_request(conn, r["id"], args.by, ids, args.answered, args.nothing, args.covers, "; ".join(lines))
+            out = rules.settle_request(conn, r["id"], args.by, ids, args.answered, args.nothing, args.covers, "; ".join(lines), args.because)
         plan_db.render_markdown(conn, root)
     return say({"ok": True, **out})
 
@@ -508,6 +619,9 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
     old = rules.stalled_or_old(conn)
     if old:
         out.append("Not touched for over a week: " + ", ".join(f"{o['id']} {line(o['title'], 50)}" for o in old))
+    since = rules.meta(conn, "compared_at") or rules.meta(conn, "rules_since") or ""
+    if rules.meta(conn, "compare_asked_at") and conn.execute("select ? < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 days')", (since,)).fetchone()[0]:
+        out.append(f"The owner's messages were not compared with the project's chat since {since[:10]}, so one that never reached this list would not show here (`compare`).")
     return out or ["Nothing is open."]
 
 
@@ -698,6 +812,13 @@ def add_commands(sub) -> None:
     by(p)
     p.set_defaults(fn=cmd_report)
 
+    p = sub.add_parser("compare", help="Compare what the owner wrote in the project's chat with what is recorded here, and add what is missing")
+    p.add_argument("file", nargs="*", help="what the chat tools returned, saved as it is; without a file, the conversations on this computer are read")
+    p.add_argument("--messages", help=argparse.SUPPRESS)
+    p.add_argument("--from-chat", action="store_true", help=argparse.SUPPRESS)
+    by(p, required=False)
+    p.set_defaults(fn=cmd_compare)
+
     import door
     import shared
     door.add_command(sub)
@@ -710,6 +831,7 @@ def add_commands(sub) -> None:
     p.add_argument("--answered", help="what you answered")
     p.add_argument("--nothing", help="why there is nothing to do")
     p.add_argument("--covers", help="how several listed things were grouped")
+    p.add_argument("--because", help="when it was refused and is right: how the task does what the message asks, or why nothing is left to do")
     p.add_argument("--priority", default="P2", choices=("P0", "P1", "P2", "P3"))
     by(p)
     p.set_defaults(fn=cmd_settle)
