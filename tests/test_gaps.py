@@ -229,6 +229,13 @@ class Second(Case):
         self.mp("settle", "R-001", "--by", B, "--task", "Write to the neighbour about the noisy fence :: the letter was sent")
         self.assertEqual(self.hook("Stop", me=B), {})
 
+    def test_links_alone_stop_a_conversation_once(self):
+        self.wrong_link()
+        self.hook("UserPromptSubmit", me=B, prompt="good morning to all of you here")
+        self.mp("settle", "R-002", "--by", B, "--answered", "it was a greeting, I answered it")
+        self.assertIn("R-001 to T-001", self.hook("Stop", me=B)["reason"])
+        self.assertIsNone(self.hook("Stop", me=B).get("decision"))
+
     def test_a_right_link_is_confirmed_once_and_not_asked_again(self):
         self.wrong_link()
         self.hook("UserPromptSubmit", me=B, prompt="good morning to all of you here")
