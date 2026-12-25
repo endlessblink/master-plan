@@ -272,7 +272,7 @@ def changed(conn, r, text: str, session: str, key: str, quoted: bool = False, so
     said = [x[0][len(head):] for x in conn.execute("select text from requests where substr(text, 1, ?) = ? order by rowid", (len(head), head))]
     old, new = flat(said[-1] if said else r["text"]), flat(text)
     if said and old == new and source == "typed":  # an agent had brought this change; now the message itself is here
-        conn.execute("update requests set source = 'typed' where source = 'reported' and text = ?", (head + said[-1],))
+        conn.execute("update requests set source = 'typed', text = ? where source = 'reported' and text = ?", (head + text, head + said[-1]))  # its words, not the copy's
     if not new or old == new or r["source"] not in ("typed", "reported"):
         return None
     if r["source"] == "reported" and r["state"] == "new" and not said:  # nobody acted on the agent's copy yet: the right words take its place
@@ -818,6 +818,7 @@ def sentence_around(text: str, quote: str) -> str | None:
 def exact_words(r: dict, quote: str | None, what: str, never, more: str = "") -> str:
     """The agent copies the owner's whole sentence. Refused here is only what needs no understanding: words that do not stand there, half a
     sentence, somebody else's words, a question, and a plain no."""
+    r = {**dict(r), "text": re.sub(r"<pasted_content\b[^<>]*>.*?</pasted_content\b[^<>]*>", " ", r["text"], flags=re.S)}  # pasted from somewhere else
     wrote = " ".join(r["text"].split())[:400]
     if not (quote or "").strip():
         if len([x for x in re.split(r"[.!?…\n]+", r["text"]) if x.strip()]) < 2 and (never(r["text"]) or asks(r["text"])):

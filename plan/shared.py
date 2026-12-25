@@ -940,10 +940,12 @@ def cmd_conflict(args, root: Path) -> int:
 def cmd_take_message(args, root: Path) -> int:
     import plan_db
     import rules
+    if not os.environ.get("MASTER_PLAN_OP"):  # only the program that brings what another computer kept calls this
+        raise rules.Refused("refused: this is for the program itself. To write down a message you found, use `report`")
     p = json.loads(sys.stdin.read())
     with plan_db.open_db(root) as conn:
         with conn:
-            r = rules.record_request(conn, str(p["text"]), os.environ.get("MASTER_PLAN_BY", ""), "hand-edit" if p.get("source") == "hand-edit" else str(p.get("source") or "typed"), p.get("key"), quoted=bool(p.get("quoted")))
+            r = rules.record_request(conn, str(p["text"]), os.environ.get("MASTER_PLAN_BY", ""), str(p.get("source") or "reported"), p.get("key"), quoted=bool(p.get("quoted")))
         plan_db.render_markdown(conn, root)
     print(json.dumps({"ok": True, "id": r["id"] if r else None}))
     return 0

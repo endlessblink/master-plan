@@ -28,36 +28,65 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 AUTOMATED_START = re.compile(
     r"\s*(?:A message from this project.s coordinator session\b[^<]{0,600})?(<(wake|coordinator-relay|relay|project_claude_message|side-sessions-event|ci-monitor-event|task-notification|system-reminder|"
-    r"local-command\w*|command-name|command-message|bash-input|bash-stdout|environment_context|user_instructions)\b"
+    r"local-command\w*|command-name|command-message|bash-input|bash-stdout|environment_context|user_instructions|artifact-content-authored-by-others)\b"
     r"|\[Request interrupted|This session is being continued from a previous conversation|Caveat: The messages below)", re.I)
-BETWEEN_AGENTS = re.compile(r"\s*<(cross-session-message|teammate-message)\b", re.I)  # whatever it quotes, the owner did not send it
+BETWEEN_AGENTS = re.compile(r"\s*<(cross-session-message|teammate-message|agent-message)\b", re.I)  # whatever it quotes, the owner did not send it
 UPLOADS = re.compile(r"(?:\s*@\"[^\"\n]+\")*\s*")
 CHANNEL = re.compile(r"<project\b[^<>]*(?<![\w-])id=\"(chan_\w+)\"")
 THREAD = re.compile(r"\s*<project_claude_message\b[^>]*(?<![\w-])thread_id=\"cmsg_(\w+)\"")
 OPENED = re.compile(r"\s*<wake\b[^>]*>.*?<thread\b[^>]*(?<![\w-])ts=\"(cmsg_\w+)\"[^>]*?(?:/>|>\s*</thread>)", re.S)
-REMINDERS = re.compile(r"\A(?:\s*<system-reminder>.*?</system-reminder>)+\s*", re.S)
+REMINDERS = re.compile(r"\A(?:\s*(?:<system-reminder>.*?</system-reminder>|<artifact-view-context\b[^<>]*>.*?</artifact-view-context>))+\s*", re.S)  # what the program puts before the words
 NO_WORDS = "(a message without words, such as a picture or a file: look at it in the conversation)"
 OWN_COMMAND = re.compile(r"\s*/master-plan:[a-z-]+\s*\Z")  # nothing was asked beyond running it
-OWNER_TAG = re.compile(r"<(message|cited)\b([^<>]*)>")
+ANY_TAG = re.compile(r"<(/?)([a-zA-Z][\w-]*)\b([^<>]*)>")
+LEAD = re.compile(r"\s*A message from this project.s coordinator session\b[^<]{0,600}", re.I)
+HOLDS = {"": ("wake", "coordinator-relay", "project_claude_message", "relay"), "wake": ("project",), "project": ("thread",), "coordinator-relay": ("relay",), "project_claude_message": ("relay",)}  # the program's own envelopes
 OWNERS = re.compile(r"from=\"human\"|author=\"user\"")
 MOVED_AWAY = "MASTER_PLAN_LOCAL"  # this program began when the project's list was only on this computer (shared.on_open)
 TOLD = {"on": None, "said": False}  # is the project on, and was the conversation told anything
 
 
-def owner_inside(text: str) -> list:
-    """[(tag, attributes, body)] of the owner's messages in an envelope. Time grows with the length only, also when nothing is closed."""
-    out, at, ends = [], 0, {}
-    while m := OWNER_TAG.search(text, at):
+def people_inside(text: str) -> list:
+    """[(tag, attributes, body)] of what people wrote, by its place in the envelope and never by a tag alone.
+
+    A comment on a pull request, a page, an agent's report or a note can hold the same tags as text. So only these places count, from the
+    outside in: a message directly in wake > project (> thread), and a quoted one directly in a relay. Whatever stands inside anything
+    else is skipped with it. Time grows with the length only, also when nothing is closed."""
+    out, at, inside, ends = [], 0, [], {}
+    bare = REMINDERS.sub("", text)
+    text = bare[len(UPLOADS.match(bare).group(0)):]
+    if m := LEAD.match(text):
         at = m.end()
-        if not OWNERS.search(m[2]):
+    while m := ANY_TAG.search(text, at):
+        if not inside and text[at:m.start()].strip():  # words between envelopes: the rest is not the program's
+            break
+        at, name, attrs = m.end(), m[2], m[3]
+        if m[1]:
+            if not inside or inside.pop() != name:
+                break
             continue
-        if ends.get(m[1], 0) != -1:
-            ends[m[1]] = text.find(f"</{m[1]}>", at)
-        if ends[m[1]] == -1:
+        if attrs.endswith("/"):
             continue
-        out.append((m[1], m[2], text[at:ends[m[1]]]))
-        at = ends[m[1]]
+        if name in HOLDS.get(inside[-1] if inside else "", ()):
+            inside.append(name)
+            continue
+        if ends.get(name, 0) != -1:
+            ends[name] = text.find(f"</{name}>", at)
+        if ends[name] == -1:
+            break
+        if name == "message" and "project" in inside and OWNERS.search(attrs) or name == "cited" and inside[-1:] == ["relay"] and OWNERS.search(attrs):
+            out.append((name, attrs, text[at:ends[name]]))
+        at = ends[name] + len(name) + 3
     return out
+
+
+def is_owner(attrs: str) -> bool:
+    """In a project with more people, theirs are marked `peer`: worth keeping, but never the owner's yes."""
+    return attr(attrs, "trust") in ("", "principal")
+
+
+def owner_inside(text: str) -> list:
+    return [x for x in people_inside(text) if is_owner(x[1])]
 
 
 def only_quotes(p: dict) -> bool:
@@ -155,14 +184,14 @@ def sort_out(p: dict, text: str, since: str = "") -> list:
     files = UPLOADS.match(text).group(0)
     if AUTOMATED_START.match(text[len(files):]):
         found, old = [], False
-        for _, attrs, body in owner_inside(text):
+        for _, attrs, body in people_inside(text):
             at = attr(attrs, "sent-at", "at")
             if since and at and at[:19] < since[:19]:
                 old = True
             else:
                 body = body if body.strip() or files.strip() else NO_WORDS
                 body = html.unescape(body.strip()) + (f"\n{files.strip()}" if files.strip() else "")
-                found.append((body, "typed", attr(attrs, "id") or body))
+                found.append((body, "typed" if is_owner(attrs) else "reported", attr(attrs, "id") or body))
         return found or ([] if old else [(text, "automated", None)])
     if os.environ.get("MASTER_PLAN_URL") or os.environ.get("MASTER_PLAN_ONLY_CHANNELS") or OWN_COMMAND.match(text):
         return [(text, "automated", None)]
