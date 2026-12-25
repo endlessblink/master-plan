@@ -22,6 +22,8 @@ message gave you, `python3 "<plugin folder>/plan/mp.py"`).
 3. `master-plan task "title" --done-when "how we know it is done" --priority P2 --request R-012`
    - `--request` is the owner's message it came from (the hook told you its number). For several things in one message use
      one `master-plan settle R-012 --task "title :: done line" --task "..."`, so none is left out.
+   - It is refused when the task shares no word with the message. Read both again; if it is right (another language, for example), add
+     `--because "how this task does what they asked"`.
    - Also: `--parent T-004` (a part of a bigger task), `--after T-003` (must wait for it), `--due 2027-01-31`, `--details "..."`.
 4. Tell the owner the task number and title in one line.
 

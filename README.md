@@ -15,13 +15,20 @@ Agents say "I'll remember" and then forget. From version 3 the plan does the rem
 - **Every message you type is recorded, word for word**, before the agent sees it. The agent has to say what became of it: a task, an answer, or nothing to do and why. Messages from scripts and other agents are kept apart, so they do not flood the list.
 - **Every conversation opens with what is open**: messages nobody settled, tasks waiting for you, work that stalled, due dates.
 - **The agent is stopped before it finishes** with one of your messages unsettled, or with a task in hand and no word on where it stands. At most twice, so it never gets stuck; what is left is shown to the next conversation.
+- **A message is tied to the right thing.** A task that shares no word with it is refused until the agent says why it fits, a task that was closed earlier cannot carry it, and "someone is still on it" does not settle it. When two tools wrote the same work as two tasks, the agent is asked about it once.
+- **What never reached the list is looked for.** `compare` holds what you wrote in the project's chat against what is recorded and adds what is missing. Once a day a conversation is asked to do it, and `today` says so when it was not done.
 - **Nothing closes without proof**: what was checked, what came out, and which commit. A change you can see waits until you write that it works.
 - **Changing what is asked cancels the old proof.** A task with an open part stays open. What you asked for is dropped only by you.
 - **One agent per task**, with a time limit, so a task held by an agent that vanished is free again.
 - **`MASTER_PLAN.md` is written for you to read.** If you do change it by hand, your lines are kept and shown to the agent, not overwritten.
 - **Your tasks stay on your computer.** They are kept out of git and copied outside the project after every change, with a checked copy a day for 14 days. If the folder is cleaned, they come back by themselves.
 
-What it cannot promise: the agent still decides how to split a message into tasks. Your words stay next to the task, so you can see when something is missing.
+What it cannot promise:
+
+- The agent still decides how to split a message into tasks, and a wrong link that happens to share a word is not caught. Your words stay next to the task, so you can see when something is missing.
+- A hook sees only what the program shows it. A message in a conversation without the hook, or in a cloud computer that closed before the connection came back, is found by `compare`, not at once.
+- An agent stopped twice may still finish. What it left open is shown to the next conversation, first in line.
+- Codex in the cloud runs no hooks and has no project chat to compare with. What you write there is not recorded unless an agent brings it in.
 
 ### Turn it on
 
@@ -62,6 +69,8 @@ claude.ai account. With an address and a key, the same plugin there works on the
 
 A cloud thread's first message can arrive before the plugin does, so no event tells of it. The hook therefore also reads the
 conversation's own file, at every message and before the agent finishes, and stores what is missing (each message once, by its id).
+Where there is no such file, the thread knows only the id of the message that opened it. That is kept as missing, and the agent cannot
+finish until it copied the words in with `report`. So a thread's opening is recorded also when the main chat is not connected.
 
 One message can reach both the main chat and the thread that was opened for it. It is stored once, but each of the two has to say what
 became of it, and sees what the other wrote. Settling it in one place does not hide it from the other.
@@ -80,13 +89,14 @@ A real claude.ai cloud thread has not been tried yet; the tests use the real com
 | --- | --- |
 | `today` | what is open, most urgent first |
 | `requests`, `settle R-012` | your messages, and what became of each |
+| `report`, `compare` | bring in a message from the chat; find the ones that were never recorded |
 | `task`, `edit`, `drop` | add, change or give up a task |
 | `next`, `claim`, `touch`, `release`, `handoff` | take a task, say where it stands, give it back |
 | `done`, `approve` | close with proof; you said it works |
 | `backup`, `restore`, `doctor` | copy now, put a copy back, check that everything runs |
 | `rule` | show the rules, or switch one off with your own message |
 
-`MASTER_PLAN=off` in the environment switches the hooks off for one session. Windows: the engine is written for it, but it has not been tested there yet.
+`MASTER_PLAN=off` in the environment switches the hooks off for one session. The tests run on Linux, Windows and macOS.
 
 ---
 
@@ -241,6 +251,12 @@ master-plan-board on
 - **Automatic stale expiry** — claims with no sign of life for 30 minutes expire automatically and can be explicitly taken over (`claim --take-over`).
 - **Fail-open** — an unreadable board, missing hook, 2-second timeout, or `MASTER_PLAN_GATE=off` lets commands through with one visible notice.
 - **No files added to your repo** — all boards and recovery snapshots live in `~/.local/share/master-plan/` (overridable via `MASTER_PLAN_HOME`).
+
+---
+
+## Taking Tasks with Watchpost
+
+Several agents can work on this repo at once. To pick up a task, run `wp-task next --project <this repo>`; it claims one free task and prints the branch, worktree and PR line to use. Renew with `wp-task touch`, and give it back with `wp-task release` if you stop early. See the full claiming rules in this repo's [`CLAUDE.md`](CLAUDE.md).
 
 ---
 
