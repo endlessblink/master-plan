@@ -484,7 +484,7 @@ def on_this_computer(project: Path, since: str) -> dict:
 
 
 def compare_batches(argv: list, project: Path) -> list:
-    """The `compare` commands to run: the files are read here, where they are, and their messages go in portions a command line can hold."""
+    """The `compare` commands to run: the files are read here, where they are, and their messages go in portions a command line can hold (32,000 characters on Windows)."""
     files, rest, i = [], [], 1
     while i < len(argv):
         if argv[i].startswith("-"):
@@ -505,13 +505,13 @@ def compare_batches(argv: list, project: Path) -> list:
         rows = [[k, *v] for k, v in on_this_computer(project, since).items()]
     out, part, size = [], [], 0
     for r in rows:
-        n = len(json.dumps(r).encode())
-        if part and size + n > 60_000:
+        n = len(json.dumps(r, ensure_ascii=False))
+        if part and size + n > 20_000:
             out.append(part)
             part, size = [], 0
         part.append(r)
         size += n
-    return [["compare", "--messages", json.dumps(x), *rest] for x in [*out, part]]
+    return [["compare", "--messages", json.dumps(x, ensure_ascii=False), *rest] for x in [*out, part]]
 
 
 def cmd_compare(args, root: Path) -> int:

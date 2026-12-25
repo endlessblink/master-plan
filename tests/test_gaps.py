@@ -255,6 +255,12 @@ class Chat(test_plan.Elsewhere):
         self.assertIn("nothing was compared", self.mp("compare", self.chat_file(name="none.json"), **far)["warning"])
         self.no("compare", str(self.tmp / "no-such-file"), says="refused", **far)
 
+    def test_the_comparison_brings_the_words_of_an_opening_that_was_missing(self):
+        self.there("UserPromptSubmit", prompt=self.opened("cmsg_AAAAm1"))
+        r = self.mp("compare", self.chat_file(("cmsg_AAAAm1", "2099-01-01T00:00:00Z", "user", "buy a paint brush")), env=self.far, cwd=self.away)
+        self.assertEqual([m["id"] for m in r["were_missing"]], ["R-001"])
+        self.assertEqual(self.db("select text, source from requests where id = 'R-001'"), [("buy a paint brush", "reported")])
+
     def test_a_long_chat_goes_in_portions(self):
         self.there("UserPromptSubmit", prompt=wake("one", "cmsg_AAAAm1"))
         rows = [(f"cmsg_AAAAx{i}", "2099-01-01T00:00:00Z", "user", f"thing {i} " + "ארוך " * 300) for i in range(60)]
