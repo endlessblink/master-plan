@@ -97,6 +97,18 @@ class Off(tp.Case):
         self.ready_task()
         for i in range(3): self.off("turn off master plan in project"); self.mp("start")
         self.assertEqual(self.db("select count(*) from tasks"),[(1,)])
+class Folder(tp.Case):
+    def test_a_folder_with_a_hebrew_name(self):
+        here = self.tmp / "הפרויקט של אבא 📁" / "sub"
+        here.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(here.parent)], env=self.env, check=True)
+        self.mp("start", cwd=here)
+        self.hook("UserPromptSubmit", prompt="תצבע את הגדר", cwd=here)
+        self.assertEqual(dbq(here.parent, "select text from requests"), [("תצבע את הגדר",)])
+        self.assertIn("תצבע את הגדר", (here.parent / "MASTER_PLAN.md").read_text(encoding="utf-8"))
+        self.assertEqual(self.run_mp("doctor", cwd=here).returncode, 0)
+
+
 class Chan(tp.Elsewhere):
     def test_m1_off_then_on_the_cloud_is_back_or_told(self):
         self.there("UserPromptSubmit",prompt=wake("turn off master plan in project",mid="cmsg_AAAAo1")); r=self.mp("off","--by",A,"--request","R-001","--why","asked by the owner"); s=self.mp("start"); o=self.there("UserPromptSubmit",prompt=wake("please paint the fence blue",mid="cmsg_AAAAo2")); self.assertTrue(self.db("select 1 from requests where text like '%fence%'"),(r,s,o)); self.assertEqual(s["channels"],[CHAN])
@@ -129,6 +141,21 @@ class Join(test_found2.Moving):
             r=self.run_mp("join","--name","shop",*self.at,cwd=lap,env=e); self.hook("UserPromptSubmit",me=B,prompt=f"from laptop {i} please",cwd=lap,env=e); self.run_mp("sync",cwd=lap,env=e)
             if not self.there("select 1 from requests where text=?",f"from laptop {i} please") or r.returncode and "already" not in r.stderr: bad.append((i,r.stderr[-200:]))
         self.assertEqual(bad,[])
+    def test_j6_a_first_start_that_was_killed_early_is_simply_done_again(self):
+        for i, sql in enumerate((None, "pragma journal_mode=wal", "create table meta(x)")):
+            for how in ("join", "start"):
+                with self.subTest(sql=sql, how=how):
+                    lap, e = self.tmp / f"k{how}{i}", {"MASTER_PLAN_HOME": str(self.tmp / f"kh{how}{i}")}
+                    shutil.copytree(self.root / ".git", lap / ".git")
+                    (lap / ".watchpost").mkdir()
+                    c = sqlite3.connect(lap / ".watchpost" / "db.sqlite")
+                    c.execute(sql) if sql else (lap / ".watchpost" / "db.sqlite").touch()
+                    c.commit(), c.close()
+                    r = self.run_mp(*(("join", "--name", "shop", *self.at) if how == "join" else ("start",)), cwd=lap, env=e)
+                    self.assertEqual(r.returncode, 0, r.stderr[-300:])
+                    self.hook("UserPromptSubmit", me=B, prompt=f"message {i} from here", cwd=lap, env=e)
+                    self.assertEqual(dbq(lap, "select count(*) from requests where text = ?", f"message {i} from here"), [(1,)])
+
     def test_j5_killed_in_the_middle_of_a_write(self):
         d=self.lap/".watchpost"/"db.sqlite"; self.mp("start",cwd=self.lap,env=self.e2); self.say2("turn off master plan in laptop"); self.mp("off","--by",B,"--request","R-001","--why","asked by the owner",cwd=self.lap,env=self.e2)
         subprocess.run([sys.executable,"-c",f"import sqlite3,os;c=sqlite3.connect({str(d)!r});c.execute('pragma journal_mode=delete');c.execute('pragma cache_size=2');c.execute('create table t(x)');c.commit();c.execute('begin');c.executemany('insert into t values(?)',[('x'*3000,)]*300);os._exit(1)"])

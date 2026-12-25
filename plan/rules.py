@@ -473,6 +473,12 @@ def settle_request(conn, rid: str, by: str, task_ids: list[str], answered: str |
         state = r["state"] if state == "nothing" else state
     conn.execute("update requests set state = ?, note = ?, closed_at = ? where id = ?", (state, note, now_iso(), r["id"]))
     event(conn, r["id"], "request", r["state"], state, by, note or ", ".join(sorted(linked)))
+    if state in ("nothing", "answered") and r["state"] == "new" and r["source"] == "typed" and wants_something(r["text"]):
+        text = f"{r['id']} was put away without a task: \"{' '.join(r['text'].split())[:160]}\" ({' '.join((note or '').split())[:160]})"
+        if state == "nothing":
+            doubt(conn, r["id"], by, text)
+        else:
+            event(conn, r["id"], "aside", None, None, by, text)
     return {"id": r["id"], "state": state, "tasks": sorted(linked)}
 
 
@@ -693,7 +699,7 @@ def check_drop(conn, tid: str, why: str, request_id: str | None, duplicate_of: s
             raise Refused(f"refused: {r['id']} is the message that asked for {tid}, so it cannot be the one that drops it")
         d = details(conn, tid)
         about = subject(" ".join([conn.execute("select title from tasks where id = ?", (tid,)).fetchone()[0], d["done_when"], d["details"]]))
-        said = exact_words(r, quote, f"drop {tid}", NOT_DROP)
+        said = exact_words(r, quote, f"drop {tid}", says_keep)
         one_for_one(conn, r, tid, said, about)
         doubt(conn, tid, by, f"{tid} was dropped on the owner's words \"{said[:160]}\" in {r['id']}")
 
@@ -716,9 +722,38 @@ def owner_words(conn, request_id: str | None, after: str | None, what: str) -> d
 YES = set("""the a it its it's this that is all everything now here works working work approved approve ok okay great good perfect excellent nice thanks thank you
 very much so and fine well yes looks look close lgtm
 זה זו הכל הכול עכשיו לי אצלי עובד עובדת מצוין מצויין מעולה מושלם נהדר טוב יופי סבבה אחלה תודה רבה כן אוקיי אוקי נראה נראית אפשר לסגור תסגור מאשר מאשרת מאושר בדקתי""".split())
-NO = r"(?:not|never|no longer|cannot|can't|cant|\w+n't|dont|doesnt|didnt|isnt|לא|אל|אין)"
-NOT_WORKING = re.compile(rf"\b{NO}\s+(?:\w+\s+)?(?:work|working|works|approved?|עובד|עובדת|עובדים|עבד|מאשר|מאשרת|מאושר)\b", re.I)
-NOT_DROP = re.compile(rf"\b{NO}\s+(?:drop|remove|delete|cancel|skip|להוריד|למחוק|לבטל|להסיר|לוותר|תוריד|תמחק|תבטל|תסיר|תוותר)\b", re.I)
+YES_ALONE = set("""works working approved approve great good perfect excellent yes lgtm close
+עובד עובדת מצוין מצויין מעולה מושלם נהדר טוב יופי סבבה אחלה כן לסגור תסגור מאשר מאשרת מאושר""".split())  # one of these has to be there: "ok thanks" is no yes
+NO = r"(?:not|never|no longer|cannot|can't|cant|\w+n't|dont|doesnt|didnt|isnt|wont|לא|אל|אין)"
+ASKED = re.compile(r"^\W*(?:is|does|did|are|has|have you|should|will|would|do you|can (?:you|i|we)|was|why|how|האם|למה|מדוע|מתי|איך)\b", re.I)
+ONLY_NO = re.compile(r"^\W*(?:no|nope|nah|not yet|not now|wait|stop|לא|עדיין לא|עוד לא|לא עכשיו|רגע|חכה|חכי)\W*$", re.I)
+NO_TROUBLE = re.compile(rf"\b(?:{NO}|no)\s+(?:(?:any|היו|היתה|הייתה|יותר)\s+)?(?:bad|problems?|issues?|errors?|bugs?|broken|fail\w*|crash\w*|רע|רעה|בעיות|בעיה|תקלות|תקלה|שגיאות|שבור\w*|נכשל\w*|קורס\w*)\b", re.I)
+NOT_YES = re.compile(rf"^\W*(?:no|nope|nah|not|wait|hold on|stop|{NO}|רגע|חכה|חכי|עדיין לא|עוד לא|טרם)\b|\b(?:broken|fails?|failed|failing|crash\w*|not yet|but|except|שבור\w*|נכשל\w*|תקול\w*|קורס\w*|עדיין לא|עוד לא|אבל|חוץ מ\w*)\b"
+                     rf"|\b{NO}\s+(?:\w+\s+){{0,3}}(?:work|working|works|worked|approved?|done|good|ok|right|fixed|close|closed|success\w*|succeed\w*|עובד|עובדת|עובדים|עבד|עבדה|מאשר|מאשרת|מאושר|נראה|נראית|הצליח\w*|תקין|טוב|בסדר|לסגור|תסגור|מוכן|מוכנה)\b", re.I)
+NOT_DROP = re.compile(rf"\b{NO}\s+(?:\w+\s+)?(?:drop|remove|delete|cancel|skip|להוריד|למחוק|לבטל|להסיר|לוותר|תוריד|תמחק|תבטל|תסיר|תוותר)\b|\b(?:please keep|keep the|keep it|must not|אסור|תשאיר\w*|להשאיר)\b", re.I)
+NOT_SWITCH = re.compile(rf"\b{NO}\s+(?:\w+\s+)?(?:switch|turn|disable|stop|לכבות|תכבה|תכבי|לבטל|תבטל|להפסיק|תפסיק)\b|\b(?:must not|אסור)\b", re.I)
+
+
+def says_no(text: str) -> bool:
+    """A no, a "wait" or a "yes, but": never a yes to close on. "no problems" and "לא רע" are none of these."""
+    return bool(ONLY_NO.search(fold(text)) or NOT_YES.search(NO_TROUBLE.sub(" ", fold(text))))
+
+
+def says_keep(text: str) -> bool:
+    return bool(ONLY_NO.search(fold(text)) or NOT_DROP.search(fold(text)))
+
+
+def says_leave_the_rule(text: str) -> bool:
+    return bool(ONLY_NO.search(fold(text)) or NOT_SWITCH.search(fold(text)))
+
+
+def asks(text: str) -> bool:
+    return "?" in text or bool(ASKED.search(text)) or bool(re.search(r"\b(?:or not|או לא)\W*$", text, re.I))
+
+
+def wants_something(text: str) -> bool:
+    """More than a thanks and not a question: a message whose going away the owner should hear of."""
+    return not asks(text) and len([w for w in words(text) if w not in YES]) >= 3
 
 
 def fold(text: str) -> str:
@@ -729,7 +764,9 @@ def fold(text: str) -> str:
 def short_yes(text: str) -> bool:
     """The whole message is a short yes. It only saves the agent a step, and only when one task waits; the owner hears of it all the same."""
     w = words(re.sub(r"['’]", "", text))
-    return "?" not in text and not NOT_WORKING.search(fold(text)) and (text.strip().rstrip("\ufe0f🏻🏼🏽🏾🏿") == "👍" or 0 < len(w) <= 8 and all(x in YES or x in ("its", "ive") for x in w))
+    if asks(text) or says_no(text) or "very close" in " ".join(w):
+        return False
+    return text.strip().rstrip("\ufe0f🏻🏼🏽🏾🏿") == "👍" or 0 < len(w) <= 8 and all(x in YES or x in ("its", "ive") for x in w) and bool(YES_ALONE & set(w))
 
 
 def sentence_around(text: str, quote: str) -> str | None:
@@ -742,11 +779,13 @@ def sentence_around(text: str, quote: str) -> str | None:
     return text[max(c for c in cuts if c <= m.start()):min(c for c in cuts if c >= m.end())]
 
 
-def exact_words(r: dict, quote: str | None, what: str, never=None, question: bool = False, more: str = "") -> str:
+def exact_words(r: dict, quote: str | None, what: str, never, more: str = "") -> str:
     """The agent copies the owner's whole sentence. Refused here is only what needs no understanding: words that do not stand there, half a
     sentence, somebody else's words, a question, and a plain no."""
     wrote = " ".join(r["text"].split())[:400]
     if not (quote or "").strip():
+        if len([x for x in re.split(r"[.!?…\n]+", r["text"]) if x.strip()]) < 2 and (never(r["text"]) or asks(r["text"])):
+            raise Refused(f"refused: \"{wrote}\" is not a yes to {what}. {more}".rstrip())
         raise Refused(f"refused: to {what}, copy the owner's own sentence that says so: --words \"…\". The owner wrote: \"{wrote}\". Read it again: is it about exactly this? "
                       f"If you are not sure, leave it open and ask the owner. {more}".rstrip())
     around = sentence_around(r["text"], quote.strip())
@@ -756,10 +795,10 @@ def exact_words(r: dict, quote: str | None, what: str, never=None, question: boo
         raise Refused(f"refused: these words are cut out of a longer sentence, which may say something else. Copy the whole sentence: \"{' '.join(around.split())[:400]}\"")
     if around.lstrip().startswith(">"):
         raise Refused(f"refused: \"{quote[:200]}\" is a line the owner quotes from somebody else")
-    if question and "?" in around:
+    if asks(around):
         raise Refused(f"refused: \"{' '.join(around.split())[:200]}\" is a question, not a yes. Leave it open and answer the owner. {more}".rstrip())
-    if never and never.search(fold(around)):
-        raise Refused(f"refused: \"{' '.join(around.split())[:200]}\" says the opposite, and nothing overrules that. {more}".rstrip())
+    if never(around):
+        raise Refused(f"refused: \"{' '.join(around.split())[:200]}\" says no, or yes with a \"but\", and nothing overrules that. Leave it open; if you are not sure what they want, ask. {more}".rstrip())
     return " ".join(around.split())
 
 
@@ -771,18 +810,40 @@ def one_for_one(conn, r: dict, tid: str, quote: str, about: set) -> None:
         raise Refused(f"refused: {r['id']} closed {', '.join(had)} already, and this sentence does not name {tid}. Ask the owner about {tid}; if the wrong one was closed, `undo {had[0]}` first.")
 
 
-def fixed_words(r: dict, name: str, said: tuple, what: str) -> None:
+def fixed_words(r: dict, name: str, said: tuple, what: str, by_hand_too: bool = True) -> None:
     """The whole message is one of these sentences, with the project's name in it."""
     want = [x.format(name=name) for x in said]
-    if [x for x in words(r["text"]) if x not in ("please", "בבקשה")] not in [words(x) for x in want]:
+    if "?" in r["text"] or [x for x in words(r["text"]) if x not in ("please", "בבקשה")] not in [words(x) for x in want]:
         raise Refused(f"refused: {what} needs the owner to write exactly this, as a message of its own: \"{want[0]}\" (or \"{want[1]}\"). {r['id']} says something else. "
-                      "If they want it, give them the sentence to send. They can also run the command themselves in a terminal.")
+                      "If they want it, give them the sentence to send." + (" They can also run the command themselves in a terminal." if by_hand_too else ""))
 
 
 def by_hand(by: str | None) -> bool:
     """A person typed the command at a terminal of this computer. An agent that only calls itself a person did not."""
     import mp
     return bool(by) and not mp.me() and by == mp.terminal_user()
+
+
+def in_force(conn, days: int = 3) -> list:
+    """What was closed, dropped, put away or switched in the last days and still stands: what was taken back since is not told again."""
+    out, seen = [], set()
+    for e in conn.execute("select id, task_id, action, agent, at, reason from plan_events where action in ('doubt', 'aside') and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?) order by id desc", (f"-{int(days)} days",)).fetchall():
+        tid, rule = e["task_id"], re.search(r"`undo (\w+)`", e["reason"] or "")
+        what = rule[1] if tid == "-" and rule else tid
+        if what in seen:
+            continue
+        seen.add(what)
+        if conn.execute("select 1 from plan_events where action = 'undo' and id > ? and (task_id = ? and task_id != '-' or reason like ?)", (e["id"], tid, f"the rule {what} is %")).fetchone():
+            continue
+        now = conn.execute("select status from tasks where id = ?" if tid.startswith("T") else "select state from requests where id = ?", (tid,)).fetchone()
+        if tid != "-" and (not now or now[0] not in (("done", "dropped") if tid.startswith("T") else ("nothing", "answered"))):
+            continue
+        out.append(e)
+    return out
+
+
+def not_told(conn, e) -> bool:
+    return not conn.execute("select 1 from gate_blocks where what = ?", (f"told:{e['id']}",)).fetchone()
 
 
 def doubt(conn, tid: str, by: str, what: str) -> None:

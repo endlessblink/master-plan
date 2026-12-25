@@ -1,4 +1,5 @@
 """Two computers and one server, each with a home of its own, and a line between them that really breaks."""
+import contextlib
 import json
 import os
 import re
@@ -86,14 +87,28 @@ class Shared(Case):
 
     def open_door(self):
         self.door = subprocess.Popen([sys.executable, str(PLAN / "mp.py"), "door", "--port", str(self.port)], cwd=self.tmp, env={**self.env, **self.server},
-                                     stderr=subprocess.PIPE, text=True, start_new_session=True)
+                                     stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", start_new_session=True)
+        self.listen()
+
+    heard: list = []  # what the server said about its own troubles
+
+    def listen(self):
+        """Read on: a pipe nobody reads is full after 4 KB on Windows, and then the server stands still."""
         self.assertIn("door open", self.door.stderr.readline())
+        self.heard = heard = []
+
+        def read(pipe):
+            with contextlib.suppress(ValueError, OSError), pipe:
+                for line in pipe:
+                    heard.append(line.strip())
+        self.reader = threading.Thread(target=read, args=(self.door.stderr,), daemon=True)
+        self.reader.start()
 
     def shut(self):
         if self.door.poll() is None:
             os.killpg(self.door.pid, signal.SIGKILL) if os.name != "nt" else self.door.kill()
         self.door.wait()
-        self.door.stderr.close()
+        self.reader.join(5)
 
     def there(self, q, *a):
         """Straight from the server's database."""
@@ -227,7 +242,7 @@ class Shared(Case):
         self.door = subprocess.Popen([sys.executable, "-c", "import sys, time; sys.path.insert(0, sys.argv.pop(1)); import shared, mp; real = shared.apply\n"
                                       "shared.WORK = 1\ndef slow(*a):\n    time.sleep(.5)\n    return real(*a)\nshared.apply = slow; sys.exit(mp.main())", str(PLAN), "door", "--port", str(self.port)],
                                      cwd=self.tmp, env={**self.env, **self.server}, stderr=subprocess.PIPE, text=True, start_new_session=True)
-        self.assertIn("door open", self.door.stderr.readline())
+        self.listen()
         self.cut()
         for i in range(16):
             self.mp("task", f"Thing {i}", "--done-when", f"thing {i} is seen", "--by", A)

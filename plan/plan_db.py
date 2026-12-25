@@ -131,13 +131,13 @@ def resolve_root(cwd: str | None = None) -> Path:
         common = subprocess.check_output(
             ["git", "-C", str(start), "rev-parse", "--path-format=absolute", "--git-common-dir"],
             stderr=subprocess.DEVNULL,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
         ).strip()
         if common:
             p = Path(common)
             if p.name == ".git":
                 return p.parent
-            top = subprocess.run(["git", "-C", str(start), "rev-parse", "--path-format=absolute", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+            top = subprocess.run(["git", "-C", str(start), "rev-parse", "--path-format=absolute", "--show-toplevel"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
             return Path(top) if top else p.parent  # a submodule, or a repository whose .git is kept elsewhere
     except Exception:
         pass
@@ -498,7 +498,7 @@ def helpers_dir() -> Path:
 
 def canonical_snapshot(database: str) -> dict:
     helper = helpers_dir() / 'termfleet-plan-read'
-    out = subprocess.run(['node', str(helper), database], capture_output=True, text=True, timeout=15)
+    out = subprocess.run(['node', str(helper), database], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
     if out.returncode:
         raise ValueError(out.stderr.strip()[:400] or 'Canonical plan unavailable')
     return json.loads(out.stdout)
@@ -607,7 +607,7 @@ class Tasks:
             cmd = plan_md_cmd()
             if not cmd:
                 raise RuntimeError("markdown mode needs Watchpost's plan reader (plan-md) next to plan-db or in ~/.watchpost/bin")
-            out = subprocess.run([*cmd, "tasks", str(self.root / "MASTER_PLAN.md")], capture_output=True, text=True, timeout=60)
+            out = subprocess.run([*cmd, "tasks", str(self.root / "MASTER_PLAN.md")], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
             if out.returncode != 0:
                 raise RuntimeError(f"could not read MASTER_PLAN.md: {out.stderr.strip()[:300]}")
             self._md = {}
@@ -665,7 +665,7 @@ class Tasks:
             if not cmd:
                 return "plan-md not found"
             argv = [*cmd, "set-status", str(self.root / "MASTER_PLAN.md"), tid, board]
-        out = subprocess.run(argv, capture_output=True, text=True, timeout=60, cwd=str(self.root))
+        out = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, cwd=str(self.root))
         if out.returncode == 0 and not row:
             # The file now differs from the cache by this one status: keep the cache in step instead of reading it again.
             self._plan()
@@ -1635,7 +1635,7 @@ def cmd_hook_check(args, root: Path) -> int:
     with open_db(root) as conn:
         if not is_db_first(conn):
             return 0
-        staged = subprocess.check_output(["git", "diff", "--cached", "--name-only"], text=True).splitlines()
+        staged = subprocess.check_output(["git", "diff", "--cached", "--name-only"], text=True, encoding="utf-8", errors="replace").splitlines()
         if "MASTER_PLAN.md" in staged:
             print("plan-db guard: MASTER_PLAN.md is auto-generated from .watchpost/db.sqlite and stays outside git. Unstage it and use `plan-db`.", file=sys.stderr)
             return 1

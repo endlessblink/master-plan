@@ -124,6 +124,14 @@ def unusable(db: Path) -> str:
     return ""
 
 
+def holds_a_list(db: Path) -> bool:
+    """False for a file that a first start was killed over, before it wrote its tables."""
+    if not db.exists():
+        return False
+    with closing(reader(db, 15)) as c:
+        return bool(c.execute("select 1 from sqlite_master where name = 'tasks'").fetchone())
+
+
 def first_commit(root: Path) -> str:
     try:
         r = subprocess.run(["git", "-C", str(root), "rev-list", "--max-parents=0", "HEAD"], capture_output=True, text=True, timeout=15)
@@ -206,7 +214,7 @@ def copy(conn: sqlite3.Connection, dest: Path) -> int:
         n = count(tmp)
         if os.name != "nt":
             os.chmod(tmp, 0o600)
-        os.replace(tmp, dest)
+        put(tmp, dest)
         return n
     finally:
         tmp.unlink(missing_ok=True)

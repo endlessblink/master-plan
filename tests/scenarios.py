@@ -578,7 +578,7 @@ def many(batch):
                 bad = w.combination(*c, random.Random(" ".join(c)))
             except Exception as e:
                 bad = [f"{type(e).__name__}: {str(e)[:600]}"]
-            done.append((c, bad, time.monotonic() - began, list(w.told) if bad else []))
+            done.append((c, bad, time.monotonic() - began, [*w.told, *(("server", x, "") for x in w.heard[-12:])] if bad else []))
             if bad:  # the next one starts in a clean world
                 return
     while todo:
@@ -595,17 +595,20 @@ def many(batch):
 
 def say(results, total):
     bad = [r for r in results if r[1]]
+    for c, *_ in bad:
+        print("BROKEN", *c, sep=" | ")
     for c, why, took, told in bad:
         print(f"BROKEN {c} ({took:.0f}s)")
         for x in why:
             print(f"   {x}")
-        for place, out, err in told[-6:]:
+        for place, out, err in told[-18:]:
             print(f"   | {place}: {out[:300]!r} {err[-300:]!r}")
     print(f"{total} scenarios, {len(bad)} broken", flush=True)
     return 1 if bad else 0
 
 
 def main(argv):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     how, rest = argv[0] if argv else "pairs", argv[1:]
     if how == "one":
         c = (rest[0], rest[1], rest[2])

@@ -843,6 +843,8 @@ def apply(root: Path, replica: str, op: dict) -> dict:
                 return conflict(conn, " ".join((r.stderr or r.stdout).split())[:600] or "the server refused it")
             elif kind != "command":  # not stored: the other side keeps it and sends it again
                 conn.execute("delete from ops where id = ?", (oid,))
+                last = (r.stderr.strip() or "-").splitlines()[-1]
+                print(f"door: a message was not stored: {last.split(':')[0][:120]}", file=sys.stderr, flush=True)  # the kind of error, never the words
                 return {"id": oid, "code": 1, "out": "", "err": ""}
             return finish(conn, r.returncode, r.stdout, r.stderr)
 
@@ -1150,7 +1152,7 @@ def cmd_join(args, root: Path) -> int:
         raise Refused(f"refused: {args.name} on the server is another project than the one in this folder (their first commits differ). Nothing was changed here.")
     before, first = None, 0
     if not was_on or gone_from and not again:
-        if (old := root / ".watchpost" / "db.sqlite").exists():  # a list that was turned off here: it is kept, and nothing of it goes to the server
+        if backup.holds_a_list(old := root / ".watchpost" / "db.sqlite"):  # a list that was turned off here: it is kept, and nothing of it goes to the server
             before = old.with_name(f"db.before-join-{time.strftime('%Y%m%dT%H%M%S')}.sqlite")
             with closing(backup.reader(old, 15)) as c:
                 backup.copy(c, before)

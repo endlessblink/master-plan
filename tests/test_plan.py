@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -18,10 +19,16 @@ A, B = "claude:session-aaaa", "codex:session-bbbb"
 
 
 def gone(folder):
-    """Delete a folder for good; git's own files are read-only, which Windows takes literally."""
+    """Delete a folder for good; git's own files are read-only, which Windows takes literally, and a virus scanner may hold one for a moment."""
     def again(do, path, _):
-        os.chmod(path, 0o700)
-        do(path)
+        for wait in (0.1, 0.5, 2, 5, None):
+            try:
+                os.chmod(path, 0o700)
+                return do(path)
+            except PermissionError:
+                if wait is None:
+                    raise
+                time.sleep(wait)
     shutil.rmtree(folder, onerror=again)
 
 
@@ -225,8 +232,9 @@ class Capture(Case):
 
     def test_switches(self):
         self.no("rule", "stop_gate", "off", "--by", A, says="owner's own message")
-        self.hook("UserPromptSubmit", prompt="turn off the stopping rule")
-        self.mp("rule", "stop_gate", "off", "--by", A, "--request", "R-001", "--words", "turn off the stopping rule")
+        self.hook("UserPromptSubmit", prompt="turn off the stop check in project")
+        self.mp("rule", "stop_gate", "off", "--by", A, "--request", "R-001")
+        self.assertNotIn("decision", self.hook("Stop"))
         self.assertEqual(self.hook("Stop"), {})
         self.assertEqual(self.hook("SessionStart", env={"MASTER_PLAN": "off"}), {})
 
@@ -738,7 +746,7 @@ class Elsewhere(Case):
         self.assertEqual(self.db("select text from requests where source = 'typed'"), [("buy soil for the plants, it's late",), ("and a pot",)])
         for rid in self.db("select id from requests where source = 'typed'"):
             self.mp("settle", rid[0], "--answered", "done in the chat", env=self.far, cwd=self.away)
-        self.assertEqual(self.there("Stop", transcript_path=full), {})
+        self.assertNotIn("decision", self.there("Stop", transcript_path=full))
         self.assertEqual(self.there("UserPromptSubmit", prompt=wake("and a pot", "cmsg_AAAAm4"), transcript_path=full), {})
         self.assertEqual(self.db("select count(*) from requests where source = 'typed'"), [(2,)])
 

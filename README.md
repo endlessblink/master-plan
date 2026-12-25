@@ -19,8 +19,9 @@ Agents say "I'll remember" and then forget. From version 3 the plan does the rem
 - **What never reached the list is looked for.** `compare` holds what you wrote in the project's chat against what is recorded and adds what is missing. Once a day a conversation is asked to do it, and `today` says so when it was not done.
 - **Nothing closes without proof**: what was checked, what came out, and which commit. A change you can see waits until you write that it works.
 - **A yes is a yes to one thing.** A short yes ("it works", "נראה טוב") closes the one task that waits for you. For anything else the agent copies your whole
-  sentence; one sentence closes one task, and the rest of the message stays open. A question or a plain "does not work" never closes anything. You are told each time what was
-  closed on which words, and `undo` puts it back in one step, with your message open again. The same for dropping a task or switching a rule off.
+  sentence; one sentence closes one task, and the rest of the message stays open. A question, a no, a "wait" or a "yes, but" never closes anything. You are told each time what was
+  closed on which words, and `undo` puts it back in one step, with your message open again. The same for dropping a task or switching a rule off. A message that is put away without a task is shown to you too. Switching off the recording or the stop check
+  takes a fixed sentence.
 - **Changing what is asked cancels the old proof.** A task with an open part stays open. What you asked for is dropped only by you.
 - **One agent per task**, with a time limit, so a task held by an agent that vanished is free again.
 - **`MASTER_PLAN.md` is written for you to read.** If you do change it by hand, your lines are kept and shown to the agent, not overwritten.

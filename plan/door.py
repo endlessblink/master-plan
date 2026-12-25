@@ -27,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -319,7 +320,8 @@ class Door(BaseHTTPRequestHandler):
         except ValueError:
             self.answer(400, {"error": "json"})
         except Exception as e:  # whatever it was, the other side hears "not now" and keeps what it sent
-            print(f"door: {type(e).__name__}", file=sys.stderr, flush=True)
+            at = traceback.extract_tb(e.__traceback__)[-1]  # where, never the words of a message
+            print(f"door: {type(e).__name__} at {Path(at.filename).name}:{at.lineno}", file=sys.stderr, flush=True)
             self.answer(503, {"error": "try again"})
 
 

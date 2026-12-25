@@ -493,31 +493,56 @@ def written_twice(conn, me: str) -> tuple:
     return [m for m in mine if any(soon_after(m[2], o[2]) for o in other)], other
 
 
+SAYS_CLOSED = re.compile(r"\b(?:clos\w+|dropp\w+|approv\w+|undo|switch\w+|turned|put away|נסגר\w*|סגר\w*|סוגר\w*|אושר\w*|ירד\w*|הורד\w*|הוסר\w*|הסר\w*|כוב\w*|כיבי\w*|בוטל\w*)\b", re.I)
+
+
+def for_owner(what: str, hebrew: bool) -> str:
+    """The record of what was done on the owner's words, said to the owner."""
+    if not hebrew:
+        return what.replace("the owner's words", "your words")
+    if m := re.match(r"(T-\d+) was (closed|dropped) on the owner's words (\".*\") in R-\d+", what):
+        return f"{m[1]} {'נסגרה' if m[2] == 'closed' else 'ירדה מהרשימה'} לפי המילים שלך {m[3]}"
+    if m := re.match(r"R-\d+ was put away without a task: (\".*\") \(", what):
+        return f"ההודעה שלך {m[1]} נסגרה בלי משימה"
+    if m := re.match(r".*switched (on|off) \(`undo (\w+)`.*?words (\".*\") in R-\d+", what):
+        return f"הכלל {m[2]} {'כובה' if m[1] == 'off' else 'הופעל'} לפי המילים שלך {m[3]}"
+    return what
+
+
 def on_stop(conn, me: str, t: str, answer: str = "") -> None:
     import plan_db
     import rules
     if not me:
         return
-    mine = rules.open_requests(conn, me)
+    gate = rules.on(conn, "stop_gate")
+    mine = rules.open_requests(conn, me) if gate else []
     last = conn.execute("select max(at) from requests where session = ? and source = 'typed'", (me,)).fetchone()[0] or ""
     held = []
     mine_now = conn.execute("select l.task_id, t.title from leases l join tasks t on t.id = l.task_id where l.holder = ? and t.status = 'in_progress'", (me,)).fetchall()
-    for r in mine_now if rules.on(conn, "held_note") else []:
+    for r in mine_now if gate and rules.on(conn, "held_note") else []:
         noted = conn.execute("select 1 from plan_events where task_id = ? and action = 'note' and agent = ? and at >= ?", (r[0], me, last)).fetchone()
         if not noted:
             held.append(r)
     import shared
-    clashes = shared.open_conflicts(conn, me)
-    from_me, twice = written_twice(conn, me)
+    clashes = shared.open_conflicts(conn, me) if gate else []
+    from_me, twice = written_twice(conn, me) if gate else ([], [])
     links = conn.execute("select c.request_id, c.task_id from link_checks c join request_tasks q on q.request_id = c.request_id and q.task_id = c.task_id "
-                         "where c.session = ? and c.verdict = ''", (me,)).fetchall()
-    # What was closed or switched on the owner's words has to reach them; asked once, unless the answer names it already.
-    done_on = [x for x in conn.execute("select id, task_id, reason from plan_events where action = 'doubt' and agent = ? and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day') order by id", (me,)).fetchall()
-               if not conn.execute("select 1 from gate_blocks where session = ? and what = ?", (me, f"told:{x[0]}")).fetchone()]
+                         "where c.session = ? and c.verdict = ''", (me,)).fetchall() if gate else []
+    # What was closed, switched or put away has to reach the owner, also with the stop check off. The program shows `systemMessage` to them itself;
+    # the agent is asked once too, unless its answer says it already. What nobody told within half an hour, the next conversation tells.
+    half_an_hour = conn.execute("select strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-30 minutes')").fetchone()[0]
+    news = [e for e in reversed(rules.in_force(conn, 1)) if (e["agent"] == me or e["at"] < half_an_hour) and rules.not_told(conn, e)]
     with conn:
-        conn.executemany("insert or ignore into gate_blocks (session, what, times) values (?, ?, 1)", [(me, f"told:{x[0]}") for x in done_on])
-    done_on = [x for x in done_on if not (x[1] != "-" and x[1] in answer)]
+        conn.executemany("insert or ignore into gate_blocks (session, what, times) values (?, ?, 1)", [(me, f"told:{e['id']}") for e in news])
+    rule = lambda e: (re.search(r"`undo (\w+)`", e["reason"]) or ["", e["task_id"]])[1] if e["task_id"] == "-" else e["task_id"]
+    news = [e for e in news if not (rule(e) in answer and SAYS_CLOSED.search(answer))]
+    done_on = [e for e in news if gate and e["action"] == "doubt"]
+    hebrew = bool(re.search("[\u05d0-\u05ea]", " ".join(str(r[0]) for r in conn.execute("select text from requests where source = 'typed' order by rowid desc limit 5"))))
+    show = {"systemMessage": ("מאסטר פלן, לידיעתך: " if hebrew else "Master Plan, so you know: ") + "; ".join(for_owner(plan_db.one_line(e["reason"], 400), hebrew) for e in news[:5])
+            + (". אם זה לא נכון, אפשר לכתוב את זה והסוכן יבטל." if hebrew else ". If that is wrong, say so and the agent takes it back.")} if news else {}
     if not mine and not held and not clashes and not twice and not links and not done_on:
+        if show:
+            print(json.dumps(show, ensure_ascii=False))
         return
     what = ",".join([r["id"] for r in mine] + [h[0] for h in held] + [c["id"] for c in clashes] + [f"{x[0]}>{x[1]}" for x in links])
     with conn:
@@ -528,7 +553,6 @@ def on_stop(conn, me: str, t: str, answer: str = "") -> None:
         print(json.dumps({"systemMessage": f"Master Plan: still open, goes to the next conversation that is active: {what}"}, ensure_ascii=False))
         return
     n = len(mine) + len(held) + len(clashes) + len(links)  # the program shows this text to the owner too, so it starts with a line for them
-    hebrew = re.search("[\u05d0-\u05ea]", " ".join(str(r[0]) for r in conn.execute("select text from requests where source = 'typed' order by rowid desc limit 5")))
     if hebrew:
         lines = [f"מאסטר פלן: {'נשאר דבר אחד' if n == 1 else f'נשארו {n} דברים'} לסגור בשיחה הזאת, אז הסוכן ממשיך לרגע. אין לך מה לעשות. ההמשך כאן מיועד לסוכן." if n else "מאסטר פלן: עוד מבט אחד וסיימנו. אין לך מה לעשות. ההמשך כאן מיועד לסוכן."]
     else:
@@ -536,8 +560,8 @@ def on_stop(conn, me: str, t: str, answer: str = "") -> None:
                  + " Nothing for you to do; the rest is for the agent."]
     if done_on:
         lines.append("Done on the owner's words. If your answer did not say so, say it now in one line each, so that they can say if it is wrong:")
-        lines += [f"- {plan_db.one_line(x[2], 300)}" for x in done_on[:8]]
-        lines.append(f"If they say so: {t} undo T-… --by {me}.")
+        lines += [f"- {plan_db.one_line(e['reason'], 300)}" for e in done_on[:8]]
+        lines.append(f"If they say so: {t} undo T-… (or R-…, or the rule's name) --by {me}.")
     if mine:
         lines.append("Not settled:")
         lines += [f"- {r['id']}: {plan_db.one_line(r['text'], 300)}" + (f" (another conversation wrote: {plan_db.one_line(said, 200)})" if (said := rules.became(conn, r)) else "")
@@ -564,7 +588,7 @@ def on_stop(conn, me: str, t: str, answer: str = "") -> None:
         lines.append(f"For each pair that is the same work, keep the one that is worked on: {t} drop T-(the other) --by {me} --duplicate-of T-(the one kept) --why \"the same work\". "
                      "The owner's message moves with it. If they are different, leave them. This is asked once.")
     lines.append("Then finish, without repeating your answer.")
-    print(json.dumps({"decision": "block", "reason": "\n".join(lines)}, ensure_ascii=False))
+    print(json.dumps({"decision": "block", "reason": "\n".join(lines), **show}, ensure_ascii=False))
 
 
 EVERYDAY = {"today", "requests", "settle", "task", "edit", "link", "report", "next", "claim", "touch", "release", "handoff", "show", "list", "done"}
@@ -741,7 +765,7 @@ def on_event(p: dict, event: str, me: str, root: Path, t: str, first: bool) -> N
             context(event, start_text(conn, t, me))
         elif event == "UserPromptSubmit" and rules.on(conn, "capture"):
             on_prompt(conn, root, me, found, t, first and rules.on(conn, "session_start"), opened, bool(me) and not is_automated_run(p), bool(p.get("quoted")) or only_quotes(p))
-        elif event == "Stop" and rules.on(conn, "stop_gate") and not is_automated_run(p):
+        elif event == "Stop" and not is_automated_run(p):
             on_stop(conn, me, t, str(p.get("last_assistant_message") or ""))
 
 

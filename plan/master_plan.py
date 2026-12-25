@@ -533,7 +533,7 @@ def cmd_approve(args, root: Path) -> int:
         others = conn.execute("select count(*) from approvals where task_id != ? and asked_at <= ?", (args.id, r["at"])).fetchone()[0]
         yes = rules.short_yes(r["text"])
         said = rules.exact_words(r, args.words or (r["text"] if yes and not others else None), f"say that {args.id} works" + (f" ({others} more wait for a yes)" if others else ""),
-                                 rules.NOT_WORKING, True, f"If it does not work, `status {args.id} open --why …`. The rest of the message stays open and is settled by itself.")
+                                 rules.says_no, f"If it does not work, `status {args.id} open --why …`. The rest of the message stays open and is settled by itself.")
         rules.one_for_one(conn, r, args.id, said, about)
         rules.doubt(conn, args.id, args.by, f"{args.id} was closed on the owner's words \"{plan_db.one_line(said, 160)}\" in {r['id']}")
         more = not yes and any(w not in rules.YES and not rules.share_a_word(rules.subject(w) or {w}, about) for w in rules.words(r["text"]))
@@ -566,6 +566,16 @@ def cmd_undo(args, root: Path) -> int:
                 rules.event(conn, "-", "undo", None, None, args.by, f"the rule {args.id} is {back} again: {args.why}")
             return say({"ok": True, "rule": args.id, "is": back})
         tid = args.id.upper()
+        if tid.startswith("R"):
+            r = rules.request(conn, tid)
+            if r["state"] not in ("nothing", "answered"):
+                raise Refused(f"refused: {tid} was not put away without a task (it is {r['state']})")
+            with conn:
+                conn.execute("update requests set state = 'new', closed_at = null where id = ?", (tid,))
+                conn.execute("insert into request_also (request_id, session, at) values (?, ?, ?) on conflict(request_id, session) do update set settled_at = null", (tid, args.by, plan_db.now_iso()))
+                rules.event(conn, tid, "undo", r["state"], "new", args.by, args.why)
+            plan_db.render_markdown(conn, root)
+            return say({"ok": True, "id": tid, "status": "open", "next": f"{tid} is open again: read it once more and settle it"})
         e = conn.execute("select id, reason from plan_events where task_id = ? and action = 'doubt' order by id desc limit 1", (tid,)).fetchone()
         now = conn.execute("select status from tasks where id = ?", (tid,)).fetchone()
         move = e and conn.execute("select id, action, old_status, new_status from plan_events where task_id = ? and new_status in ('done', 'dropped') and id >= ? order by id desc limit 1", (tid, e[0])).fetchone()
@@ -579,7 +589,9 @@ def cmd_undo(args, root: Path) -> int:
             conn.execute("update tasks set status = ?, updated_at = ?, closed_at = null where id = ?", (was if waits or move["action"] != "approve" else "open", ts, tid))
             if waits:  # it waits for the owner's yes again, as before
                 conn.execute("insert or replace into approvals (task_id, receipt_id, what_to_try, asked_at, asked_by) values (?, ?, ?, ?, ?)", (tid, proof["id"], proof["visible"], proof["at"], proof["actor"]))
+            before = plan_db.last_note(conn, tid)
             rules.event(conn, tid, "undo", now[0], was, args.by, args.why)
+            rules.event(conn, tid, "note", None, None, args.by, f"It was {now[0]} and taken back: {args.why}. The owner's words then: {e[1][:300]}" + (f". Before that: {before}" if before else ""))
             if move["action"] == "approve":
                 conn.execute("delete from request_tasks where request_id = ? and task_id = ?", (rid, tid))
             if not conn.execute("select 1 from request_tasks where request_id = ?", (rid,)).fetchone():
@@ -923,9 +935,18 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
         out.append(f"Waiting for the owner to try ({len(waits)}):")
         out += [f"- {w[0]} {line(w[1], 80)}: {line(w[2], 140)}" for w in waits[:limit]]
         out += [f"- and {len(waits) - limit} more"] if len(waits) > limit else []
-    unsure = conn.execute("select substr(at, 1, 10), reason from plan_events where action = 'doubt' and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-3 days') order by id desc").fetchall()
+    off = [k for k in RULE_OFF if not rules.on(conn, k)]
+    if off:
+        out.append("Tell the owner in one line: " + " and ".join({"capture": "their messages are NOT recorded in this project", "stop_gate": "agents are not stopped when something is left open"}[k] for k in off)
+                   + f", since the rule {' and '.join(off)} is off. If they want it back: `undo {off[0]}`.")
+    stands = rules.in_force(conn)
+    news = [e for e in stands if e["action"] == "doubt" and rules.not_told(conn, e)]
+    if news:
+        out.append(f"Tell the owner, one line each: nobody told them yet that this was done on their words ({len(news)}):")
+        out += [f"- {line(e['reason'], 300)}" for e in news[:limit]]
+    unsure = [(e["at"][:10], e["reason"]) for e in stands if e not in news]
     if unsure:
-        out.append(f"Closed or switched on the owner's own words in the last days ({len(unsure)}). If the owner says one is wrong, `undo` takes it back:")
+        out.append(f"Closed, switched or put away on the owner's own words in the last days ({len(unsure)}). If the owner says one is wrong, `undo` takes it back:")
         out += [f"- {u[0]}: {line(u[1], 300)}" for u in unsure[:limit]]
     today = owners_day(conn)
     due = conn.execute("select t.id, t.title, d.due from task_details d join tasks t on t.id = d.task_id where d.due is not null and d.due <= ? "
@@ -980,13 +1001,22 @@ def cmd_today(args, root: Path) -> int:
 
 # ---------- settings, copies, health ----------
 
+RULE_OFF = {"capture": ("turn off message recording in {name}", "כבה את רישום ההודעות בפרויקט {name}"),
+            "stop_gate": ("turn off the stop check in {name}", "כבה את בדיקת הסיום בפרויקט {name}")}
+
+
 def cmd_rule(args, root: Path) -> int:
+    import shared
     with plan_db.open_db(root) as conn:
         need_rules(conn)
         if args.name:
             with conn:
                 r = rules.owner_words(conn, args.request, None, f"switching the rule {args.name} {args.state}")
-                said = rules.exact_words(r, args.words, f"switch the rule {args.name} {args.state}")
+                if args.state == "off" and args.name in RULE_OFF:  # these two guard the record itself, so no sentence is read into it
+                    said = " ".join(r["text"].split())
+                    rules.fixed_words(r, (shared.link(root) or {}).get("project") or root.name, RULE_OFF[args.name], f"switching {args.name} off", False)
+                else:
+                    said = rules.exact_words(r, args.words, f"switch the rule {args.name} {args.state}", rules.says_leave_the_rule)
                 rules.doubt(conn, "-", args.by, f"the rule \"{rules.RULES[args.name]}\" was switched {args.state} (`undo {args.name}` takes it back) on the owner's words \"{plan_db.one_line(said, 160)}\" in {r['id']}")
                 rules.set_meta(conn, f"rule.{args.name}", args.state)
                 rules.event(conn, "-", "rule", None, None, args.by, f"{args.name} {args.state} ({args.request})")

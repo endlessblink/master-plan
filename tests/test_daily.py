@@ -260,7 +260,8 @@ class ExactWords(tp.Case):
         self.assertEqual(self.hook("Stop"), {})
 
     def test_a_no_and_a_question_never_close(self):
-        for text in ("לא עובד", "it does not work", "the export doesn’t work at all", "not really working", "works?", "it works? I will check tomorrow"):
+        for text in ("לא עובד", "it does not work", "the export doesn’t work at all", "not really working", "works?", "it works? I will check tomorrow", "no", "לא", "עדיין לא", "אל תסגור", "לא עכשיו", "רגע", "כן אבל תשנה לירוק", "not yet", "don't close it", "nope, it fails", "it is broken",
+                     "it still fails", "עדיין שבור", "לא הצליח", "it doesn't seem to work", "I don't think it works", "לא נראה לי שזה עובד", "is it working", "האם זה עובד", "זה עובד או לא"):
             with self.subTest(text):
                 shutil.rmtree(self.root / ".watchpost", ignore_errors=True)
                 shutil.rmtree(self.tmp / "home", ignore_errors=True)
@@ -291,6 +292,102 @@ class ExactWords(tp.Case):
         self.assertIn("R-001", self.hook("Stop")["reason"])
         self.assertIn("press export", self.mp("today"))
 
+    def test_a_refused_no_does_not_offer_a_way_around(self):
+        self.yes("עדיין לא")
+        self.assertNotIn("--words", self.approve().stderr)
+
+    def test_a_yes_that_sounds_like_a_no(self):
+        for text in ("works great, no problems", "לא רע בכלל, עובד מצוין", "אין בעיות, הכל עובד", "no longer broken, it works"):
+            with self.subTest(text):
+                shutil.rmtree(self.root / ".watchpost", ignore_errors=True)
+                shutil.rmtree(self.tmp / "home", ignore_errors=True)
+                (self.root / "MASTER_PLAN.md").unlink(missing_ok=True)
+                self.yes(text)
+                r = self.approve("--words", text)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_thanks_alone_is_no_yes(self):
+        for text in ("ok thanks", "תודה", "very close"):
+            with self.subTest(text):
+                shutil.rmtree(self.root / ".watchpost", ignore_errors=True)
+                shutil.rmtree(self.tmp / "home", ignore_errors=True)
+                (self.root / "MASTER_PLAN.md").unlink(missing_ok=True)
+                self.yes(text)
+                self.assertIn("--words", self.approve().stderr)
+
+    def test_naming_the_task_is_not_telling_the_owner(self):
+        self.yes("עובד")
+        self.approve()
+        said = self.hook("Stop", last_assistant_message="I worked on T-001 and made the button red")
+        self.assertIn("T-001 was closed", said["reason"])
+        self.assertIn('T-001 נסגרה לפי המילים שלך "עובד"', said["systemMessage"])
+
+    def test_a_wish_that_is_put_away_is_told_and_comes_back(self):
+        self.mp("start")
+        self.hook("UserPromptSubmit", prompt="please add an export button to the page")
+        self.mp("settle", "R-001", "--by", A, "--nothing", "there is nothing to do about it")
+        said = self.hook("Stop")
+        self.assertIn("R-001 was put away without a task", said["reason"])
+        self.assertIn("please add an export button", said["systemMessage"])
+        self.assertIn("put away without a task", self.mp("today"))
+        self.mp("undo", "R-001", "--by", A)
+        self.assertEqual(self.db("select state from requests"), [("new",)])
+        self.assertNotIn("put away without a task", self.mp("today"))
+        self.assertIn("R-001", self.hook("Stop")["reason"])
+        self.mp("settle", "R-001", "--by", A, "--answered", "the button is there on the page since yesterday")
+        said = self.hook("Stop")  # an answer does not hold the agent up; the owner sees it all the same
+        self.assertNotIn("decision", said)
+        self.assertIn("please add an export button", said["systemMessage"])
+        self.assertEqual(self.hook("Stop"), {})
+        for text in ("what time is it now in Tokyo?", "thanks, great work"):
+            self.hook("UserPromptSubmit", prompt=text)
+        self.mp("settle", "R-002", "--by", A, "--answered", "it is four in the morning")
+        self.mp("settle", "R-003", "--by", A, "--nothing", "they only said thank you")
+        self.assertEqual(self.hook("Stop"), {})
+
+    def test_what_was_taken_back_is_not_told_again_and_the_reason_is(self):
+        self.yes("works")
+        self.approve()
+        self.mp("undo", "T-001", "--by", A, "--why", "they meant the other button")
+        self.assertNotIn("T-001 was closed", self.mp("today"))
+        self.mp("settle", "R-001", "--by", A, "--answered", "asked which button they mean")
+        self.assertNotIn("T-001 was closed", str(self.hook("Stop")))
+        self.assertIn("they meant the other button", str(self.mp("show", "T-001")["last_note"]))
+
+    def test_the_record_itself_is_guarded_by_a_fixed_sentence(self):
+        self.mp("start")
+        self.hook("UserPromptSubmit", prompt="make the button red")
+        for rule, say in (("capture", "turn off message recording in project"), ("stop_gate", "כבה את בדיקת הסיום בפרויקט project")):
+            self.no("rule", rule, "off", "--request", "R-001", "--by", A, "--words", "make the button red", says="exactly this")
+        self.hook("UserPromptSubmit", prompt="turn off the stop check in project")
+        self.mp("rule", "stop_gate", "off", "--request", "R-002", "--by", A)
+        self.assertIn("stop_gate", self.hook("Stop")["systemMessage"], "told also when nothing stops the agent any more")
+        self.assertIn("agents are not stopped", str(self.hook("SessionStart", me=B)))
+        self.hook("UserPromptSubmit", prompt="turn off message recording in project")
+        self.mp("rule", "capture", "off", "--request", "R-003", "--by", A)
+        self.assertIn("NOT recorded", str(self.hook("SessionStart", me=B)))
+        self.mp("undo", "capture", "--by", A)
+        self.assertNotIn("NOT recorded", str(self.hook("SessionStart", me=B)))
+
+    def test_a_question_drops_and_switches_nothing(self):
+        self.mp("start")
+        self.hook("UserPromptSubmit", prompt="please add an export button")
+        self.mp("settle", "R-001", "--by", A, "--task", "Export button :: the file downloads fine")
+        time.sleep(1.1)
+        for i, text in enumerate(("should we drop the export button?", "why did you remove the export button", "please keep the export button", "do not ever drop the export button", "אסור למחוק את הייצוא", "no"), 2):
+            self.hook("UserPromptSubmit", prompt=text)
+            self.assertNotEqual(self.run_mp("drop", "T-001", "--by", A, "--why", "the owner gave it up", "--request", f"R-{i:03d}", "--words", text).returncode, 0, text)
+        for i, text in enumerate(("don't switch off the proof rule", "should the proof rule be off?"), 8):
+            self.hook("UserPromptSubmit", prompt=text)
+            self.assertNotEqual(self.run_mp("rule", "proof", "off", "--by", A, "--request", f"R-{i:03d}", "--words", text).returncode, 0, text)
+
+    def test_undo_opens_a_message_that_was_only_a_yes(self):
+        self.yes("works")
+        self.approve()
+        self.assertNotEqual(self.db("select state from requests"), [("new",)])
+        self.mp("undo", "T-001", "--by", A)
+        self.assertEqual(self.db("select state from requests"), [("new",)])
+
     def test_dropping(self):
         self.mp("start")
         self.hook("UserPromptSubmit", prompt="please add an export button")
@@ -298,8 +395,8 @@ class ExactWords(tp.Case):
         time.sleep(1.1)
         drop = ("drop", "T-001", "--by", A, "--why", "the owner gave it up", "--request")
         self.hook("UserPromptSubmit", prompt="never remove T-001")
-        self.no(*drop, "R-002", says="--words")
-        self.no(*drop, "R-002", "--words", "never remove T-001", says="says the opposite")
+        self.no(*drop, "R-002", says="is not a yes to drop")
+        self.no(*drop, "R-002", "--words", "never remove T-001", says="says no")
         self.hook("UserPromptSubmit", prompt="Don't write this:\ndrop T-001")
         self.no(*drop, "R-003", "--words", "drop T-001", says="cut out of a longer")
         self.hook("UserPromptSubmit", prompt="> drop T-001\nthat is what he wrote to me")
@@ -321,16 +418,16 @@ class ExactWords(tp.Case):
 
     def test_off_takes_one_fixed_sentence_from_the_owner(self):
         self.mp("start")
-        for i, text in enumerate(("switch on master plan here", "please paint the garden fence blue", "don't turn off master plan in project", "turn off master plan in another"), 1):
+        for i, text in enumerate(("switch on master plan here", "please paint the garden fence blue", "don't turn off master plan in project", "turn off master plan in another", "turn off master plan in project?"), 1):
             self.hook("UserPromptSubmit", prompt=text)
             self.no("off", "--by", A, "--why", "the owner asked", "--request", f"R-{i:03d}", says="exactly this")
         self.no("off", "--by", "person:owner", "--why", "quiet please now", says="owner's own message")
         self.hook("UserPromptSubmit", prompt="כבה את מאסטר פלן בפרויקט project, בבקשה")
-        r = self.run_mp("off", "--by", A, "--why", "the owner asked", "--request", "R-005")
+        r = self.run_mp("off", "--by", A, "--why", "the owner asked", "--request", "R-006")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("Tell the owner", r.stderr)
         self.mp("start")
-        self.no("off", "--by", A, "--why", "the owner asked", "--request", "R-005", says="new message")
+        self.no("off", "--by", A, "--why", "the owner asked", "--request", "R-006", says="new message")
 
     @unittest.skipIf(os.name == "nt", "a terminal of another kind")
     def test_a_person_at_a_terminal_needs_no_message(self):
