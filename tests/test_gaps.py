@@ -1,7 +1,7 @@
 """Every way a message of the owner was found to get lost, tied to the wrong thing, doubled or closed too early. Each has a test of its own."""
 import json
-import os
 import sqlite3
+import subprocess
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -90,6 +90,23 @@ class Fits(Case):
         self.assertEqual(self.db("select state from requests where id = 'R-002'"), [("ack",)])
         self.assertEqual(self.hook("Stop"), {})
 
+    def test_a_thread_in_the_folder_of_another_project_is_recorded_in_its_own(self):
+        other = self.tmp / "other project"
+        other.mkdir()
+        subprocess.run(["git", "-C", str(other), "init", "-q"], check=True, env=self.env)
+        self.mp("start", cwd=other)
+        self.mp("setup", "--channel", CHAN, "--root", str(self.root))
+        self.mp("setup", "--channel", "chan_BBBB", "--root", str(other), cwd=other)
+        self.hook("UserPromptSubmit", prompt=wake("I like A and B", "cmsg_AAAAm1"), cwd=other)
+        opening = f'<wake reason="thread-computer-status"><project id="{CHAN}" type="project"><thread ts="cmsg_AAAAm2"></thread></project></wake>'
+        self.hook("UserPromptSubmit", me=B, prompt=opening, cwd=other)
+        self.assertEqual(self.db("select text, source from requests order by id")[0], ("I like A and B", "typed"))
+        self.assertEqual(self.db("select count(*) from requests where source = 'unseen'"), [(1,)])
+        c = sqlite3.connect(other / ".watchpost" / "db.sqlite")
+        self.assertEqual(c.execute("select count(*) from requests").fetchone(), (0,), "nothing in the list of the folder it runs in")
+        c.close()
+        self.assertEqual(self.hook("Stop", cwd=other)["decision"], "block")
+
     def other_tool(self, title, at=None):
         """Another program that writes tasks straight into the same database."""
         at = at or ago()
@@ -165,6 +182,22 @@ class Chat(test_plan.Elsewhere):
         self.assertEqual(self.db("select text, session, state from requests where source = 'typed'"), [("buy a paint brush", A, "new")])
         for me in (A, B):
             self.assertIn("buy a paint brush", self.there("Stop", me=me)["reason"])
+
+    def test_the_opening_is_not_forgotten_when_the_server_is_away(self):
+        self.shut()
+        self.there("UserPromptSubmit", prompt=self.opened("cmsg_AAAAm1"))
+        self.assertIn("cannot be reached", self.there("Stop")["reason"])
+        self.open_door(self.port)
+        self.assertEqual(self.there("Stop")["decision"], "block")
+        self.assertEqual(self.db("select count(*) from requests where source = 'unseen'"), [(1,)])
+
+    def test_a_refused_key_loses_nothing_once_it_works_again(self):
+        bad = {"MASTER_PLAN_KEY": "mp_wrong"}
+        r = self.there("UserPromptSubmit", env=bad, prompt=wake("said with a dead key", "cmsg_AAAAm1"))
+        self.assertIn("NOT in the task list", said(r))
+        self.assertIn("the key was refused", self.there("Stop", env=bad)["reason"])
+        self.assertIn("said with a dead key", self.there("Stop")["reason"])
+        self.assertEqual(self.db("select text, source from requests"), [("said with a dead key", "typed")])
 
     def test_a_thread_someone_else_opened_is_settled_with_who_did(self):
         self.there("UserPromptSubmit", prompt=self.opened("cmsg_AAAAm1"))

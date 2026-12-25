@@ -128,7 +128,7 @@ def hook(p: dict, tool: str) -> None:
         out = joined([*before, out]) if event == "UserPromptSubmit" else out
     except Unreachable as e:
         failed = str(e)
-        if owner:  # a note from another agent or a program is not worth keeping, and nobody is told it was lost
+        if owner or event == "UserPromptSubmit" and sorter.OPENED.match(text):  # a note from another agent or a program is not worth keeping, and nobody is told it was lost
             rows.append(body)
     keep(f, rows)
     keep(log, sent)
