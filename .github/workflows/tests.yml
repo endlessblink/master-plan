@@ -45,7 +45,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python tests/scenarios.py pairs 4 ${{ matrix.part }}
-      - run: python tests/scenarios.py random 1 6 10 3
+      - run: python tests/scenarios.py random 300 8 40 3
         if: matrix.part == '1/1'
   version:
     runs-on: ubuntu-24.04
