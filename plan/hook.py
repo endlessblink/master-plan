@@ -26,8 +26,9 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+OPENING = r"A message from this project.s coordinator session\b(?:[^<]|<cited author=\"(?:user|coordinator)\">(?= entries\b)){0,900}"  # it names two of its own tags
 AUTOMATED_START = re.compile(
-    r"\s*(?:A message from this project.s coordinator session\b[^<]{0,600})?(<(wake|coordinator-relay|relay|project_claude_message|side-sessions-event|ci-monitor-event|task-notification|system-reminder|"
+    r"\s*(?:" + OPENING + r")?(<(wake|coordinator-relay|relay|project_claude_message|side-sessions-event|ci-monitor-event|task-notification|system-reminder|system-note|"
     r"local-command\w*|command-name|command-message|bash-input|bash-stdout|environment_context|user_instructions|artifact-content-authored-by-others)\b"
     r"|\[Request interrupted|This session is being continued from a previous conversation|Caveat: The messages below)", re.I)
 BETWEEN_AGENTS = re.compile(r"\s*<(cross-session-message|teammate-message|agent-message)\b", re.I)  # whatever it quotes, the owner did not send it
@@ -35,11 +36,11 @@ UPLOADS = re.compile(r"(?:\s*@\"[^\"\n]+\")*\s*")
 CHANNEL = re.compile(r"<project\b[^<>]*(?<![\w-])id=\"(chan_\w+)\"")
 THREAD = re.compile(r"\s*<project_claude_message\b[^>]*(?<![\w-])thread_id=\"cmsg_(\w+)\"")
 OPENED = re.compile(r"\s*<wake\b[^>]*>.*?<thread\b[^>]*(?<![\w-])ts=\"(cmsg_\w+)\"[^>]*?(?:/>|>\s*</thread>)", re.S)
-REMINDERS = re.compile(r"\A(?:\s*(?:<system-reminder>.*?</system-reminder>|<artifact-view-context\b[^<>]*>.*?</artifact-view-context>))+\s*", re.S)  # what the program puts before the words
+REMINDERS = re.compile(r"\A(?:\s*(?:<system-reminder>.*?</system-reminder>|<system-note>.*?</system-note>|<artifact-view-context\b[^<>]*>.*?</artifact-view-context>))+\s*", re.S)  # what the program puts before the words
 NO_WORDS = "(a message without words, such as a picture or a file: look at it in the conversation)"
 OWN_COMMAND = re.compile(r"\s*/master-plan:[a-z-]+\s*\Z")  # nothing was asked beyond running it
 ANY_TAG = re.compile(r"<(/?)([a-zA-Z][\w-]*)\b([^<>]*)>")
-LEAD = re.compile(r"\s*A message from this project.s coordinator session\b[^<]{0,600}", re.I)
+LEAD = re.compile(r"\s*" + OPENING, re.I)
 HOLDS = {"": ("wake", "coordinator-relay", "project_claude_message", "relay"), "wake": ("project",), "project": ("thread",), "coordinator-relay": ("relay",), "project_claude_message": ("relay",)}  # the program's own envelopes
 OWNERS = re.compile(r"from=\"human\"|author=\"user\"")
 MOVED_AWAY = "MASTER_PLAN_LOCAL"  # this program began when the project's list was only on this computer (shared.on_open)
@@ -70,6 +71,8 @@ def people_inside(text: str) -> list:
         if name in HOLDS.get(inside[-1] if inside else "", ()):
             inside.append(name)
             continue
+        if not inside:  # another program's text comes first or in between: it may close itself and go on with an envelope of its own
+            break
         if ends.get(name, 0) != -1:
             ends[name] = text.find(f"</{name}>", at)
         if ends[name] == -1:
