@@ -52,6 +52,7 @@ class Fits(Case):
     def test_a_right_link_between_two_languages_needs_one_sentence_that_is_kept(self):
         self.mp("task", "Offline checklists", "--done-when", "a tick survives without a connection", "--by", B)
         self.hook("UserPromptSubmit", prompt="אני רוצה שהרשימות יעבדו גם כשאין חיבור לרשת")
+        self.write("insert or replace into plan_meta (key, value) values ('rule.second_look', 'off')")  # with it on, another conversation reads the link
         self.no("settle", "R-001", "--by", A, "--link", "T-001", says="no word in common")
         self.mp("settle", "R-001", "--by", A, "--link", "T-001", "--because", "it makes the lists work with no connection")
         self.assertIn("because: it makes the lists work", self.db("select note from requests")[0][0])
@@ -404,9 +405,9 @@ class Chat(test_plan.Elsewhere):
 
     def test_a_message_the_owner_changed_is_a_new_request_and_a_cut_one_is_completed(self):
         self.there("UserPromptSubmit", prompt=wake("buy a brush", "cmsg_AAAAm1"))
-        self.there("UserPromptSubmit", prompt=wake("buy a brush and two rollers", "cmsg_AAAAm1"))
-        self.there("UserPromptSubmit", prompt=wake("buy a brush and two rollers", "cmsg_AAAAm1"))
         self.there("UserPromptSubmit", prompt=wake('buy a brush <attachment kind="image" name="b.png" id="f"></attachment>', "cmsg_AAAAm1"))
+        self.there("UserPromptSubmit", prompt=wake("buy a brush and two rollers", "cmsg_AAAAm1"))
+        self.there("UserPromptSubmit", prompt=wake("buy a brush and two rollers", "cmsg_AAAAm1"))
         rows = self.db("select text from requests where source = 'typed' order by id")
         self.assertEqual(len(rows), 2)
         self.assertIn("changed R-001, it now says) buy a brush and two rollers", rows[1][0])
@@ -466,7 +467,16 @@ class Chat(test_plan.Elsewhere):
         self.assertIn("compare FILE", said(self.there("UserPromptSubmit", prompt=wake("two", "cmsg_AAAAm2"))))
         self.assertNotIn("compare FILE", said(self.there("UserPromptSubmit", prompt=wake("three", "cmsg_AAAAm3"))))
         self.assertIn("were not compared", self.mp("today"))
-        self.mp("compare", self.chat_file(("cmsg_AAAAm1", "2099-01-01T00:00:00Z", "user", "one")), env=self.far, cwd=self.away)
+        one = self.chat_file(("cmsg_AAAAm1", "2099-01-01T00:00:00Z", "user", "one"))
+        self.mp("compare", one, env=self.far, cwd=self.away)
+        self.assertIn("were not compared", self.mp("today"), "one thread is not the whole chat")
+        c = sqlite3.connect(self.root / ".watchpost" / "db.sqlite")
+        with c:
+            c.execute("update requests set at = ?", (ago(hours=1),))
+        c.close()
+        self.assertIn("R-002", self.mp("compare", one, "--whole", env=self.far, cwd=self.away)["warning"], "said to be whole, and what is recorded shows it is not")
+        self.assertIn("were not compared", self.mp("today"))
+        self.mp("compare", self.chat_file(*((f"cmsg_AAAAm{i}", "2099-01-01T00:00:00Z", "user", w) for i, w in ((1, "one"), (2, "two"), (3, "three")))), "--whole", env=self.far, cwd=self.away)
         self.assertNotIn("were not compared", self.mp("today"))
 
     def test_the_conversations_on_this_computer_are_compared_without_a_file(self):

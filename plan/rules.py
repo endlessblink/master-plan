@@ -48,6 +48,8 @@ create table if not exists request_also (
   settled_at text,
   primary key (request_id, session)
 );
+create table if not exists this_place (path text primary key);
+create table if not exists from_chat (request_id text primary key, key text not null);
 create table if not exists session_seen (
   session text primary key,
   at text not null
@@ -132,7 +134,7 @@ DECIDES = set("""yes no go continue proceed approved approve כן לא מאשר 
 UNSEEN = "(the message that opened this conversation; its words did not come with it: %s)"
 WHOLE = 1000  # a text cut on the way is long; two shorter texts that differ are two texts
 SECRETS = re.compile(
-    r"(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}"
+    r"(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{16,}|mp_[A-Za-z0-9_-]{30,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}"
     r"|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----)", re.S)
 
@@ -208,6 +210,12 @@ def share_a_word(a: set[str], b: set[str]) -> bool:
     return any(same(x, y) for x in a for y in b)
 
 
+def two_languages(a: set[str], b: set[str]) -> bool:
+    def hebrew(ws):
+        return sum(bool(re.match("[א-ת]", w)) for w in ws) * 2 > len(ws)
+    return hebrew(a) != hebrew(b)
+
+
 # ---------- requests: the owner's own words ----------
 
 def next_request_id(conn) -> str:
@@ -215,7 +223,7 @@ def next_request_id(conn) -> str:
         import shared
         return shared.temp_id("R")
     row = conn.execute("select max(cast(substr(id, 3) as integer)) from requests").fetchone()
-    return f"R-{(row[0] or 0) + 1:03d}"
+    return f"R-{max(row[0] or 0, int(meta(conn, 'floor.R') or 0)) + 1:03d}"
 
 
 def is_ack(text: str) -> bool:
@@ -242,10 +250,14 @@ def expect(conn, message: str, session: str) -> dict | None:
     return None
 
 
-def changed(conn, r, text: str, session: str, key: str) -> dict | None:
+def changed(conn, r, text: str, session: str, key: str, quoted: bool = False) -> dict | None:
     """The same message came again with other words: the rest of a text that was cut on the way, or the owner changed it."""
-    old, new = plain(r["text"]), plain(text)
+    head = f"(the owner changed {r['id']}, it now says) "
+    said = [x[0][len(head):] for x in conn.execute("select text from requests where substr(text, 1, ?) = ? order by rowid", (len(head), head))]
+    old, new = plain(said[-1] if said else r["text"]), plain(text)
     if not new or old == new or r["source"] != "typed":
+        return None
+    if quoted and new in [plain(x) for x in (r["text"], *said)]:  # an earlier wording that still stands in a conversation, not a change back
         return None
     a, b = old.rstrip(". …"), new.rstrip(". …")
     if len(a) >= WHOLE and b.startswith(a):
@@ -253,25 +265,29 @@ def changed(conn, r, text: str, session: str, key: str) -> dict | None:
         return None
     if len(b) >= WHOLE and a.startswith(b):
         return None
-    return record_request(conn, f"(the owner changed {r['id']}, it now says) {text}", session, "typed", f"{key}#{hashlib.sha256(new.encode()).hexdigest()[:16]}")
+    return record_request(conn, f"(the owner changed {r['id']}, it now says) {text}", session, "typed", f"{key}#{len(said)}-{hashlib.sha256(new.encode()).hexdigest()[:16]}")
 
 
-def record_request(conn, text: str, session: str, source: str = "typed", key: str | None = None) -> dict | None:
+def record_request(conn, text: str, session: str, source: str = "typed", key: str | None = None, quoted: bool = False) -> dict | None:
     """Store one message. None: the same message was already stored (a `key` seen before) and there is nothing new to say about it.
 
     One message can reach two conversations, such as a project's main chat and the thread it opened for the work. It stays one
     message, but each of them has to say what it did with it: settling it in one place must not hide it from the other."""
-    text = SECRETS.sub("[a key or token was removed here]", text or "").strip()
+    import hook
+    text = SECRETS.sub("[a key or token was removed here]", hook.whole(text or "")).strip()
     if not text:
         return None
     digest = hashlib.sha256((key or text).encode()).hexdigest()
     was = conn.execute("select * from requests where text_hash = ?", (digest,)).fetchone() if key else None
+    if not was and source == "typed" and session and not str(key or "").startswith("cmsg_") and conn.execute(
+            "select 1 from requests where session = ? and text = ? and source = 'typed' and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-5 seconds')", (session, text)).fetchone():
+        return None  # two hooks of one event (the tool is installed twice), or Enter pressed twice
     if was:
         if source == "reported" and was["source"] == "unseen":
             conn.execute("update requests set source = 'reported', text = ? where id = ?", (text, was["id"]))
             return dict(request(conn, was["id"]))
         if source == "typed":  # an agent had copied it from the chat, or only its id was known; now the message itself is here
-            if "#" not in key and (new := changed(conn, was, text, session, key)):
+            if "#" not in key and (new := changed(conn, was, text, session, key, quoted)):
                 return new
             conn.execute("update requests set source = 'typed', text = ?, session = case when source = 'unseen' then session else ? end "
                          "where text_hash = ? and source in ('reported', 'unseen')", (text, session or "", digest))
@@ -292,6 +308,8 @@ def record_request(conn, text: str, session: str, source: str = "typed", key: st
     rid = next_request_id(conn)
     conn.execute("insert into requests (id, session, source, text, text_hash, at, state) values (?, ?, ?, ?, ?, ?, ?)",
                  (rid, session or "", source, text, digest, now_iso(), state))
+    if str(key or "").startswith("cmsg_"):
+        conn.execute("insert or ignore into from_chat (request_id, key) values (?, ?)", (rid, key))
     return {"id": rid, "state": state, "text": text}
 
 
@@ -404,7 +422,7 @@ def became(conn, r: dict) -> str:
 
 def listed_items(text: str) -> int:
     """How many numbered or bulleted lines the message has."""
-    return len(re.findall(r"(?m)^\s*(?:[-*•]|\d{1,2}[.)])\s+\S", text or ""))
+    return len(re.findall(r"(?m)^\s*(?:[-*•]|(?:\d{1,2}|[א-ת]['׳]?|[a-h])[.)])\s+\S", text or ""))
 
 
 def request(conn, rid: str) -> dict:
@@ -458,6 +476,8 @@ def check_fits(conn, r: dict, task_ids: list[str], own: str, closing: str) -> No
                       "work, also when another conversation does it: --link T-… (`list` shows them), or --task \"title :: how we know it is done\". "
                       "If nothing of what was asked is left to do, add --because \"why nothing is left\".")
     for t in task_ids:
+        if conn.execute("select 1 from tasks where id = ? and status = 'dropped'", (t,)).fetchone():
+            raise Refused(f"{r['id']}: {t} was dropped, so nothing will be done there. Tie the message to a live task, write one, or say with --nothing why nothing is left to do.")
         old = conn.execute("select status, closed_at, title from tasks where id = ? and status in ('done', 'dropped') and closed_at < ?", (t, r["at"])).fetchone()
         if old:
             raise Refused(f"{r['id']}: {t} \"{old['title'][:120]}\" was closed ({old['status']}) before this message was written, so it cannot carry it. Write a task for what is asked now, "
@@ -476,6 +496,8 @@ def check_fits(conn, r: dict, task_ids: list[str], own: str, closing: str) -> No
         why = conn.execute("select reason from plan_events where task_id = ? and action = 'add' order by id limit 1", (t,)).fetchone()
         texts.append((f"{t} {row[0]}" if row else own, " ".join([row[0] if row else own, d["done_when"], d["details"], (why[0] or "") if why else ""])))
     if any(share_a_word(asked, subject(x)) for _, x in texts):
+        return
+    if on(conn, "second_look") and all(two_languages(asked, subject(x)) for _, x in texts):  # no words to compare; another conversation reads this link
         return
     raise Refused(f"{r['id']} and the task have no word in common. Read both again:\n  the message: {' '.join(r['text'].split())[:400]}\n  "
                   + "\n  ".join(f"the task: {x[:200]}" for x, _ in texts)
@@ -537,6 +559,30 @@ def open_children(conn, tid: str) -> list[str]:
                                        "and t.status not in ('done', 'dropped') and t.archived_at is null order by d.task_id", (tid,))]
 
 
+def circle(conn, tid: str) -> list[str]:
+    """The way from a task back to itself, over what it waits for and its parts; empty when there is none."""
+    todo, seen = [(tid, [tid])], set()
+    while todo:
+        x, way = todo.pop()
+        for y in [r[0] for r in conn.execute("select depends_on from deps where task_id = ? union select task_id from task_details where parent = ?", (x, x))]:
+            if y == tid:
+                return [*way, tid]
+            if y not in seen:
+                seen.add(y)
+                todo.append((y, [*way, y]))
+    return []
+
+
+def fits_in(conn, tid: str, parent: str | None) -> None:
+    """After a change of order or of parts: it can still be finished, and its parent is not closed already."""
+    if way := circle(conn, tid):
+        raise Refused(f"refused: {tid} would be a part of itself or wait for itself for ever: {' → '.join(way)}")
+    if parent:
+        p = conn.execute("select status, title from tasks where id = ?", (parent,)).fetchone()
+        if p and p[0] in ("done", "dropped"):
+            raise Refused(f"refused: {parent} \"{p[1][:100]}\" is {p[0]}, so a new part of it would stand under a closed task. Open it again first (`status {parent} open --why …`), or write this as a task of its own.")
+
+
 def open_deps(conn, tid: str) -> list[str]:
     return [r[0] for r in conn.execute("select d.depends_on from deps d left join tasks t on t.id = d.depends_on where d.task_id = ? "
                                        "and (t.id is null or t.status not in ('done', 'dropped')) order by 1", (tid,))]
@@ -549,6 +595,14 @@ def full_commit(root: Path, sha: str) -> str | None:
     out = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", "--end-of-options", f"{sha}^{{commit}}"],
                          capture_output=True, text=True, timeout=15)
     return out.stdout.strip() if out.returncode == 0 else None
+
+
+def commit_date(root: Path, sha: str) -> str:
+    for x in filter(None, os.environ.get("MASTER_PLAN_SEEN_DATES", "").split(",")):
+        if x.startswith(f"{sha}="):
+            return x.split("=", 1)[1]
+    out = subprocess.run(["git", "-C", str(root), "log", "-1", "--format=%ct", sha, "--"], capture_output=True, text=True, timeout=15)
+    return datetime.fromtimestamp(int(out.stdout), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if out.returncode == 0 and out.stdout.strip().isdigit() else ""
 
 
 def check_close(conn, root: Path, tid: str, proof: dict | None) -> dict:
@@ -570,6 +624,10 @@ def check_close(conn, root: Path, tid: str, proof: dict | None) -> dict:
         full = full_commit(root, p["commit"])
         if not full:
             raise Refused(f"refused: commit {p['commit']} is not in this project")
+        when, made = commit_date(root, full), conn.execute("select created_at from tasks where id = ?", (tid,)).fetchone()[0]
+        if when and when < (datetime.strptime(made[:19], "%Y-%m-%dT%H:%M:%S") - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ"):
+            raise Refused(f"refused: commit {full[:10]} is from {when[:10]}, long before {tid} was written ({made[:10]}), so it does not show this work. Give the commit of this work, "
+                          "or --no-code \"it was done before the task was written, in commit …\".")
         p["commit"] = full
     elif not says_something(p.get("no_code")):
         missing.append("--commit <sha>, or --no-code \"why no code changed\"")
@@ -606,19 +664,25 @@ def void(conn, tid: str, reason: str) -> bool:
     return n > 0
 
 
-def check_drop(conn, tid: str, why: str, request_id: str | None, duplicate_of: str | None) -> None:
+def check_drop(conn, tid: str, why: str, request_id: str | None, duplicate_of: str | None, because: str | None = None) -> None:
     """A task that came from the owner's words is dropped only by the owner's words, or as a duplicate of a live task."""
     if duplicate_of:
         t = conn.execute("select status from tasks where id = ?", (duplicate_of,)).fetchone()
-        if not t or t[0] == "dropped" or duplicate_of == tid:
-            raise Refused(f"refused: {duplicate_of} is not another live task")
+        if not t or t[0] in ("done", "dropped") or duplicate_of == tid:
+            raise Refused(f"refused: {duplicate_of} is not another live task" + (f" ({t[0]})" if t else ""))
+        about = [subject(" ".join([conn.execute("select title from tasks where id = ?", (x,)).fetchone()[0], details(conn, x)["done_when"], details(conn, x)["details"]])) for x in (tid, duplicate_of)]
+        if not share_a_word(*about) and not two_languages(*about) and not says_something(because):
+            raise Refused(f"refused: {tid} and {duplicate_of} have no word in common. If they are the same work, add --because \"how {duplicate_of} covers it\".")
         conn.execute("insert or ignore into request_tasks (request_id, task_id) select request_id, ? from request_tasks where task_id = ?",
                      (duplicate_of, tid))
         return
     if not says_something(why):
         raise Refused(f"refused: dropping {tid} needs a real reason in --why")
     if conn.execute("select 1 from request_tasks where task_id = ?", (tid,)).fetchone():
-        owner_words(conn, request_id, None, f"dropping {tid}, which the owner asked for,")
+        made = conn.execute("select created_at from tasks where id = ?", (tid,)).fetchone()[0]
+        r = owner_words(conn, request_id, made, f"dropping {tid}, which the owner asked for,")
+        if r["at"] <= made and conn.execute("select 1 from request_tasks where request_id = ? and task_id = ?", (r["id"], tid)).fetchone():
+            raise Refused(f"refused: {r['id']} is the message that asked for {tid}, so it cannot be the one that drops it")
 
 
 def owner_words(conn, request_id: str | None, after: str | None, what: str) -> dict:
@@ -633,6 +697,19 @@ def owner_words(conn, request_id: str | None, after: str | None, what: str) -> d
     return r
 
 
+WISH = re.compile(r"\b(also|but|please|add|change|fix|make|next|another|instead|can you|could you|should)\b|(?<![א-ת])ו?(גם|אבל|רק|בבקשה|תוסיף|להוסיף|תשנה|לשנות|תתקן|לתקן|צריך|אפשר|עכשיו|עוד|במקום|תעשה)(?![א-ת])|\?", re.I)
+NOT_YES = re.compile(r"\b(not|no|never|broken|still|fails?|failed|error|wrong|stuck|crash\w*|\w+n['’]?t)\b|(?<![א-ת])ו?(לא|אין|עדיין|שבור|תקוע|נתקע|בעיה|תקלה|שגיאה|קורס)(?![א-ת])", re.I)
+YES = re.compile(r"\b(works?|working|worked|good|great|ok|okay|yes|approved?|perfect|fine|thanks?|thank you|love|nice|excellent|awesome|looks|cool|done|lgtm)\b|"
+                 r"(?<![א-ת])[ושכ]?ה?(עובד\w*|מעולה|טוב\w*|כן|מאשר\w*|מאושר\w*|אישור|סבבה|יופי|תודה|מצוין|מצויין|נהדר|אהבתי|מושלם|אוקיי|אוקי|בסדר|הסתדר|הצליח|אחלה)(?![א-ת])|[👍✅👌🙏❤]", re.I)
+
+
+def approves(text: str) -> str:
+    """Why a message does not read as a yes; empty when it does."""
+    if m := NOT_YES.search(text):
+        return f"it says \"{m.group()}\""
+    return "" if YES.search(text) else "nothing in it says that it works"
+
+
 # ---------- lines written by hand in MASTER_PLAN.md ----------
 
 def take_hand_edits(conn, plan_path: Path, last_path: Path, strip) -> dict | None:
@@ -640,12 +717,14 @@ def take_hand_edits(conn, plan_path: Path, last_path: Path, strip) -> dict | Non
     edited file is kept. `strip` removes the parts that never matter (the free notes block and the render time)."""
     if not plan_path.exists() or not last_path.exists():
         return None
-    now_text = plan_path.read_text(encoding="utf-8", errors="replace")
+    import backup
+    now_text = backup.read_text(plan_path)
     last_text = last_path.read_text(encoding="utf-8", errors="replace")
     if now_text == last_text:
         return None
     a, b = strip(last_text), strip(now_text)
-    if a == b:
+    was = last_path.with_name("last-render.before.md")
+    if a == b or (was.exists() and strip(was.read_text(encoding="utf-8", errors="replace")) == b):
         return None
     before = set(a)
     added = [x for x in b if x.strip() and x not in before]

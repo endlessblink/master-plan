@@ -10,6 +10,7 @@ conversation, when a turn ends; no message asks for a notice, and coming back is
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import sys
@@ -23,6 +24,7 @@ import backup
 
 HOOK_FIELDS = ("hook_event_name", "session_id", "prompt", "user_prompt", "turn_id", "agent_id", "stop_hook_active", "source")
 TIMEOUT = 8
+LONGEST = 4_000_000  # letters of one message; the server takes no more than this in one request
 
 
 class Unreachable(Exception):
@@ -45,10 +47,13 @@ def post(path: str, body: dict) -> dict:
     try:
         req = urllib.request.Request(url() + path, json.dumps(body, ensure_ascii=False).encode(), head)
         with urllib.request.build_opener(NoRedirect).open(req, timeout=TIMEOUT if path == "/hook" else 40) as r:
-            return json.loads(r.read().decode())
+            got = json.loads(r.read().decode())
+            if not isinstance(got, dict):
+                raise ValueError("answer")
+            return got
     except urllib.error.HTTPError as e:
         raise Unreachable({401: "the key was refused", 403: "the key was refused"}.get(e.code, f"the task server answered {e.code}")) from None
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, http.client.HTTPException) as e:  # the last one: cut off in the middle of the answer
         raise Unreachable(f"no answer from the task server ({type(e).__name__})") from None
 
 
@@ -57,10 +62,28 @@ def waiting(session: str) -> Path:
 
 
 def read(f: Path) -> list:
+    """The rows of a file; a line that was cut off while it was written is passed over."""
     try:
-        return [json.loads(x) for x in f.read_text(encoding="utf-8").splitlines()]
+        lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return []
+    out = []
+    for x in lines:
+        try:
+            out.append(json.loads(x))
+        except ValueError:
+            continue
+    return [r for r in out if isinstance(r, dict)]
+
+
+def change(f: Path, add: list = (), gone: set = frozenset()) -> list:
+    """Add rows and take rows away by their delivery, with nobody in between: hooks of one conversation run beside each other."""
+    with backup.alone(f"{f.parent.name}-{f.stem}", 5):
+        rows = [r for r in read(f) if r.get("delivery") not in gone]
+        have = {r.get("delivery") for r in rows}
+        rows += [r for r in add if r["delivery"] not in have]
+        keep(f, rows)
+    return rows
 
 
 def missed(p: dict, sent: list) -> list:
@@ -71,7 +94,7 @@ def missed(p: dict, sent: list) -> list:
     for mid, text in hook.from_the_conversation(p):
         if mid not in known and f'"{mid}"' not in now:
             rows.setdefault(text, []).append(mid)
-    return [{"hook_event_name": "UserPromptSubmit", "session_id": p.get("session_id"), "prompt": text, "delivery": uuid.uuid4().hex, "ids": ids}
+    return [{"hook_event_name": "UserPromptSubmit", "session_id": p.get("session_id"), "prompt": text, "delivery": uuid.uuid4().hex, "ids": ids, "quoted": "yes"}
             for text, ids in rows.items()]
 
 
@@ -96,42 +119,61 @@ def keep(f: Path, rows: list) -> None:
         f.unlink(missing_ok=True)
         return
     f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    part = f.with_name(f"{f.name}.{os.getpid()}.part")
+    part.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    backup.put(part, f)
 
 
 def hook(p: dict, tool: str) -> None:
     event, session = p.get("hook_event_name"), str(p.get("session_id") or "")
     f = waiting(session)
-    rows, log, before = read(f), f.parent.parent / "sent" / f.name, []
+    log, before = f.parent.parent / "sent" / f.name, []
     sent, until = read(log), time.monotonic() + 9
     down = f.parent.parent / "down" / f.name  # the outage: was it told, and what was stored late since
     outage = read(down)
-    waits = {i for r in rows for i in r.get("ids", [])}
     body = {k: p[k] for k in HOOK_FIELDS if k in p}
     body.update(tool=tool, delivery=uuid.uuid4().hex, kind="codex" if "turn_id" in p else "claude")
     import hook as sorter
     text = str(p.get("prompt") or p.get("user_prompt") or "")
     owner = event == "UserPromptSubmit" and any(source == "typed" for _, source, _ in sorter.sort_out(p, text))
     body["ids"] = [m[2] for m in sorter.sort_out(p, text) if m[1] == "typed" and str(m[2]).startswith("cmsg_")] if owner else []
-    if event in ("UserPromptSubmit", "Stop"):
-        rows += [dict(m, tool=tool, kind=body["kind"]) for m in missed(p, sent) if not waits & set(m["ids"])]
+    for k in ("prompt", "user_prompt"):
+        if len(str(body.get(k) or "")) > LONGEST:
+            body[k] = body[k][:LONGEST] + "\n(the rest was too long to send; it stands in the conversation)" + ("</message>" if "<message" in body[k] else "")
+    # A note from another agent or a program is not worth keeping. A message is written down here before it is sent, and for as long as
+    # its own hook may be at work ("busy") no other hook of this conversation sends it.
+    worth = owner or event == "UserPromptSubmit" and bool(sorter.OPENED.match(text))
+    had = read(f)
+    waits = {i for r in had for i in r.get("ids", [])}
+    add = [dict(m, tool=tool, kind=body["kind"]) for m in missed(p, sent) if not waits & set(m["ids"])] if event in ("UserPromptSubmit", "Stop") else []
+    try:
+        had = change(f, [*add, *([{**body, "busy": time.time() + 30}] if worth else [])])
+    except (OSError, TimeoutError) as e:
+        print(f"master-plan: the message could not be written down first ({e})", file=sys.stderr)
+        had += add
+    rows = [r for r in had if r["delivery"] != body["delivery"] and r.get("busy", 0) < time.time()]
+    done, now = set(), []
     out, failed = "", ""
     try:
         while rows and time.monotonic() < until:  # in order, so the first message of the conversation is the one that names its project
             before.append(post("/hook", rows[0]).get("out", ""))
             row = rows.pop(0)
-            sent += [{"id": i} for i in row.get("ids", [])]
+            now += row.get("ids", [])
+            done.add(row["delivery"])
             if outage:
                 outage += [{"late": w} for w in words(row)]
         out = post("/hook", body).get("out", "")
-        sent += [{"id": i} for i in body["ids"]]
+        now += body["ids"]
+        done.add(body["delivery"])
         out = joined([*before, out]) if event == "UserPromptSubmit" else out
     except Unreachable as e:
         failed = str(e)
-        if owner or event == "UserPromptSubmit" and sorter.OPENED.match(text):  # a note from another agent or a program is not worth keeping, and nobody is told it was lost
-            rows.append(body)
-    keep(f, rows)
-    keep(log, sent)
+        rows += [body] if worth else []
+    change(f, [body] if failed and worth else [], {*done, *([body["delivery"]] if failed else [])})
+    if now:
+        with backup.alone(f"sent-{log.stem}", 5):
+            known = [r["id"] for r in read(log) if "id" in r]
+            keep(log, [{"id": i} for i in dict.fromkeys([*known, *now])])
     if not failed and not rows and any("told" in o for o in outage):
         late = "; ".join(o["late"] for o in outage if "late" in o)
         back = f"Master Plan: the connection is back. Stored late: {late or 'nothing was waiting'}. Nothing to write to the owner about it."
@@ -173,7 +215,7 @@ def command(argv: list, me: str) -> int:
     try:
         import master_plan
         import shared
-        r = post("/run", {"argv": argv, "session": me, "commits": shared.seen_commits(argv, Path.cwd()), "tasks": master_plan.seen_tasks(argv, Path.cwd()) if argv[:1] == ["settle"] else ""})
+        r = post("/run", {"argv": argv, "session": me, **shared.seen_commits(argv, Path.cwd()), "tasks": master_plan.seen_tasks(argv, Path.cwd()) if argv[:1] == ["settle"] else ""})
     except Unreachable as e:
         print(f"refused: {e}. Nothing was changed; try again, and tell the owner if it stays this way.", file=sys.stderr)
         return 4

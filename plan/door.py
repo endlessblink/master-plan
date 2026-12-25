@@ -34,7 +34,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 COMMANDS = {"task", "edit", "settle", "approve", "claim", "next", "touch", "release", "handoff", "done", "drop", "today", "requests", "show", "list", "report", "compare", "conflict", "link"}
 EVENTS = {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"}
-LIMIT = 1_000_000
+LIMIT = 24_000_000  # one long message, or a long line of them; the size of a request is looked at only after the key
 WRONG, WITHIN, SHUT_OUT = 20, 600, 900  # so many wrong keys in so many seconds, and the address waits this long
 LOG_LIMIT = 5_000_000
 LINK_HOURS = 24
@@ -68,7 +68,7 @@ class Guard:
                 del self.wrong[who]
 
 
-GUARD, LOG_LOCK, LINKS = Guard(), threading.Lock(), threading.Lock()
+GUARD, LOG_LOCK = Guard(), threading.Lock()
 
 
 def log(**row) -> None:
@@ -89,15 +89,19 @@ def digest(key: str) -> str:
 def save(c: dict) -> None:
     import backup
     f = backup.home() / "config.json"
-    part = f.with_name(f"config.{secrets.token_hex(4)}.part")
-    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as out:
-        out.write(json.dumps(c, indent=2) + "\n")
-    part.replace(f)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    for to in (f, f.with_name("config.before.json")):  # the second is read when the first is damaged
+        part = f.with_name(f"config.{secrets.token_hex(4)}.part")
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(json.dumps(c, indent=2) + "\n")
+        backup.put(part, to)
 
 
 def new_key(c: dict, name: str, channels: list) -> str:
     key, was = "mp_" + secrets.token_urlsafe(32), c.setdefault("keys", {}).get(name) or {}
+    if was.get("sha256"):  # conversations that still hold it are no attack
+        c["replaced"] = [*(c.get("replaced") or []), was["sha256"]][-20:]
     c["keys"][name] = {**was, "sha256": digest(key), "channels": channels}
     return key
 
@@ -138,7 +142,7 @@ def do_hook(p: dict, allowed: list) -> dict:
     import backup
     if p.get("hook_event_name") not in EVENTS:
         return {"out": ""}
-    clean = {k: p[k] for k in ("hook_event_name", "session_id", "prompt", "user_prompt", "agent_id", "delivery", "source") if isinstance(p.get(k), str)}
+    clean = {k: p[k] for k in ("hook_event_name", "session_id", "prompt", "user_prompt", "agent_id", "delivery", "source", "quoted") if isinstance(p.get(k), str)}
     if p.get("kind") == "codex":
         clean["turn_id"] = "remote"
     clean["cwd"] = str(backup.home() / "door")
@@ -171,6 +175,8 @@ def do_run(p: dict, allowed: list) -> dict:
         root = (master_plan.config().get("channels") or {}).get(allowed[0])
     if not root:
         return {"code": 2, "err": "refused: this conversation is not connected to a project here\n"}
+    if argv[0] == "compare" and "--messages" not in argv:
+        return {"code": 2, "err": "refused: files are read where they are, not on the server\n"}
     rest, i = [argv[0]], 1
     while i < len(argv):  # a conversation speaks only for itself
         if argv[i] in ("--by", "--b"):
@@ -182,7 +188,7 @@ def do_run(p: dict, allowed: list) -> dict:
     if "--commit" in rest and rest[0] == "done":  # work pushed from elsewhere is not in this copy yet
         subprocess.run(["git", "-C", str(root), "fetch", "--quiet", "origin"], capture_output=True, timeout=25)
     import shared
-    r = child("mp.py", ["--cwd", str(root), *rest], "", {"MASTER_PLAN_BY": me, "MASTER_PLAN_SEEN_COMMITS": shared.seen(p), "MASTER_PLAN_SEEN_TASKS": str(p.get("tasks") or "")[:20000]})
+    r = child("mp.py", ["--cwd", str(root), *rest], "", {"MASTER_PLAN_BY": me, "MASTER_PLAN_SEEN_COMMITS": shared.seen(p), "MASTER_PLAN_SEEN_DATES": shared.dates(p), "MASTER_PLAN_SEEN_TASKS": str(p.get("tasks") or "")[:20000]})
     return {"code": r.returncode, "out": r.stdout, "err": r.stderr}
 
 
@@ -216,15 +222,13 @@ class Door(BaseHTTPRequestHandler):
         if GUARD.shut(self.who()):
             return self.answer(429, {"error": "wait"})
         token, key = digest(self.path[len("/key/"):]), None
-        with LINKS:
-            c = master_plan.config()
+        with master_plan.change_config() as c:
             link = (c.get("links") or {}).get(token)
             if link and link["until"] < time.time():
                 link = None
             if link and self.command == "POST":
                 del c["links"][token]
                 key = new_key(c, link["name"], link["channels"])
-                save(c)
         if not link:
             GUARD.miss(self.who())
             code, body = 404, f"<p>{w[7]}</p>"
@@ -254,12 +258,13 @@ class Door(BaseHTTPRequestHandler):
         if self.headers.get("X-Forwarded-Proto", "https").split(",")[-1].strip().lower() != "https":
             self.answer(403, {"error": "https only"})  # the key would travel in the open
             return None
-        if GUARD.shut(self.who()):
+        found = key_for(auth)
+        if not found and GUARD.shut(self.who()):
             self.answer(429, {"error": "wait"})
             return None
-        found = key_for(auth)
         if not found:
-            if auth.strip() not in ("", "Bearer"):
+            import master_plan
+            if auth.strip() not in ("", "Bearer") and digest(auth[7:].strip()) not in (master_plan.config().get("replaced") or []):
                 GUARD.miss(self.who())
             self.answer(401, {"error": "no"})
             return None
@@ -305,7 +310,7 @@ class Door(BaseHTTPRequestHandler):
             self.answer(200, do(p, allowed))
         except ValueError:
             self.answer(400, {"error": "json"})
-        except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+        except Exception as e:  # whatever it was, the other side hears "not now" and keeps what it sent
             print(f"door: {type(e).__name__}", file=sys.stderr, flush=True)
             self.answer(503, {"error": "try again"})
 
@@ -313,24 +318,23 @@ class Door(BaseHTTPRequestHandler):
 def cmd_door(args, root: Path) -> int:
     import master_plan
     from rules import Refused
-    c = master_plan.config()
     if args.new_key or args.remove_key or args.key_link:
-        keys = c.setdefault("keys", {})
-        if args.remove_key and not keys.pop(args.remove_key, None):
-            raise Refused(f"refused: there is no key named {args.remove_key}")
-        out = {"ok": True}
-        if args.new_key or args.key_link:
-            channels = args.channel or (keys.get(args.key_link) or {}).get("channels") or []
-            if not channels or [x for x in channels if x not in (c.get("channels") or {})]:
-                raise Refused("refused: name the claude.ai projects this key opens (--channel chan_...), each connected with `setup --channel` first")
-            if args.new_key:
-                out["key"] = new_key(c, args.new_key, channels)
-            else:
-                token = secrets.token_urlsafe(32)
-                live = {t: k for t, k in (c.get("links") or {}).items() if k["until"] > time.time() and k["name"] != args.key_link}
-                c["links"] = {**live, digest(token): {"name": args.key_link, "channels": channels, "until": int(time.time()) + LINK_HOURS * 3600}}
-                out["page"] = f"/key/{token}"
-        save(c)
+        with master_plan.change_config() as c:
+            keys = c.setdefault("keys", {})
+            if args.remove_key and not keys.pop(args.remove_key, None):
+                raise Refused(f"refused: there is no key named {args.remove_key}")
+            out = {"ok": True}
+            if args.new_key or args.key_link:
+                channels = args.channel or (keys.get(args.key_link) or {}).get("channels") or []
+                if not channels or [x for x in channels if x not in (c.get("channels") or {})]:
+                    raise Refused("refused: name the claude.ai projects this key opens (--channel chan_...), each connected with `setup --channel` first")
+                if args.new_key:
+                    out["key"] = new_key(c, args.new_key, channels)
+                else:
+                    token = secrets.token_urlsafe(32)
+                    live = {t: k for t, k in (c.get("links") or {}).items() if k["until"] > time.time() and k["name"] != args.key_link}
+                    c["links"] = {**live, digest(token): {"name": args.key_link, "channels": channels, "until": int(time.time()) + LINK_HOURS * 3600}}
+                    out["page"] = f"/key/{token}"
         print(json.dumps({**out, "keys": {k: v["channels"] for k, v in keys.items()}}))
         return 0
     if not args.port:

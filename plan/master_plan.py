@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -10,8 +11,9 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import closing
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import backup
@@ -38,10 +40,79 @@ def tool(root: Path | None = None) -> str:
 
 
 def config() -> dict:
-    try:
-        return json.loads((backup.home() / "config.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    """This computer's settings. A damaged file is never read as "nothing is set": the last good copy is used, and without one it is an error."""
+    f = backup.home() / "config.json"
+    for x in (f, f, f.with_name("config.before.json")):
+        try:
+            c = json.loads(x.read_text(encoding="utf-8"))
+            if isinstance(c, dict):
+                if x != f and f.exists():
+                    print("master-plan: the settings file was damaged; the copy from before is used", file=sys.stderr)
+                return c
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            time.sleep(0.05)
+    if f.exists():
+        raise Refused(f"refused: the settings of master-plan on this computer cannot be read ({f}), and there is no copy of them. Nothing was changed.")
+    return {}
+
+
+@contextlib.contextmanager
+def change_config():
+    """Read, change and save the settings with nobody in between. A change made inside is saved when nothing was raised."""
+    import door
+    with backup.alone("config", 30):
+        c = config()
+        was = json.dumps(c)
+        yield c
+        if json.dumps(c) != was:
+            door.save(c)
+
+
+def stands_here(conn, root: Path) -> None:
+    if not conn.execute("select 1 from this_place where path = ?", (str(root),)).fetchone():
+        with conn:
+            conn.execute("delete from this_place")
+            conn.execute("insert into this_place (path) values (?)", (str(root),))
+
+
+def find_moved(root: Path) -> None:
+    """The project's folder was renamed or moved: its settings, copies and waiting changes come along. Known by what the project itself says."""
+    c = config()
+    known = {*(c.get("shared") or {}), *(c.get("messages") or {}), *(c.get("channels") or {}).values()}
+    gone = [k for k in known if not Path(k).exists()]
+    if str(root) in known or not gone:
+        return
+    old, db = "", root / ".watchpost" / "db.sqlite"
+    if db.exists():
+        try:
+            with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=5)) as x:
+                old = (x.execute("select path from this_place").fetchone() or [""])[0]
+        except sqlite3.Error:
+            pass
+    if old not in gone:
+        mine = backup.first_commit(root) if c.get("messages") else ""
+        old = next((k for k in gone if mine and k in (c.get("messages") or {}) and (Path(c["messages"][k]) / "first-commit").exists()
+                    and (Path(c["messages"][k]) / "first-commit").read_text().strip() == mine), "")
+    if not old:
+        return
+    import shared
+    with change_config() as c:
+        for part in ("shared", "messages"):
+            if old in (c.get(part) or {}):
+                c[part][str(root)] = c[part].pop(old)
+        for k, v in (c.get("channels") or {}).items():
+            if v == old:
+                c["channels"][k] = str(root)
+    a, b = backup.folder(Path(old)), backup.folder(root)
+    if a.exists() and not b.exists():
+        a.rename(b)
+    if shared.state_file(Path(old)).exists() and not shared.state_file(root).exists():
+        shared.state_file(Path(old)).rename(shared.state_file(root))
+    for f in (backup.home() / "spool").glob(a.name + ".jsonl*"):
+        f.rename(f.with_name(b.name + f.name[len(a.name):]))
+    shutil.rmtree(backup.home() / "sessions", ignore_errors=True)
 
 
 # ---------- messages only: the project keeps its tasks where they are ----------
@@ -114,10 +185,9 @@ def start_messages(root: Path) -> Path:
             for k in rules.RULES:
                 rules.set_meta(conn, f"rule.{k}", "on" if k in ("capture", "settle_fits", "second_look", "stop_gate", "session_start", "backup") else "off")
         plan_db.render_markdown(conn, place)
-    c = config()
-    c.setdefault("messages", {})[str(root)] = str(place)
-    import door
-    door.save(c)
+    (place / "first-commit").write_text(backup.first_commit(root) + "\n", encoding="utf-8")
+    with change_config() as c:
+        c.setdefault("messages", {})[str(root)] = str(place)
     return place
 
 
@@ -145,16 +215,20 @@ def keep_out_of_git(root: Path) -> bool:
     return True
 
 
+def was_on(root: Path) -> bool:
+    return (root / ".watchpost" / "last-render.md").exists()
+
+
 def is_on(root: Path) -> bool:
     root = store(root)
     db = root / ".watchpost" / "db.sqlite"
-    if not db.exists():
-        return (backup.folder(root) / "latest.sqlite").exists()
+    if backup.unusable(db):  # broken, and it was on: then it is said aloud, never taken as "not here"
+        return backup.has_own(root) or was_on(root)
     try:
         with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=5)) as c:
             return rules.rules_on(c)
     except sqlite3.Error:
-        return (backup.folder(root) / "latest.sqlite").exists()
+        return backup.has_own(root)
 
 
 def cmd_start(args, root: Path) -> int:
@@ -231,7 +305,7 @@ def start_in(args, root: Path, src: Path | None, out: dict) -> None:
                 rules.set_meta(conn, "rules", "off")
             raise
         out["outside_git"] = keep_out_of_git(root)
-        plan_db.render_markdown(conn, root)
+        plan_db.render(conn, root)
         out["tasks"] = conn.execute("select count(*) from tasks").fetchone()[0]
 
 
@@ -317,6 +391,7 @@ def create_task(conn, title: str, by: str, why: str, *, done_when: str = "", det
     rules.set_details(conn, tid, parent=parent, details=details, done_when=done_when, due=due, priority_raw=priority)
     for d in deps or []:
         conn.execute("insert or ignore into deps (task_id, depends_on) values (?, ?)", (tid, d))
+    rules.fits_in(conn, tid, parent)
     rules.event(conn, tid, "add", None, "open", by, why)
     return tid
 
@@ -327,6 +402,7 @@ def need_rules(conn) -> None:
 
 
 def cmd_task(args, root: Path) -> int:
+    left = ""
     with plan_db.open_db(root) as conn:
         need_rules(conn)
         with conn:
@@ -334,9 +410,15 @@ def cmd_task(args, root: Path) -> int:
                               lane=args.lane, parent=args.parent, due=args.due, deps=args.after)
             if args.request:
                 r = rules.request(conn, args.request)
-                rules.settle_request(conn, r["id"], args.by, [tid], None, None, "added one by one with task --request")
+                n = conn.execute("select count(*) from request_tasks where request_id = ?", (r["id"],)).fetchone()[0] + 1
+                items = rules.listed_items(r["text"])
+                if items > max(n, 1):  # one of several things: the message is finished only when each has its task
+                    conn.execute("insert or ignore into request_tasks (request_id, task_id) values (?, ?)", (r["id"], tid))
+                    left = f"{r['id']} lists {items} things and {n} of them have a task; it stays open until each has one (`task … --request {r['id']}`), or `settle {r['id']} --covers` says how they were grouped"
+                else:
+                    rules.settle_request(conn, r["id"], args.by, [tid], None, None, "added one by one with task --request")
         plan_db.render_markdown(conn, root)
-    out = {"ok": True, "id": tid}
+    out = {"ok": True, "id": tid, **({"message": left} if left else {})}
     if not args.done_when.strip():
         out["still_needed"] = f"a done line before it can close: edit {tid} --done-when \"...\""
     return say(out)
@@ -352,12 +434,6 @@ def cmd_edit(args, root: Path) -> int:
         for x in [args.parent, *args.after]:
             if x and (x == args.id or not conn.execute("select 1 from tasks where id = ?", (x,)).fetchone()):
                 raise Refused(f"refused: {x} cannot be used here")
-        seen, up = {args.id}, args.parent
-        while up:
-            if up in seen:
-                raise Refused(f"refused: {args.id} would be a part of itself")
-            seen.add(up)
-            up = rules.details(conn, up)["parent"]
         out: dict = {"ok": True, "id": args.id}
         with conn:
             before = rules.scope_sha(conn, args.id)
@@ -371,6 +447,8 @@ def cmd_edit(args, root: Path) -> int:
                               priority_raw=args.priority)
             for d in args.after:
                 conn.execute("insert or ignore into deps (task_id, depends_on) values (?, ?)", (args.id, d))
+            if args.after or args.parent:
+                rules.fits_in(conn, args.id, args.parent)
             for d in args.not_after:
                 conn.execute("delete from deps where task_id = ? and depends_on = ?", (args.id, d))
             status = t["status"]
@@ -392,16 +470,22 @@ def cmd_approve(args, root: Path) -> int:
         if not a:
             raise Refused(f"refused: {args.id} is not waiting for the owner")
         r = rules.owner_words(conn, args.request, a["asked_at"], f"approving {args.id}")
+        no = rules.approves(r["text"])
+        if no and not rules.says_something(args.because):
+            raise Refused(f"refused: {r['id']} does not read as a yes to {args.id}: {no}. The owner wrote: \"{plan_db.one_line(r['text'], 300)}\". If it does not work, `status {args.id} open --why …`. "
+                          "If it is a yes, add --because \"how these words say that it works\".")
+        more = bool(rules.WISH.search(r["text"])) or rules.listed_items(r["text"]) > 1 or len(r["text"]) > 200
         ts = plan_db.now_iso()
         with conn:
             conn.execute("update tasks set status = 'done', updated_at = ?, closed_at = ? where id = ?", (ts, ts, args.id))
             conn.execute("delete from approvals where task_id = ?", (args.id,))
             conn.execute("insert or ignore into request_tasks (request_id, task_id) values (?, ?)", (r["id"], args.id))
-            if r["state"] == "new":
+            if r["state"] == "new" and not more:
                 conn.execute("update requests set state = 'linked', closed_at = ? where id = ?", (ts, r["id"]))
             rules.event(conn, args.id, "approve", "blocked", "done", args.by, f"the owner wrote ({r['id']}): {plan_db.one_line(r['text'], 300)}")
         plan_db.render_markdown(conn, root)
-    return say({"ok": True, "id": args.id, "status": "done", "owner_wrote": r["text"][:300]})
+    return say({"ok": True, "id": args.id, "status": "done", "owner_wrote": r["text"][:300],
+                **({"next": f"{r['id']} may ask for something else too, so it is still open: settle it"} if more and r["state"] == "new" else {})})
 
 
 # ---------- requests ----------
@@ -576,11 +660,20 @@ def cmd_compare(args, root: Path) -> int:
                     missing.append({"id": r["id"], "at": at, "text": plan_db.one_line(r["text"], 200)})
             if args.silent is not None:
                 rules.set_meta(conn, "codex_silent", args.silent)
+            unread = []
             if args.from_chat and seen:
-                rules.set_meta(conn, "compared_at", rules.now_iso())
+                # What is recorded since the last time and does not stand in what was read shows that something was not read.
+                last, ids = rules.meta(conn, "compared_at") or since, {str(r[0]) for r in rows}
+                unread = [x[0] for x in conn.execute("select f.request_id, f.key from from_chat f join requests r on r.id = f.request_id where r.at >= ? and r.at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes')",
+                                                     (last,)) if x[1].split("#")[0] not in ids]
+                if args.whole and not unread:
+                    rules.set_meta(conn, "compared_at", rules.now_iso())
         plan_db.render_markdown(conn, root)
     return say({"ok": True, "owner_messages_read": seen, "were_recorded": seen - len(missing), "were_missing": missing,
                 **({"next": "settle each of these like any other message"} if missing else {}),
+                **({"warning": f"{len(unread)} recorded message(s) do not stand in what was read ({', '.join(unread[:8])}), so a part of the chat was not read. Read the other threads and run it again"}
+                    if args.from_chat and unread and args.whole else {"warning": "add --whole when the chat and every thread active since the last time were read; until then this does not count as a comparison"}
+                    if args.from_chat and seen and not args.whole else {}),
                 **({} if seen else {"warning": "no message of the owner was found in what was given, so nothing was compared"})})
 
 
@@ -615,6 +708,18 @@ def cmd_settle(args, root: Path) -> int:
 
 # ---------- what is open ----------
 
+def owners_day(conn) -> str:
+    """The date where the owner is: this computer's, or on a server the one their computer reported (or `setup --timezone`)."""
+    zone, offset = config().get("timezone"), rules.meta(conn, "utc_offset")
+    if zone:
+        with contextlib.suppress(Exception):  # Windows has no list of zones of its own
+            from zoneinfo import ZoneInfo
+            return datetime.now(ZoneInfo(zone)).date().isoformat()
+    if offset:
+        return datetime.now(timezone(timedelta(minutes=int(offset)))).date().isoformat()
+    return date.today().isoformat()
+
+
 def overview(conn, me: str = "", limit: int = 6) -> list[str]:
     """What a new conversation has to know, most urgent first. Short: the full list is in MASTER_PLAN.md."""
     out = []
@@ -625,6 +730,9 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
         out.append(f"Changes made without connection that were NOT applied, because someone else changed the same thing ({len(clashes)}). Decide each: "
                    "`conflict C-… --apply` or `--drop`, with --why:")
         out += [f"- {shared.conflict_line(c, 200)}" for c in clashes[:limit]]
+    kept = [f for d in ("not-stored", "spool") if (backup.home() / d).exists() for f in (backup.home() / d).glob("*.json" if d == "not-stored" else "*.bad")] if not os.environ.get("MASTER_PLAN_ROOT") else []
+    if kept:
+        out.append(f"Could not be stored and are kept as files ({len(kept)}). Read each, `report` what it holds, then delete it: " + ", ".join(str(f) for f in kept[:limit]))
     reqs = rules.open_requests(conn)
     if reqs:
         out.append(f"Messages from the owner that nobody settled ({len(reqs)}), handle these first:")
@@ -635,7 +743,7 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
         out.append(f"Waiting for the owner to try ({len(waits)}):")
         out += [f"- {w[0]} {line(w[1], 80)}: {line(w[2], 140)}" for w in waits[:limit]]
         out += [f"- and {len(waits) - limit} more"] if len(waits) > limit else []
-    today = date.today().isoformat()
+    today = owners_day(conn)
     due = conn.execute("select t.id, t.title, d.due from task_details d join tasks t on t.id = d.task_id where d.due is not null and d.due <= ? "
                        "and t.status in ('open', 'in_progress', 'blocked') and t.archived_at is null order by d.due", (today,)).fetchall()
     if due:
@@ -652,11 +760,10 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
             note = plan_db.last_note(conn, w["id"])
             out.append(f"- {w['id']} {line(w['title'], 80)} ({who})" + (f". Last note: {line(note, 160)}" if note else ""))
         out += [f"- and {len(work) - limit} more"] if len(work) > limit else []
-    rows = conn.execute("select id, title from tasks where status = 'open' and archived_at is null order by case priority when 'high' then 0 when 'normal' "
-                        "then 1 else 2 end, id").fetchall()
+    rows = conn.execute(f"select id, title, priority, {plan_db.by_priority(conn)} from tasks where status = 'open' and archived_at is null order by {plan_db.by_priority(conn)}, id_order(id)").fetchall()
     if rows:
         out.append(f"Open ({len(rows)}), most important first:")
-        out += [f"- {r[0]} {line(r[1], 100)}" for r in rows[:limit]]
+        out += [f"- {r[0]}{' P0' if r[3] == 0 else ''} {line(r[1], 100)}" for r in rows[:limit]]
         out += [f"- and {len(rows) - limit} more in MASTER_PLAN.md"] if len(rows) > limit else []
     old = rules.stalled_or_old(conn)
     if old:
@@ -664,6 +771,9 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
     since = rules.meta(conn, "compared_at") or rules.meta(conn, "rules_since") or ""
     if rules.meta(conn, "compare_asked_at") and conn.execute("select ? < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 days')", (since,)).fetchone()[0]:
         out.append(f"The owner's messages were not compared with the project's chat since {since[:10]}, so one that never reached this list would not show here (`compare`).")
+    was = rules.meta(conn, "restored") or ""
+    if conn.execute("select ? > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day')", (was,)).fetchone()[0]:
+        out.insert(0, f"{was[21:]} ({was[:16]} UTC). Tell the owner in one line, and look for anything from the last minutes before that is missing (`compare`).")
     silent = json.loads(rules.meta(conn, "codex_silent") or "[]")
     if silent:
         out.append(f"Codex worked in the cloud without writing down what the owner asked ({len(silent)}). Ask the owner once what it was, and `report` their answer:")
@@ -685,7 +795,9 @@ def cmd_rule(args, root: Path) -> int:
         need_rules(conn)
         if args.name:
             with conn:
-                rules.owner_words(conn, args.request, None, f"switching the rule {args.name} {args.state}")
+                r = rules.owner_words(conn, args.request, None, f"switching the rule {args.name} {args.state}")
+                if not re.search(r"\b(rules?|proof|approv\w*|gate|switch|turn|stop|without|disable|enable|off|on)\b|חוק|כלל|הוכח|אישור|בלי|כבה|תכבה|לכבות|תפסיק|להפסיק|תדליק|להדליק|תבטל|לבטל", r["text"], re.I) and not rules.says_something(args.because):
+                    raise Refused(f"refused: {r['id']} says nothing about this rule: \"{plan_db.one_line(r['text'], 200)}\". Only the owner's own words about it switch it.")
                 rules.set_meta(conn, f"rule.{args.name}", args.state)
                 rules.event(conn, "-", "rule", None, None, args.by, f"{args.name} {args.state} ({args.request})")
         return say({"ok": True, "rules": {k: {"on": rules.on(conn, k), "what": v} for k, v in rules.RULES.items()}})
@@ -707,6 +819,7 @@ def cmd_restore(args, root: Path) -> int:
     with lock.open("a+") as lf:
         plan_db.lock_file(lf)
         try:
+            top = backup.highest(root)
             r = backup.restore(root, args.from_copy)
         except (OSError, ValueError, sqlite3.Error) as e:
             raise Refused(f"refused: {e}") from None
@@ -714,33 +827,33 @@ def cmd_restore(args, root: Path) -> int:
             plan_db.unlock_file(lf)
     with plan_db.open_db(root) as conn:
         with conn:
+            for k, n in top.items():  # an id that was given once is never given to something else
+                rules.set_meta(conn, f"floor.{k}", str(n))
             rules.event(conn, "-", "restore", None, None, args.by, f"{r['tasks']} tasks from {r['from']}: {args.why}")
         plan_db.render_markdown(conn, root)
     return say({"ok": True, **r})
 
 
 def cmd_setup(args, root: Path) -> int:
-    f = backup.home() / "config.json"
-    c = config()
-    if args.channel:
-        if not args.forget and not is_on(Path(args.root or root)):
-            raise Refused("refused: turn the project on first (`start`), then connect the channel to it")
-        c.setdefault("channels", {}).pop(args.channel, None)
-        if not args.forget:
-            c["channels"][args.channel] = str(Path(args.root or root).resolve())
-        shutil.rmtree(backup.home() / "sessions", ignore_errors=True)
-    if args.auto:
-        c["auto_start"] = args.auto == "on"
-    if args.messages:
-        here = Path(args.root or root).resolve()
-        import shared
-        if store(here) != here and shared.link(store(here)):
-            raise Refused("refused: these messages are on the server; `unshare` first")
-        if not (c.get("messages") or {}).pop(str(here), None):
-            raise Refused("refused: this project does not record messages only")
-    if args.auto or args.channel or args.messages:
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(json.dumps(c, indent=2) + "\n", encoding="utf-8")
+    with change_config() as c:
+        if args.channel:
+            if not args.forget and not is_on(Path(args.root or root)):
+                raise Refused("refused: turn the project on first (`start`), then connect the channel to it")
+            c.setdefault("channels", {}).pop(args.channel, None)
+            if not args.forget:
+                c["channels"][args.channel] = str(Path(args.root or root).resolve())
+            shutil.rmtree(backup.home() / "sessions", ignore_errors=True)
+        if args.auto:
+            c["auto_start"] = args.auto == "on"
+        if args.timezone:
+            c["timezone"] = args.timezone
+        if args.messages:
+            here = Path(args.root or root).resolve()
+            import shared
+            if store(here) != here and shared.link(store(here)):
+                raise Refused("refused: these messages are on the server; `unshare` first")
+            if not (c.get("messages") or {}).pop(str(here), None):
+                raise Refused("refused: this project does not record messages only")
     return say({"ok": True, "auto_start": bool(c.get("auto_start")), "channels": c.get("channels", {}), "what": "on: every git project without a plan gets one in its first conversation"})
 
 
@@ -879,6 +992,7 @@ def add_commands(sub) -> None:
     p.add_argument("file", nargs="*", help="what the chat tools returned, saved as it is; without a file, the conversations on this computer are read")
     p.add_argument("--messages", help=argparse.SUPPRESS)
     p.add_argument("--silent", help=argparse.SUPPRESS)
+    p.add_argument("--whole", action="store_true", help="the project's chat and every thread active since the last time were read, whole")
     p.add_argument("--from-chat", action="store_true", help=argparse.SUPPRESS)
     by(p, required=False)
     p.set_defaults(fn=cmd_compare)
@@ -903,6 +1017,7 @@ def add_commands(sub) -> None:
     p = sub.add_parser("approve", help="The owner tried it and said yes, in a message of theirs")
     p.add_argument("id")
     p.add_argument("--request", required=True, help="the message where the owner says so")
+    p.add_argument("--because", help="when it was refused and is a yes: how the words say that it works")
     by(p)
     p.set_defaults(fn=cmd_approve)
 
@@ -914,6 +1029,7 @@ def add_commands(sub) -> None:
     p.add_argument("name", nargs="?", choices=tuple(rules.RULES))
     p.add_argument("state", nargs="?", choices=("on", "off"), default="on")
     p.add_argument("--request")
+    p.add_argument("--because", help="when it was refused and is right: how the words are about this rule")
     by(p, False)
     p.set_defaults(fn=cmd_rule)
 
@@ -928,6 +1044,7 @@ def add_commands(sub) -> None:
 
     p = sub.add_parser("setup", help="Computer-wide setting: start by itself in every git project")
     p.add_argument("--auto", choices=("on", "off"))
+    p.add_argument("--timezone", metavar="Asia/Jerusalem", help="where the owner is, on a server whose clock is elsewhere: decides what is due today")
     p.add_argument("--channel", help="a claude.ai project (chan_...) whose sessions work on one project from another folder")
     p.add_argument("--root", help="that project's folder")
     p.add_argument("--forget", action="store_true", help="disconnect the channel")

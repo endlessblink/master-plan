@@ -24,10 +24,21 @@ STATUS_WORD = re.compile(
     r"need|pending|implement|deploy|decision|disabled|✅|🔄|👀|⏸|בוצע|הושלם|בעבודה|ממתין|חסום|פתוח", re.I)
 
 
-def plain(s: str) -> str:
+def plain(s: str, title: bool = False) -> str:
+    """Without the marks of markdown. In a title the names in it stay whole: `code`, __init__."""
     s = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", s)
-    s = re.sub(r"(\*\*|__|~~|`)", "", s)
+    s = re.sub(r"\*\*|~~", "", s)
+    s = re.sub(r"(?<!\w)__(?=\S)([^_]*\s[^_]*?)__(?!\w)", r"\1", s)
+    s = s if title and s.count("`") % 2 == 0 else s.replace("`", "")
     return re.sub(r"\s+", " ", s).strip(" \t|")
+
+
+FINISHED = (r"done|completed?|fixed|shipped|live|closed|released|finished|dropped|superseded|cancell?ed|won.?t(?: do| fix)?|בוצע|הושלם")
+
+
+def finished(s: str) -> bool:
+    """The text says that something is finished, and does not only hold such a word: `Live`, `Done (2026)`, `Closed items`, not `Live chat` or `Closed captions`."""
+    return bool(re.search(rf"(?<![\w-])(?:{FINISHED})(?=\s*(?:$|[^\w\s]|\d|(?:in|on|since|by|at|for|to|and|with|from|via|as|but|tasks?|items?|work|features?|bugs?|issues?|list|log|archive|this|last|today|yesterday|recently|v\d)\b))", s, re.I))
 
 
 def status_of(raw: str) -> str | None:
@@ -42,7 +53,7 @@ def status_of(raw: str) -> str | None:
         return "dropped"
     if re.search(r"in[ _-]?progress|working|\bactive\b|\bwip\b|🔄|בעבודה", s):
         return "in_progress"
-    if re.search(r"block|paus|wait|review|verif|on hold|👀|⏸|ממתין|חסום", s):
+    if re.search(r"block|paus|wait|\breview|verif|on hold|👀|⏸|ממתין|חסום", s):
         return "blocked"
     if re.search(r"\bdone\b|complete|fixed|shipped|\blive\b|closed|released|✅|בוצע|הושלם", s):
         return "done"
@@ -70,10 +81,10 @@ def split_heading(text: str) -> tuple[str | None, str, str | None, bool]:
     struck = text.lstrip().startswith("~~")
     m = LEAD_ID.match(text)
     tid = m.group(1) if m else None
-    rest = plain(text[m.end():] if m else text).lstrip(":-–—. ")
+    rest = plain(text[m.end():] if m else text, title=True).lstrip(":-–—. ")
     raw = None
     p = re.search(r"\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)\s*$", rest)
-    if p and status_of(p.group(1)):
+    if p and status_of(p.group(1)) and (status_of(p.group(1)) not in ("done", "dropped") or finished(p.group(1))):
         raw, rest = p.group(1), rest[:p.start()]
     elif re.search(r"✅\s*$|^✅", rest):
         raw = "✅"
@@ -119,10 +130,8 @@ def section_status(title: str) -> str:
     s = title.casefold()
     if re.search(r"in progress|active work|working|now\b", s):
         return "in_progress" if "progress" in s else "open"
-    if re.search(r"\bdone\b|completed|finished|shipped|\blive\b|closed", s) and not re.search(r"\bnot\b", s):
-        return "done"
-    if re.search(r"dropped|cancel|supersed", s):
-        return "dropped"
+    if finished(title) and not re.search(r"\bnot\b", s):
+        return "dropped" if re.search(r"dropped|cancel|supersed|won.?t", s) else "done"
     if re.search(r"blocked|waiting|paused|on hold", s):
         return "blocked"
     return "open"
@@ -215,6 +224,9 @@ def parse(text: str) -> Plan:
             status = "done" if mark in "xX" else ("in_progress" if mark in "~-" else (status_of(raw) if raw else None))
             if struck and not status:
                 status = "done"
+            if mark == " " and raw and status in ("done", "dropped"):
+                plan.conflicts.append(f"{tid or title}: an empty box, and \"{plain(raw)}\" on line {no}; kept open")
+                status = "open"
             # An empty box is open whatever section it stands in.
             t = plan.put(tid, title or plain(body), status or "open", no, raw=raw, lane=lane, parent=parent, priority=priority_of(body))
             if t is not parent:
@@ -285,9 +297,9 @@ def add_row(plan: Plan, row: list[str], cols: dict[str, int], no: int, lane: str
         else:
             taken = {id_at, cols.get("status"), cols.get("priority"), cols.get("deps")}
             title_at = next((k for k in range(len(row)) if k not in taken and plain(row[k])), None)
-            title = plain(row[title_at]) if title_at is not None else ""
+            title = plain(row[title_at], title=True) if title_at is not None else ""
     else:
-        title = plain(row[title_at])
+        title = plain(row[title_at], title=True)
     raw = cell("status")
     if not cols:  # a table without a header row: find what is recognisable
         raw = next((c for k, c in enumerate(row) if k not in (id_at, title_at) and len(plain(c)) < 40 and status_of(c)), "")

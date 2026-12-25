@@ -20,6 +20,7 @@ import base64
 import contextlib
 import gzip
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -35,6 +36,7 @@ import threading
 import time
 import uuid
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import backup
@@ -47,6 +49,8 @@ TEMP_ID = re.compile(r"\b[TR]-9\d{6,}\b")
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,40}")
 QUIET = 20  # seconds without a new try after the server did not answer, so that offline work is not slow
 BATCH, KEEP_OUT = 40, 20_000
+LOAD = 700_000  # bytes in one request, unless one operation alone is larger
+TRIES = 30  # how often a message the server cannot store is sent before it steps aside
 WORK = 4  # seconds the server works on one request; the rest of a long line goes with the next one
 
 SCHEMA = """
@@ -96,21 +100,25 @@ def state(root: Path) -> dict:
 
 
 def set_state(root: Path, **new) -> dict:
-    f = state_file(root)
-    f.parent.mkdir(parents=True, exist_ok=True)
     s = {**state(root), **new}
+    write_state(state_file(root), s)
+    return s
+
+
+def write_state(f: Path, s: dict) -> None:
+    f.parent.mkdir(parents=True, exist_ok=True)
     part = f.with_name(f"{f.name}.{os.getpid()}.{threading.get_ident()}.part")
     part.write_text(json.dumps(s), encoding="utf-8")
-    part.replace(f)
-    return s
+    backup.put(part, f)
 
 
 def temp_id(prefix: str) -> str:
     """An id nobody else can give: this computer's number and a counter that never goes back."""
     f = Path(os.environ["MASTER_PLAN_OFFLINE"])
     s = json.loads(f.read_text(encoding="utf-8"))
-    s["seq"] = s.get("seq", 0) + 1
-    f.write_text(json.dumps(s), encoding="utf-8")
+    # Without the counter (its file was lost) it goes on from the clock, which is past every number given before.
+    s["seq"] = max(s["seq"] if isinstance(s.get("seq"), int) else int(time.time()) - 1_790_000_000, 0) + 1
+    write_state(f, s)
     return f"{prefix}-9{s['n']:02d}{s['seq']:04d}"
 
 
@@ -136,30 +144,15 @@ def one_at_a_time(root: Path, wait: float):
     """Operations of this project leave this computer one after the other."""
     f = state_file(root).with_suffix(".lock")
     f.parent.mkdir(parents=True, exist_ok=True)
-    end = time.monotonic() + wait
     with f.open("a+") as lf:
-        while True:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    lf.seek(0)
-                    msvcrt.locking(lf.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError:
-                if time.monotonic() > end:
-                    raise Unreachable("another conversation here is still busy with the list") from None
-                time.sleep(0.05)
+        try:
+            backup.lock(lf, wait)
+        except TimeoutError:
+            raise Unreachable("another conversation here is still busy with the list") from None
         try:
             yield
         finally:
-            if os.name == "nt":
-                lf.seek(0)
-                msvcrt.locking(lf.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(lf, fcntl.LOCK_UN)
+            backup.unlock(lf)
 
 
 def post(l: dict, body: dict, timeout: float) -> dict:
@@ -170,10 +163,13 @@ def post(l: dict, body: dict, timeout: float) -> dict:
     try:
         req = urllib.request.Request(l["url"].rstrip("/") + "/sync", json.dumps(body, ensure_ascii=False).encode(), head)
         with urllib.request.build_opener(remote.NoRedirect).open(req, timeout=timeout) as r:
-            return json.loads(r.read().decode())
+            got = json.loads(r.read().decode())
+            if not isinstance(got, dict) or not isinstance(got.get("results"), list):
+                raise ValueError("answer")
+            return got
     except urllib.error.HTTPError as e:
         raise Unreachable("the key was refused" if e.code in (401, 403) else f"the task server answered {e.code}") from None
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, http.client.HTTPException) as e:  # the last one: cut off in the middle of the answer
         raise Unreachable(f"no answer from the task server ({type(e).__name__})") from None
 
 
@@ -198,13 +194,62 @@ def waiting(root: Path) -> list[dict]:
         out = []
         for r in conn.execute("select op_id, op from outbox order by seq"):
             made = [x[0] for x in conn.execute("select id from op_made where op_id = ? order by seq", (r["op_id"],))]
-            out.append({**json.loads(r["op"]), "late": True, "made": made})
+            out.append({**json.loads(r["op"]), "late": True, "made": made, "made_of": {i: marks(conn, i) for i in made}})
     return out
 
 
+def marks(conn, i: str) -> str:
+    """What a thing is, whatever its id: a task by its title, a message by its key."""
+    r = conn.execute("select title from tasks where id = ?" if i.startswith("T") else "select text_hash from requests where id = ?", (i,)).fetchone()
+    return hashlib.sha256(str(r[0]).encode()).hexdigest() if r else ""
+
+
+def one_load(todo: list) -> list:
+    """As many operations as go together, by number and by size; one that is large goes alone."""
+    n = size = 0
+    for op in todo[:BATCH]:
+        size += len(json.dumps(op, ensure_ascii=False).encode("utf-8", "replace"))
+        if n and size > LOAD:
+            break
+        n += 1
+    return todo[:n]
+
+
+def mend(root: Path) -> None:
+    """The copy here is damaged: it is moved aside and the whole list comes from the server. What waited in it is read if it can be."""
+    import plan_db
+    db, left = root / ".watchpost" / "db.sqlite", []
+    try:
+        with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=5)) as c:
+            left = c.execute("select op_id, op from outbox order by seq").fetchall()
+    except sqlite3.Error:
+        pass
+    stamp = f"damaged-{time.strftime('%Y%m%dT%H%M%S')}"
+    for end in ("", "-wal", "-shm"):
+        f = db.with_name(db.name + end)
+        if f.exists():
+            f.rename(db.with_name(f"db.{stamp}.sqlite{end}"))
+    set_state(root, rev="")
+    print(f"master-plan: the copy of the list on this computer was damaged; it is kept as db.{stamp}.sqlite and a new one comes from the server", file=sys.stderr)
+    with plan_db.open_db(root) as conn:
+        with conn:
+            conn.executemany("insert or ignore into outbox (op_id, op, state) values (?, ?, 'waits')", left)
+
+
 def exchange(root: Path, l: dict, ops: list[dict], timeout: float = 40, always: bool = False) -> list[dict]:
+    try:
+        return send(root, l, ops, timeout, always)
+    except sqlite3.OperationalError:
+        raise
+    except sqlite3.DatabaseError:
+        mend(root)
+        return send(root, l, ops, timeout, True)
+
+
+def send(root: Path, l: dict, ops: list[dict], timeout: float, always: bool) -> list[dict]:
     """Send what waits and then `ops`; bring the copy here up to date. Returns the answers to `ops`. Raises Unreachable."""
     import plan_db
+    import rules
     s = state(root)
     if not always and s.get("quiet_until", 0) > time.time():
         raise Unreachable(s.get("why") or "no answer from the task server")
@@ -216,14 +261,22 @@ def exchange(root: Path, l: dict, ops: list[dict], timeout: float = 40, always: 
             while True:
                 if not always and time.monotonic() > end:
                     raise Unreachable(f"the changes that waited are still on their way ({len(todo)} left)")
-                part = todo[:BATCH]
-                got = post(l, {"project": l["project"], "replica": l["replica"], "ops": part, "have": s.get("rev", ""), "more": len(todo) > len(part)},
+                part = one_load(todo)
+                got = post(l, {"project": l["project"], "replica": l["replica"], "ops": part, "have": s.get("rev", ""), "now": rules.now_iso(), "utc_offset": time.localtime().tm_gmtoff // 60, "more": len(todo) > len(part)},
                            timeout if always else max(2.0, end - time.monotonic()))
+                if not got["results"] and part:
+                    raise Unreachable("the task server took nothing of what was sent")
                 todo = todo[len(got["results"]):]
-                answers += [r for r in got["results"] if r["id"] in {o["id"] for o in ops}]
+                mine = {o["id"] for o in ops}
+                answers += [r for r in got["results"] if r["id"] in mine]
+                kinds = {o["id"]: o["kind"] for o in part}
+                refused = [r["id"] for r in got["results"] if r["code"] and kinds.get(r["id"]) != "command" and r["id"] not in mine]
                 with plan_db.open_db(root) as conn:
                     with conn:
-                        conn.executemany("delete from outbox where op_id = ?", [(r["id"],) for r in got["results"]])
+                        conn.executemany("delete from outbox where op_id = ?", [(r["id"],) for r in got["results"] if r["id"] not in refused])
+                        gave_up = not_stored(conn, root, refused)
+                if refused and not gave_up:
+                    raise Unreachable("the task server could not store a message that waits here")
                 if not todo:
                     break
             ops = []
@@ -237,6 +290,24 @@ def exchange(root: Path, l: dict, ops: list[dict], timeout: float = 40, always: 
     except Unreachable as e:
         set_state(root, quiet_until=time.time() + QUIET, why=str(e))
         raise
+
+
+def not_stored(conn, root: Path, ids: list) -> bool:
+    """A message the server could not store stays in line. After many tries it steps aside, so that it does not hold everything behind it;
+    the file it is kept in is named to every conversation (`overview`). True when none is left in line."""
+    left = False
+    for i in ids:
+        op = json.loads(conn.execute("select op from outbox where op_id = ?", (i,)).fetchone()[0])
+        op["tries"] = op.get("tries", 0) + 1
+        if op["tries"] < TRIES:
+            conn.execute("update outbox set op = ? where op_id = ?", (json.dumps(op, ensure_ascii=False), i))
+            left = True
+            continue
+        f = backup.home() / "not-stored" / f"{backup.folder(root).name}-{i}.json"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(op, ensure_ascii=False), encoding="utf-8")
+        conn.execute("delete from outbox where op_id = ?", (i,))
+    return not left
 
 
 def take(root: Path, packed: bytes, got: dict) -> None:
@@ -327,11 +398,12 @@ def spoken_for(argv: list) -> tuple[list, str]:
     return rest, by
 
 
-def seen_commits(argv: list, where: Path) -> list:
-    """The full names of the commits in the command that exist in the code here. The server has no code, so this is checked where the code is."""
+def seen_commits(argv: list, where: Path) -> dict:
+    """The full names and dates of the commits in the command that exist in the code here. The server has no code, so this is checked where the code is."""
     import rules
     given = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--commit"] + [a.split("=", 1)[1] for a in argv if a.startswith("--commit=")]
-    return [full for g in given if (full := rules.full_commit(where, g))]
+    found = [full for g in given if (full := rules.full_commit(where, g))]
+    return {"commits": found, "dates": {c: rules.commit_date(where, c) for c in found}}
 
 
 def count_waiting(root: Path) -> int:
@@ -373,7 +445,7 @@ def command(argv: list, root: Path, l: dict, me: str) -> int:
                 code, out = run_here(argv, root, by)
                 sys.stdout.write(out)
                 return code
-            op = new_op("command", by, argv=argv, commits=seen_commits(argv, root), tasks=os.environ.get("MASTER_PLAN_SEEN_TASKS", ""))
+            op = new_op("command", by, argv=argv, **seen_commits(argv, root), tasks=os.environ.get("MASTER_PLAN_SEEN_TASKS", ""))
             why = ""
             try:
                 r = exchange(root, l, [op])[0]
@@ -412,7 +484,7 @@ def hook(p: dict, root: Path, l: dict, tool: str, first: bool, run) -> None:
     sent = {k: p[k] for k in ("hook_event_name", "session_id", "prompt", "user_prompt", "agent_id", "delivery", "source", "turn_id", "stop_hook_active") if k in p}
     op = new_op("hook", me, event={**sent, "first": first, "missed": list(dict.fromkeys(t for _, t in missed)), "codex": me.startswith("codex:")}, tool=tool, automated=automated)
     p["missed"] = op["event"]["missed"]
-    with one_at_a_time(root, 9):
+    with one_at_a_time(root, 6):
         try:
             r = exchange(root, l, [op], timeout=8)[0]
             if r["code"] == 0:
@@ -449,9 +521,28 @@ def packed(root: Path) -> bytes:
         return f.read_bytes()
 
 
+def clock_late(now) -> float:
+    """How many seconds that computer's clock is behind this one; a few seconds are the way here."""
+    try:
+        d = datetime.now(timezone.utc).timestamp() - datetime.strptime(str(now), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return 0
+    return d if abs(d) > 30 else 0
+
+
+def shifted(op: dict, late: float) -> dict:
+    """The operation with its time on this clock."""
+    try:
+        at = datetime.strptime(str(op.get("at")), "%Y-%m-%dT%H:%M:%SZ") + timedelta(seconds=late)
+    except (ValueError, OverflowError):
+        return op
+    return {**op, "at": at.strftime("%Y-%m-%dT%H:%M:%SZ")} if late else op
+
+
 def do_sync(p: dict, root: Path) -> dict:
     """The operations of one computer, in order, each once; then the state, when that computer does not have it yet."""
     import plan_db
+    import rules
     replica, ops = str(p.get("replica") or ""), p.get("ops")
     if not re.fullmatch(r"[A-Za-z0-9._-]{4,80}", replica) or not isinstance(ops, list) or len(ops) > BATCH + 1:
         raise ValueError("sync")
@@ -463,11 +554,15 @@ def do_sync(p: dict, root: Path) -> dict:
                 conn.execute("insert or ignore into replicas (name, n) values (?, (select coalesce(max(n), 0) + 1 from replicas))", (replica,))
                 conn.execute("update ops set out = '', err = '' where at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-7 days') and out || err != ''")
             n = conn.execute("select n from replicas where name = ?", (replica,)).fetchone()[0]
+            with conn:
+                if isinstance(p.get("utc_offset"), int) and abs(p["utc_offset"]) <= 900 and rules.meta(conn, "utc_offset") != str(p["utc_offset"]):
+                    rules.set_meta(conn, "utc_offset", str(p["utc_offset"]))  # the owner's computer says what day it is for them
+        late = clock_late(p.get("now"))
         end, results = time.monotonic() + WORK, []
         for op in ops:
             if results and time.monotonic() > end:
                 break
-            results.append(apply(root, replica, op))
+            results.append(apply(root, replica, shifted(op, late)))
         if p.get("more") or len(results) < len(ops):
             return {"results": results, "n": n}
         data = packed(root)
@@ -475,17 +570,32 @@ def do_sync(p: dict, root: Path) -> dict:
     return {"results": results, "n": n, "rev": rev, **({} if rev == p.get("have") else {"db": base64.b64encode(gzip.compress(data, 5)).decode()})}
 
 
+FLAGS = {"--right", "--wrong", "--force", "--no-plan-write", "--write-plan", "--json", "--stale", "--all", "--apply", "--from-chat", "--whole"}
+
+
+def subject(argv: list) -> str:
+    """What the command is about, wherever it stands between the options."""
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if not a.startswith("--"):
+            return a
+        i += 1 if a in FLAGS or "=" in a else 2
+    return ""
+
+
 def clash(conn, replica: str, op: dict, argv: list, names: list) -> str:
     """Why an operation that waited cannot simply be applied now; empty when it can."""
     for c in conn.execute("select id, names from conflicts where replica = ? and state = 'open' order by id", (replica,)):
         if set(json.loads(c["names"])) & set(names):
             return f"it follows C-{c['id']}, which is not decided"
-    if argv[0] not in CHECKED or len(argv) < 2:
+    tid = subject(argv)
+    if argv[0] not in CHECKED or not tid:
         return ""
     e = conn.execute(f"select e.agent, e.action, e.reason, e.at from plan_events e left join op_events m on m.event_id = e.id left join ops o on o.id = m.op_id "
                      f"where e.task_id = ? and e.id > ? and e.action in ({','.join('?' * len(CHANGES))}) and coalesce(o.replica, '') != ? order by e.id desc limit 1",
-                     (argv[1].upper(), int(op.get("base") or 0), *CHANGES, replica)).fetchone()
-    return f"{e['agent']} changed {argv[1]} at {e['at']} ({e['action']}: {(e['reason'] or '')[:300]}), after this computer lost the connection" if e else ""
+                     (tid.upper(), int(op.get("base") or 0), *CHANGES, replica)).fetchone()
+    return f"{e['agent']} changed {tid} at {e['at']} ({e['action']}: {(e['reason'] or '')[:300]}), after this computer lost the connection" if e else ""
 
 
 def apply(root: Path, replica: str, op: dict) -> dict:
@@ -498,7 +608,7 @@ def apply(root: Path, replica: str, op: dict) -> dict:
     made = [x for x in op.get("made") or [] if isinstance(x, str) and TEMP_ID.fullmatch(x)]
     late, at = bool(op.get("late")), min(str(op.get("at") or rules.now_iso())[:20], rules.now_iso())
     argv = [str(a) for a in op.get("argv") or []]
-    if kind == "command" and (not argv or argv[0] not in door.COMMANDS):
+    if kind == "command" and (not argv or argv[0] not in door.COMMANDS or argv[0] == "compare" and "--messages" not in argv):
         return {"id": oid, "code": 2, "out": "", "err": "refused: not a command for here\n"}
 
     def finish(conn, code: int, out: str, err: str) -> dict:
@@ -506,13 +616,14 @@ def apply(root: Path, replica: str, op: dict) -> dict:
         return {"id": oid, "code": code, "out": out, "err": err}
 
     def pair(conn) -> None:
+        """The ids given there and the ids given here, by what each thing is. By order alone, one thing that was here already would shift all the others."""
         real = [r[0] for r in conn.execute("select id from op_made where op_id = ? order by seq", (oid,))]
-        conn.executemany("insert or ignore into aliases (old, new) values (?, ?)", list(zip(made, real)))
+        conn.executemany("insert or ignore into aliases (old, new) values (?, ?)", pairs(conn, made, op.get("made_of"), real))
 
     def conflict(conn, why: str) -> dict:
-        names = sorted(set(re.findall(r"\b[TR]-\d+\b", " ".join(argv[1:2]).upper())) | set(made))
+        names = sorted(set(re.findall(r"\b[TR]-\d+\b", subject(argv).upper())) | set(made))
         conn.execute("insert into conflicts (op_id, replica, session, op, names, why, at) values (?, ?, ?, ?, ?, ?, ?)",
-                     (oid, replica, session, json.dumps({"argv": argv, "commits": op.get("commits") or [], "made": made, "tasks": str(op.get("tasks") or "")[:20000]}, ensure_ascii=False), json.dumps(names), why, at))
+                     (oid, replica, session, json.dumps({"argv": argv, "commits": op.get("commits") or [], "dates": op.get("dates") or {}, "made": made, "made_of": op.get("made_of"), "tasks": str(op.get("tasks") or "")[:20000]}, ensure_ascii=False), json.dumps(names), why, at))
         return finish(conn, 9, "", f"not applied: {why}\n")
 
     with plan_db.open_db(root) as conn:
@@ -528,12 +639,12 @@ def apply(root: Path, replica: str, op: dict) -> dict:
             else:
                 conn.execute("insert into ops (id, replica, session, what, at, state) values (?, ?, ?, ?, ?, 'started')", (oid, replica, session, argv[0] if argv else kind, at))
             if late and kind == "command":
-                why = clash(conn, replica, op, argv, argv[1:2] + made)
+                why = clash(conn, replica, op, argv, [subject(argv)] + made)
                 if why:
                     return conflict(conn, why)
     env = {"MASTER_PLAN_OP": oid, "MASTER_PLAN_AT": at, "MASTER_PLAN_ROOT": str(root)}
     if kind == "command":
-        r = door.child("mp.py", ["--cwd", str(root), *argv], "", {**env, "MASTER_PLAN_BY": session, "MASTER_PLAN_SEEN_COMMITS": seen(op), "MASTER_PLAN_SEEN_TASKS": str(op.get("tasks") or "")[:20000]})
+        r = door.child("mp.py", ["--cwd", str(root), *argv], "", {**env, "MASTER_PLAN_BY": session, "MASTER_PLAN_SEEN_COMMITS": seen(op), "MASTER_PLAN_SEEN_DATES": dates(op), "MASTER_PLAN_SEEN_TASKS": str(op.get("tasks") or "")[:20000]})
     elif kind == "hook" and isinstance(op.get("event"), dict) and op["event"].get("hook_event_name") in door.EVENTS:
         event = {**op["event"], "cwd": str(root)}
         event.pop("transcript_path", None)
@@ -557,6 +668,26 @@ def apply(root: Path, replica: str, op: dict) -> dict:
                 conn.execute("delete from ops where id = ?", (oid,))
                 return {"id": oid, "code": 1, "out": "", "err": ""}
             return finish(conn, r.returncode, r.stdout, r.stderr)
+
+
+def pairs(conn, made: list, what, real: list) -> list:
+    if not isinstance(what, dict):  # a computer with an earlier version
+        return list(zip(made, real))
+    out, left = [], list(real)
+    for old in made:
+        w = what.get(old)
+        new = next((r for r in left if r[0] == old[0] and marks(conn, r) == w), None)
+        if not new and old.startswith("R"):  # stored before, by another way
+            new = next((r[0] for r in conn.execute("select id, text_hash from requests order by rowid desc") if hashlib.sha256(str(r[1]).encode()).hexdigest() == w), None)
+        if new:
+            out.append((old, new))
+            left = [r for r in left if r != new]
+    return out
+
+
+def dates(op: dict) -> str:
+    given = op.get("dates") if isinstance(op.get("dates"), dict) else {}
+    return ",".join(f"{c}={d}" for c, d in given.items() if re.fullmatch(r"[a-f0-9]{40,64}", str(c)) and re.fullmatch(r"[0-9TZ:-]{20}", str(d)))
 
 
 def seen(op: dict) -> str:
@@ -599,7 +730,7 @@ def cmd_conflict(args, root: Path) -> int:
         before = conn.execute("select coalesce(max(seq), 0) from op_made").fetchone()[0]
     out = ""
     if args.apply:
-        os.environ.update(MASTER_PLAN_SEEN_COMMITS=seen(c["op"]), MASTER_PLAN_SEEN_TASKS=c["op"].get("tasks") or "")
+        os.environ.update(MASTER_PLAN_SEEN_COMMITS=seen(c["op"]), MASTER_PLAN_SEEN_DATES=dates(c["op"]), MASTER_PLAN_SEEN_TASKS=c["op"].get("tasks") or "")
         code, out = run_here(argv, root, c["session"])
         if code:
             return code
@@ -607,7 +738,7 @@ def cmd_conflict(args, root: Path) -> int:
         with conn:
             if args.apply:
                 real = [r[0] for r in conn.execute("select id from op_made where seq > ? and op_id = ? order by seq", (before, os.environ.get("MASTER_PLAN_OP", "")))]
-                conn.executemany("insert or ignore into aliases (old, new) values (?, ?)", list(zip(c["op"].get("made") or [], real)))
+                conn.executemany("insert or ignore into aliases (old, new) values (?, ?)", pairs(conn, c["op"].get("made") or [], c["op"].get("made_of"), real))
             conn.execute("update conflicts set state = ?, decided = ? where id = ?", ("applied" if args.apply else "dropped", f"{args.by}: {args.why}", int(c["id"][2:])))
             rules.event(conn, (json.loads(c["names"]) or ["-"])[0], "conflict", None, None, args.by, f"{c['id']} {'applied' if args.apply else 'dropped'}: {args.why}")
         plan_db.render_markdown(conn, root)
@@ -645,16 +776,24 @@ def cmd_host(args, root: Path) -> int:
     from rules import Refused
     if not NAME.fullmatch(args.name):
         raise Refused("refused: a project's name here is small letters, digits and -")
-    c = master_plan.config()
+    with master_plan.change_config() as c:
+        return host(args, c)
+
+
+def host(args, c: dict) -> int:
+    import door
+    from rules import Refused
     known, keys, place = c.setdefault("channels", {}), c.setdefault("keys", {}), backup.home() / "projects" / args.name
+    if args.is_here:
+        print(json.dumps({"here": args.name in known}))
+        return 0
     if args.remove:
-        if known.get(args.name) != str(place):
-            raise Refused(f"refused: there is no project {args.name} here")
+        if known.get(args.name) != str(place) or args.ticket and (c.get("tickets") or {}).get(args.name) != args.ticket:
+            raise Refused(f"refused: there is no project {args.name} here" + (" from this move" if args.ticket else ""))
         gone = {k for k, r in known.items() if r == str(place)}
         c["channels"] = {k: r for k, r in known.items() if k not in gone}
         for k in keys.values():
             k["channels"] = [x for x in k["channels"] if x not in gone]
-        door.save(c)
         aside = place.with_name(f"{args.name}.removed-{time.strftime('%Y%m%dT%H%M%S')}-{secrets.token_hex(2)}")
         place.rename(aside)
         print(json.dumps({"ok": True, "kept_as": str(aside)}))
@@ -687,16 +826,17 @@ def cmd_host(args, root: Path) -> int:
         raise e if isinstance(e, Refused) else Refused(f"refused: the list did not arrive whole ({type(e).__name__})") from None
     for x in names:
         known[x] = str(place)
+    if args.ticket:
+        c.setdefault("tickets", {})[args.name] = args.ticket
     out: dict = {"ok": True, "contents": what}
-    if args.computer in keys:
+    if args.computer in keys and not (args.fresh_key and keys[args.computer].get("computer")):
         if not keys[args.computer].get("computer"):
             raise Refused(f"refused: {args.computer} is a key for conversations, not for a computer")
     else:
-        out["key"] = door.new_key(c, args.computer, [])
+        out["key"] = door.new_key(c, args.computer, (keys.get(args.computer) or {}).get("channels") or [])
         keys[args.computer]["computer"] = True
     for k in {args.computer, *args.open_to}:
         keys[k]["channels"] = sorted({*keys[k]["channels"], *names})
-    door.save(c)
     print(json.dumps(out))
     return 0
 
@@ -733,15 +873,20 @@ def cmd_share(args, root: Path) -> int:
         code, _ = run_here(["start"], root, args.by or "")
         if code or not master_plan.is_on(root):
             raise Refused("refused: this project could not be turned on, so it was not connected")
-    computer = server.get("computer") or f"computer-{secrets.token_hex(3)}"
-    hosted = False
+    # Written down before the server is asked, so that a move that was cut off midway can be taken up again.
+    with master_plan.change_config() as c:
+        begun = c.setdefault("moving", {}).setdefault(str(root), {"name": args.name, "computer": server.get("computer") or f"computer-{secrets.token_hex(3)}", "ticket": secrets.token_hex(16)})
+        again, begun["name"] = begun["name"], args.name
+    computer, hosted = server.get("computer") or begun["computer"], False
     try:
+        with contextlib.suppress(Refused):  # nothing there with this ticket: nothing was left over
+            ask_admin(admin, ["host", again, "--remove", "--ticket", begun["ticket"]])
         with plan_db.open_db(root) as conn:  # nobody writes here until the list has moved
             backup.after_write(conn, root)
             kept = backup.folder(root) / f"before-share-{time.strftime('%Y%m%dT%H%M%S')}.sqlite"
             backup.copy(conn, kept)
             was = contents(conn)
-            got = ask_admin(admin, ["host", args.name, "--computer", computer, *(x for ch in args.channel for x in ("--channel", ch)), *(x for k in args.open_to for x in ("--open-to", k))],
+            got = ask_admin(admin, ["host", args.name, "--computer", computer, "--ticket", begun["ticket"], *([] if server.get("key") else ["--fresh-key"]), *(x for ch in args.channel for x in ("--channel", ch)), *(x for k in args.open_to for x in ("--open-to", k))],
                             kept.read_bytes())
             hosted = True
             if got["contents"] != was:
@@ -749,11 +894,11 @@ def cmd_share(args, root: Path) -> int:
             key = got.get("key") or server.get("key")
             if not key:
                 raise Refused("refused: the server knows this computer, but its key is not here")
-            c = master_plan.config()
-            c["server"] = {"url": url, "admin": admin, "computer": computer, "key": key}
-            c.setdefault("shared", {})[str(root)] = {"url": url, "key": key, "project": args.name, "replica": f"{computer}-{secrets.token_hex(4)}"}
-            door.save(c)
-            set_state(root, rev="", base=0, quiet_until=0)
+            with master_plan.change_config() as c:
+                c["server"] = {"url": url, "admin": admin, "computer": computer, "key": key}
+                c.setdefault("shared", {})[str(root)] = {"url": url, "key": key, "project": args.name, "replica": f"{computer}-{secrets.token_hex(4)}"}
+                (c.get("moving") or {}).pop(str(root), None)
+            set_state(root, rev="", base=0, quiet_until=0, seq=0)
         exchange(root, link(root), [], always=True)
         with plan_db.open_db(root) as conn:
             if contents(conn) != was:
@@ -770,12 +915,10 @@ def cmd_share(args, root: Path) -> int:
 
 def cut(root: Path) -> None:
     """This project's list lives here again: no link, no guard, nothing in line."""
-    import door
     import master_plan
     import plan_db
-    c = master_plan.config()
-    if (c.get("shared") or {}).pop(str(root), None):
-        door.save(c)
+    with master_plan.change_config() as c:
+        (c.get("shared") or {}).pop(str(root), None)
     with plan_db.open_db(root) as conn:
         conn.create_function("master_plan_here", 0, lambda: 1)
         for r in conn.execute("select name from sqlite_master where type = 'trigger' and name like 'only_master_plan_%'").fetchall():
@@ -792,9 +935,17 @@ def cmd_unshare(args, root: Path) -> int:
     import master_plan
     try:
         with one_at_a_time(root, 60):
-            exchange(root, l, [], always=True)
-            ask_admin((master_plan.config().get("server") or {}).get("admin") or "false", ["host", l["project"], "--remove"])
+            admin = (master_plan.config().get("server") or {}).get("admin") or "false"
+            try:
+                exchange(root, l, [], always=True)
+                set_state(root, leaving=True)  # everything is here; from now on the server may let go of it
+                ask_admin(admin, ["host", l["project"], "--remove"])
+            except Unreachable:
+                # Cut off the last time after the server let go of it: only then is what is here the newest.
+                if not state(root).get("leaving") or ask_admin(admin, ["host", l["project"], "--is-here"])["here"]:
+                    raise
             cut(root)
+            set_state(root, leaving=False)
     except Unreachable as e:
         raise Refused(f"refused: {e}. The newest state is on the server, so this waits for the connection.") from None
     with plan_db.open_db(root) as conn:
@@ -859,6 +1010,9 @@ def add_commands(sub) -> None:
     p.add_argument("--channel", action="append", default=[])
     p.add_argument("--open-to", action="append", default=[])
     p.add_argument("--remove", action="store_true", help="disconnect it; its list is kept aside")
+    p.add_argument("--ticket", help=argparse_hidden)
+    p.add_argument("--fresh-key", action="store_true", help="this computer lost its key: make it a new one")
+    p.add_argument("--is-here", action="store_true", help="only say if it is connected")
     p.set_defaults(fn=cmd_host)
 
 

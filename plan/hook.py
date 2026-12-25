@@ -18,6 +18,7 @@ import os
 import re
 import sys
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -31,6 +32,7 @@ UPLOADS = re.compile(r"(?:\s*@\"[^\"\n]+\")*\s*")
 CHANNEL = re.compile(r"<project\b[^>]*(?<![\w-])id=\"(chan_\w+)\"")
 THREAD = re.compile(r"\s*<project_claude_message\b[^>]*(?<![\w-])thread_id=\"cmsg_(\w+)\"")
 OPENED = re.compile(r"\s*<wake\b[^>]*>.*?<thread\b[^>]*(?<![\w-])ts=\"(cmsg_\w+)\"[^>]*?(?:/>|>\s*</thread>)", re.S)
+REMINDERS = re.compile(r"\A(?:\s*<system-reminder>.*?</system-reminder>)+\s*", re.S)
 NO_WORDS = "(a message without words, such as a picture or a file: look at it in the conversation)"
 OWNER_INSIDE = re.compile(r"<(message|cited)\b(?=[^>]*(?:from=\"human\"|author=\"user\"))([^>]*)>(.*?)</\1>", re.S)
 
@@ -106,8 +108,9 @@ def messages(p: dict, since: str = "") -> list:
     """(text, source, key) for each message in the prompt. A relayed message of the owner counts once, by its id, and one
     written before `since` (the day this project was turned on) is quoted history, not a new request."""
     text = str(p.get("prompt") or p.get("user_prompt") or "")
-    if not text.strip():
-        return []
+    if not text.strip():  # a picture alone, on this computer
+        here = p.get("hook_event_name") == "UserPromptSubmit" and not os.environ.get("MASTER_PLAN_URL") and not os.environ.get("MASTER_PLAN_ONLY_CHANNELS")
+        return [(NO_WORDS, "typed", p.get("delivery"))] if here and not is_automated_run(p) else []
     return [(text, "automated", None)] if is_automated_run(p) else sort_out(p, text, since)
 
 
@@ -118,6 +121,8 @@ def sort_out(p: dict, text: str, since: str = "") -> list:
     is not known is never taken for his, which a list of known forms alone cannot promise."""
     if BETWEEN_AGENTS.match(text):
         return [(text, "automated", None)]
+    bare = REMINDERS.sub("", text)
+    text = bare if bare.strip() else text  # what the program put before the owner's words says nothing about who wrote them
     files = UPLOADS.match(text).group(0)
     if AUTOMATED_START.match(text[len(files):]):
         found, old = [], False
@@ -161,6 +166,7 @@ def from_the_conversation(p: dict) -> list:
                         said = "" if any(b.get("type") == "tool_result" for b in said) else "\n".join(b.get("text") or "" for b in said)
                 elif said.get("type") == "queued_command":
                     said = said.get("prompt")
+                said = whole(said)
                 if not isinstance(said, str) or not AUTOMATED_START.match(said[len(UPLOADS.match(said).group(0)):]):
                     continue
                 found += [(attr(a, "id"), said) for _, a, _ in OWNER_INSIDE.findall(said) if attr(a, "id").startswith("cmsg_")]
@@ -213,41 +219,90 @@ def spool_file(root: Path) -> Path:
     return backup.home() / "spool" / (backup.folder(root).name + ".jsonl")
 
 
-def spool(root: Path, me: str, found: list, why: str) -> None:
+OWN = ".now-"  # a message whose own hook is still at work; anyone else leaves it alone for a minute
+
+
+def spool(root: Path, me: str, found: list, why: str = "", now: bool = False) -> Path | None:
+    """The messages in a file of their own, written before the lock, the database and the network, so that nothing that happens there loses one."""
+    if not found:
+        return None
     f = spool_file(root)
+    f = f.with_name(f"{f.name}{OWN if now else '.'}{time.time_ns()}-{os.getpid()}")
     f.parent.mkdir(parents=True, exist_ok=True)
-    with f.open("a", encoding="utf-8") as out:
-        for text, source, key in found:
-            out.write(json.dumps({"text": text, "source": source, "key": key or f"spool:{me}:{time.time_ns()}", "session": me, "why": why}, ensure_ascii=False) + "\n")
+    with f.open("w", encoding="utf-8", errors="replace") as out:
+        for n, (text, source, key) in enumerate(found):
+            out.write(json.dumps({"text": text, "source": source, "key": key or f"spool:{me}:{f.name}:{n}", "session": me, "why": why}, ensure_ascii=False) + "\n")
+    return f
+
+
+def set_aside(root: Path, f: Path | None) -> None:
+    """Its hook gave up: the next one, of any conversation, stores it."""
+    if f and f.exists():
+        f.replace(f.with_name(f.name.replace(OWN, ".")))
+
+
+def spooled(root: Path) -> list:
+    f, out = spool_file(root), []
+    for x in sorted(f.parent.glob(f.name + "*")) if f.parent.exists() else []:
+        try:
+            if not x.name.endswith(".bad") and (OWN not in x.name or time.time() - x.stat().st_mtime > 60):
+                out.append(x)
+        except OSError:
+            pass
+    return out
 
 
 def drain(conn, root: Path) -> int:
+    """Store what was saved aside. Whoever is here holds the project's lock, so one at a time; a file goes only after its messages are stored."""
     import rules
     import shared
-    f = spool_file(root)
-    if not f.exists():
-        return 0
-    taking = f.with_name(f"{f.name}.{os.getpid()}.taking")
-    os.replace(f, taking)
     n = 0
-    with conn:
-        for line in taking.read_text(encoding="utf-8").splitlines():
-            m = json.loads(line)
-            r = rules.record_request(conn, m["text"], m["session"], m["source"], m["key"])
-            n += bool(r)
-            if r and not r.get("also"):
-                shared.queue_request(conn, root, r, m["session"], m["source"], m["key"])
-    taking.unlink()
+    for f in spooled(root):
+        try:
+            lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        bad = []
+        with conn:
+            for line in filter(str.strip, lines):
+                try:
+                    m = json.loads(line)
+                    text, source, key, session = str(m["text"]), str(m["source"]), m["key"], str(m["session"])
+                except (ValueError, KeyError, TypeError):
+                    bad.append(line)
+                    continue
+                r = rules.record_request(conn, text, session, source, key)
+                n += bool(r)
+                if r and not r.get("also"):
+                    shared.queue_request(conn, root, r, session, source, key)
+            if bad:  # cut off while it was written: what is left of it is shown, not thrown away
+                kept = spool_file(root).with_name(f"{spool_file(root).name}.{time.time_ns()}.bad")
+                kept.write_text("\n".join(bad) + "\n", encoding="utf-8")
+                for line in bad:
+                    r = rules.record_request(conn, f"(only a part of this message was saved, look for it in the conversation) {line[:2000]}", "", "typed", line)
+                    n += bool(r)
+                    if r:
+                        shared.queue_request(conn, root, r, "", "typed", line)
+        f.unlink(missing_ok=True)
     return n
 
 
 def flood(conn, text: str, me: str) -> bool:
-    """The same long opening from many sessions within a day is a script, not a person."""
+    """The same long text, whole, from many sessions within a day is a script, not a person. What a person sent so often stands open already."""
     if len(text) < 200:
         return False
-    n = conn.execute("select count(distinct session) from requests where substr(text, 1, 120) = ? and session != ? and at > "
-                     "strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day')", (text.strip()[:120], me)).fetchone()[0]
+    n = conn.execute("select count(distinct session) from requests where text = ? and session != ? and at > "
+                     "strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day')", (text.strip(), me)).fetchone()[0]
     return n >= 5
+
+
+def whole(x):
+    """Half of an emoji (a text cut by length) cannot be written anywhere; it becomes a mark, and the words around it stay."""
+    if isinstance(x, str):
+        return x if x.isascii() else x.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    if isinstance(x, dict):
+        return {k: whole(v) for k, v in x.items()}
+    return [whole(v) for v in x] if isinstance(x, list) else x
 
 
 def renew(conn, me: str) -> None:
@@ -282,7 +337,7 @@ def start_text(conn, t: str, me: str) -> str:
         "", *master_plan.overview(conn, me)])
 
 
-def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opened: dict | None = None, person: bool = True) -> None:
+def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opened: dict | None = None, person: bool = True, quoted: bool = False) -> None:
     lines = [start_text(conn, t, me)] if first else []
     import plan_db
     import rules
@@ -295,7 +350,7 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opene
         for text, source, key in found:
             if source == "typed" and not str(key or "").startswith("cmsg_") and flood(conn, text, me):  # one message shown in many threads is still the owner's
                 source = "automated"
-            r = rules.record_request(conn, text, me, source, key)
+            r = rules.record_request(conn, text, me, source, key, quoted=quoted)
             if r and r.get("also"):
                 also.append(r)
             elif r and r["state"] == "new":
@@ -355,7 +410,7 @@ def compare_now(conn, t: str, me: str) -> list:
     with conn:
         rules.set_meta(conn, "compare_asked_at", rules.now_iso())
     return [f"The owner's messages were last compared with the list {since[:16].replace('T', ' ')} UTC. Before you finish, if you can read this project's chat: read it and the threads active since then, "
-            f"with the whole text of each message, save what the tools returned into files as it is, and run {t} compare FILE [FILE…] --by {me}. It adds what is missing and says so. Nothing to write to the owner unless something was missing."]
+            f"with the whole text of each message, save what the tools returned into files as it is, and run {t} compare FILE [FILE…] --whole --by {me} (--whole says you read all of it). It adds what is missing and says so. Nothing to write to the owner unless something was missing."]
 
 
 def written_twice(conn, me: str) -> tuple:
@@ -447,6 +502,8 @@ def handle(p: dict) -> None:
     # An operation from another computer already says which project it is (shared.py).
     routed, first = (Path(os.environ["MASTER_PLAN_ROOT"]), bool(p.get("first"))) if os.environ.get("MASTER_PLAN_ROOT") else route(p, me)
     root = routed or here
+    if not routed:
+        master_plan.find_moved(root)
     t = master_plan.tool(root if root != here else None)
     project, root = root, master_plan.store(root)
     if event in ("SessionStart", "UserPromptSubmit"):
@@ -483,14 +540,26 @@ def handle(p: dict) -> None:
         mark.touch()
     import shared
     far = None if os.environ.get("MASTER_PLAN_ROOT") else shared.link(root)
-    if not far:
-        return on_event(p, event, me, root, t, first)
+    p.setdefault("delivery", uuid.uuid4().hex)
+    saved = None
     try:
-        shared.hook(p, root, far, t, first, lambda: on_event(p, event, me, root, t, first))
-    except shared.Unreachable as e:
-        mine = messages(p) if event == "UserPromptSubmit" else []
-        if mine:
-            spool(root, me, mine, str(e)[:200])
+        saved = spool(root, me, messages(p), now=True) if event == "UserPromptSubmit" and not os.environ.get("MASTER_PLAN_ROOT") else None
+    except OSError as e:
+        print(f"master-plan: the message could not be saved aside first ({e})", file=sys.stderr)
+    try:
+        if far:
+            shared.hook(p, root, far, t, first, lambda: on_event(p, event, me, root, t, first))
+        else:
+            on_event(p, event, me, root, t, first)
+        if saved:
+            saved.unlink(missing_ok=True)
+    except BaseException as e:
+        set_aside(root, saved)
+        if saved and isinstance(e, Exception):
+            context("UserPromptSubmit", "Master Plan could not store the owner's message now; it is saved aside and will be stored at the next step. "
+                                        f"Tell the owner in one line. ({type(e).__name__}: {str(e)[:120]})")
+        if not isinstance(e, shared.Unreachable):
+            raise
         print(f"master-plan: {e}", file=sys.stderr)
 
 
@@ -498,45 +567,45 @@ def on_event(p: dict, event: str, me: str, root: Path, t: str, first: bool) -> N
     """The event itself, against the database in `root`."""
     import plan_db
     import rules
+    import shared
     found = messages(p) if event == "UserPromptSubmit" else []
     missed = list(dict.fromkeys(t for _, t in from_the_conversation(p))) if event in ("UserPromptSubmit", "Stop") and not is_automated_run(p) else []
     missed = [str(m) for m in p["missed"]] if isinstance(p.get("missed"), list) else missed
-    try:
-        with plan_db.open_db(root) as conn:
-            if found:
-                found = messages(p, rules.meta(conn, "rules_since") or "")
-            now = {key for _, _, key in found}
-            earlier = [m for text in missed for m in sort_out(p, text, rules.meta(conn, "rules_since") or "") if m[1] == "typed" and m[2] not in now]
-            if earlier and rules.on(conn, "capture"):
-                with conn:
-                    stored = [r for text, source, key in earlier if (r := rules.record_request(conn, text, me, source, key))]
-                if stored:
-                    plan_db.render_markdown(conn, root)
-            if drain(conn, root):
-                plan_db.render_markdown(conn, root)
-            if me and rules.on(conn, "held_note"):
-                renew(conn, me)
-            if me and rules.rules_on(conn):
-                with conn:
-                    rules.saw(conn, me)
-            opening = OPENED.match(str(p.get("prompt") or "")) if event == "UserPromptSubmit" and me and rules.on(conn, "capture") else None
-            opened = None
-            if opening and not any(m[1] == "typed" for m in found) and opening.group(1) not in [k for _, _, k in earlier] \
-                    and not conn.execute("select 1 from requests where session = ? and source != 'typed'", (me,)).fetchone():
-                with conn:
-                    opened = rules.expect(conn, opening.group(1), me)
-            if event == "SessionStart" and rules.on(conn, "session_start"):
-                context(event, start_text(conn, t, me))
-            elif event == "UserPromptSubmit" and rules.on(conn, "capture"):
-                on_prompt(conn, root, me, found, t, first and rules.on(conn, "session_start"), opened, bool(me) and not is_automated_run(p))
-            elif event == "Stop" and rules.on(conn, "stop_gate") and not is_automated_run(p):
-                on_stop(conn, me, t)
-    except Exception as e:
+    with plan_db.open_db(root) as conn:
         if found:
-            spool(root, me, found, str(e)[:200])
-            context("UserPromptSubmit", "Master Plan could not open its database; the owner's message was saved aside and will be stored at the next step. "
-                                        f"Tell the owner in one line. ({type(e).__name__}: {str(e)[:120]})")
-        raise
+            found = messages(p, rules.meta(conn, "rules_since") or "")
+        now = {key for _, _, key in found}
+        quoted = {m[2]: m for text in missed for m in sort_out(p, text, rules.meta(conn, "rules_since") or "") if m[1] == "typed" and m[2] not in now}
+        earlier = list(quoted.values())  # one message, one wording: the last that stands in the conversation
+        if earlier and rules.on(conn, "capture"):
+            with conn:
+                stored = []
+                for text, source, key in earlier:
+                    if r := rules.record_request(conn, text, me, source, key, quoted=True):
+                        stored.append(r)
+                        if os.environ.get("MASTER_PLAN_OFFLINE") and not os.environ.get("MASTER_PLAN_OP") and not r.get("also"):
+                            shared.queue_request(conn, root, r, me, source, key)  # found here without connection: the server has to hear of it
+            if stored:
+                plan_db.render_markdown(conn, root)
+        if drain(conn, root):
+            plan_db.render_markdown(conn, root)
+        if me and rules.on(conn, "held_note"):
+            renew(conn, me)
+        if me and rules.rules_on(conn):
+            with conn:
+                rules.saw(conn, me)
+        opening = OPENED.match(str(p.get("prompt") or "")) if event == "UserPromptSubmit" and me and rules.on(conn, "capture") else None
+        opened = None
+        if opening and not any(m[1] == "typed" for m in found) and opening.group(1) not in [k for _, _, k in earlier] \
+                and not conn.execute("select 1 from requests where session = ? and source != 'typed'", (me,)).fetchone():
+            with conn:
+                opened = rules.expect(conn, opening.group(1), me)
+        if event == "SessionStart" and rules.on(conn, "session_start"):
+            context(event, start_text(conn, t, me))
+        elif event == "UserPromptSubmit" and rules.on(conn, "capture"):
+            on_prompt(conn, root, me, found, t, first and rules.on(conn, "session_start"), opened, bool(me) and not is_automated_run(p), bool(p.get("quoted")))
+        elif event == "Stop" and rules.on(conn, "stop_gate") and not is_automated_run(p):
+            on_stop(conn, me, t)
 
 
 def main() -> int:
@@ -546,7 +615,8 @@ def main() -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     try:
-        p = json.loads(sys.stdin.read() or "{}")
+        os.environ.setdefault("MASTER_PLAN_LOCK_WAIT", "6")  # the program ends a hook after 20 s; what waits longer is stored at the next step
+        p = whole(json.loads(sys.stdin.read() or "{}"))
         if isinstance(p, dict) and os.environ.get("MASTER_PLAN_URL"):
             import master_plan
             import remote

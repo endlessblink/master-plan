@@ -34,31 +34,35 @@ import backup
 import importer
 import rules
 
-if os.name == "nt":
-    import msvcrt
-
-    def lock_file(f, shared: bool = False) -> None:
-        """One byte far past the end, so a reader of the file is never blocked. Waits up to 60 s."""
-        for _ in range(1200):
-            try:
-                f.seek(1 << 30)
+def lock_file(f, shared: bool = False) -> None:
+    """Wait for the project's lock: without end on Linux and up to 60 s on Windows, or as long as MASTER_PLAN_LOCK_WAIT says (a hook has 20 s in all)."""
+    given = os.environ.get("MASTER_PLAN_LOCK_WAIT")
+    end = time.monotonic() + float(given) if given else time.monotonic() + 60 if os.name == "nt" else None
+    while True:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                f.seek(1 << 30)  # one byte far past the end, so a reader of the file is never blocked
                 msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-                return
-            except OSError:
-                time.sleep(0.05)
-        raise RuntimeError("another process holds the task database")
+            else:
+                import fcntl
+                fcntl.flock(f.fileno(), (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | (fcntl.LOCK_NB if end else 0))
+            return
+        except OSError:
+            if not end or time.monotonic() > end:
+                raise RuntimeError("another process holds the task database") from None
+            time.sleep(0.05)
 
-    def unlock_file(f) -> None:
+
+def unlock_file(f) -> None:
+    if os.name == "nt":
+        import msvcrt
         f.seek(1 << 30)
         msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-else:
-    import fcntl
-
-    def lock_file(f, shared: bool = False) -> None:
-        fcntl.flock(f.fileno(), fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
-
-    def unlock_file(f) -> None:
+    else:
+        import fcntl
         fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
 
 VALID_STATUSES = ("open", "in_progress", "blocked", "done", "dropped")
 NOTES_START = "<!-- NOTES -->"
@@ -133,7 +137,8 @@ def resolve_root(cwd: str | None = None) -> Path:
             p = Path(common)
             if p.name == ".git":
                 return p.parent
-            return p.parent
+            top = subprocess.run(["git", "-C", str(start), "rev-parse", "--path-format=absolute", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+            return Path(top) if top else p.parent  # a submodule, or a repository whose .git is kept elsewhere
     except Exception:
         pass
     cur = start
@@ -161,10 +166,15 @@ def open_db(root: Path):
     with lock_path.open("a+") as lf:
         lock_file(lf)
         back = None
-        if not canonical and not db_path.exists() and (backup.folder(root) / "latest.sqlite").exists():
-            back = backup.restore(root)  # the folder was cleaned or deleted: the tasks come back by themselves
-            print(f"plan-db: the task database was missing; restored {back['tasks']} tasks from {back['from']}", file=sys.stderr)
+        why = "" if canonical else backup.unusable(db_path)
+        if why and not backup.has_own(root) and master_plan.was_on(root) and not shared.link(root):
+            raise sqlite3.DatabaseError(f"the task database is {why}, and there is no copy of it")
+        if why and backup.has_own(root):
+            back = backup.restore(root)  # the folder was cleaned, or the file broke: the tasks come back by themselves
+            shared.set_state(root, rev="")  # a copy of the server's list is fetched whole the next time
+            print(f"plan-db: the task database was {why}; restored {back['tasks']} tasks from {back['from']}", file=sys.stderr)
         conn = sqlite3.connect(str(db_path), timeout=15.0)
+        conn.create_function("id_order", 1, id_order)
         conn.row_factory = sqlite3.Row
         conn.execute("pragma journal_mode=WAL")
         conn.execute("pragma busy_timeout=10000")
@@ -178,9 +188,11 @@ def open_db(root: Path):
             if rules.rules_on(conn):
                 rules.ensure(conn)
                 shared.on_open(conn, root)
+                master_plan.stands_here(conn, root)
         if back:
             with conn:
-                rules.event(conn, "-", "restore", None, None, "master-plan", f"database was missing; {back['tasks']} tasks from {back['from']}")
+                rules.event(conn, "-", "restore", None, None, "master-plan", f"database was {why}; {back['tasks']} tasks from {back['from']}")
+                rules.set_meta(conn, "restored", f"{rules.now_iso()} The task list on this computer was {why} and came back from the copy: {back['tasks']} tasks. What was there is kept beside it.")
         changes = conn.total_changes
         try:
             yield conn
@@ -201,6 +213,16 @@ def is_db_first(conn: sqlite3.Connection) -> bool:
     return bool(row and row["value"] == "db_first")
 
 
+def id_order(tid: str) -> str:
+    return re.sub(r"\d+", lambda m: m.group().zfill(12), str(tid))  # T-999 comes before T-1000
+
+
+def by_priority(conn) -> str:
+    """The order of importance in SQL, with P0 before every other high one."""
+    first = "case when exists (select 1 from task_details x where x.task_id = tasks.id and x.priority_raw = 'P0') then 0 else 1 end" if rules.rules_on(conn) else "1"
+    return f"case priority when 'high' then {first} when 'normal' then 2 else 3 end"
+
+
 def next_id(conn: sqlite3.Connection, prefix: str = "T") -> str:
     if os.environ.get("MASTER_PLAN_OFFLINE"):
         return shared.temp_id(prefix)
@@ -209,7 +231,7 @@ def next_id(conn: sqlite3.Connection, prefix: str = "T") -> str:
         m = re.match(rf"^{re.escape(prefix)}-(\d+)$", str(r["id"]))
         if m:
             nums.append(int(m.group(1)))
-    return f"{prefix}-{max(nums, default=0) + 1:03d}"
+    return f"{prefix}-{max([*nums, int(rules.meta(conn, f'floor.{prefix}') or 0)]) + 1:03d}"
 
 
 def parse_iso(ts: str) -> datetime:
@@ -325,7 +347,8 @@ def lease_of(conn: sqlite3.Connection, tid: str, now: float | None = None) -> di
         if t and (t["status"] != "in_progress" or t["archived_at"] is not None):
             d["holder"] = None
     if d["holder"]:
-        d["state"] = "live" if (d["expires_at"] or 0) > now else "expired"
+        ahead = (d["seen_at"] or 0) > now + 3600  # written while a clock was wrong: it says nothing
+        d["state"] = "live" if (d["expires_at"] or 0) > now and not ahead else "expired"
         d["seconds_left"] = max(0, round((d["expires_at"] or 0) - now, 1))
         d["seen_ago_seconds"] = round(now - (d["seen_at"] or now), 1)
     else:
@@ -658,12 +681,21 @@ def migrate_claims(conn: sqlite3.Connection) -> None:
 def extract_notes(plan_path: Path) -> str:
     if not plan_path.exists():
         return ""
-    text = plan_path.read_text(encoding="utf-8", errors="replace")
+    text = backup.read_text(plan_path)
     m = re.search(rf"{re.escape(NOTES_START)}(.*?){re.escape(NOTES_END)}", text, re.S)
     return m.group(1).strip() if m else ""
 
 
 def render_markdown(conn: sqlite3.Connection, root: Path) -> Path:
+    """Write MASTER_PLAN.md. When the file cannot be written (an editor holds it, say), what was saved stays saved and the next write tries again."""
+    try:
+        return render(conn, root)
+    except OSError as e:
+        print(f"plan-db: WARNING, saved, but MASTER_PLAN.md could not be written now ({e.strerror or e}); it is written again with the next change", file=sys.stderr)
+        return root / "MASTER_PLAN.md"
+
+
+def render(conn: sqlite3.Connection, root: Path) -> Path:
     plan_path = root / "MASTER_PLAN.md"
     ruled = rules.rules_on(conn)
     last_path = root / ".watchpost" / "last-render.md"
@@ -676,7 +708,7 @@ def render_markdown(conn: sqlite3.Connection, root: Path) -> Path:
         for r in conn.execute(
             "select * from tasks where archived_at is null order by "
             "case status when 'in_progress' then 0 when 'open' then 1 when 'blocked' then 2 when 'done' then 3 else 4 end, "
-            "case priority when 'high' then 0 when 'normal' then 1 else 2 end, id"
+            f"{by_priority(conn)}, id_order(id)"
         )
     ]
     holders = {}
@@ -701,6 +733,10 @@ def render_markdown(conn: sqlite3.Connection, root: Path) -> Path:
 
     PRIO_TAG = {"high": "P1", "normal": "P2", "low": "P3"}
 
+    first = {r[0] for r in conn.execute("select task_id from task_details where priority_raw = 'P0'")} if ruled else set()
+    tag = lambda it: "P0" if it["id"] in first and it["priority"] == "high" else PRIO_TAG.get(it["priority"], "P2")
+    lane = lambda it: str(it["lane"]).replace("|", "\\|").replace("\n", " ")
+
     def section(title: str, items: list[dict], show_holder: bool = False):
         out.append(f"## {title} ({len(items)})")
         out.append("")
@@ -713,15 +749,13 @@ def render_markdown(conn: sqlite3.Connection, root: Path) -> Path:
             out.append("|---|---|---|---|---|---|---|")
             for it in items:
                 ttl = str(it["title"]).replace("|", "\\|").replace("\n", " ")
-                p = PRIO_TAG.get(it["priority"], "P2")
-                out.append(f"| {it['id']} | {it['status']} | {ttl} | {p} | {it['lane']} | {holders.get(it['id'], '')} | {it['updated_at'][:16]} |")
+                out.append(f"| {it['id']} | {it['status']} | {ttl} | {tag(it)} | {lane(it)} | {holders.get(it['id'], '')} | {it['updated_at'][:16]} |")
         else:
             out.append("| ID | Status | Task | Priority | Lane | Updated |")
             out.append("|---|---|---|---|---|---|")
             for it in items:
                 ttl = str(it["title"]).replace("|", "\\|").replace("\n", " ")
-                p = PRIO_TAG.get(it["priority"], "P2")
-                out.append(f"| {it['id']} | {it['status']} | {ttl} | {p} | {it['lane']} | {it['updated_at'][:16]} |")
+                out.append(f"| {it['id']} | {it['status']} | {ttl} | {tag(it)} | {lane(it)} | {it['updated_at'][:16]} |")
         out.append("")
 
     if ruled:
@@ -736,10 +770,17 @@ def render_markdown(conn: sqlite3.Connection, root: Path) -> Path:
     if ruled:
         out += detail_section(conn, rows)
     text = "\n".join(out) + "\n"
+    if ruled and last_path.exists():  # cut off between the two files, the plan is still the one before: not a hand edit
+        shutil.copyfile(last_path, last_path.with_name("last-render.before.md"))
     for p in ([last_path] if ruled else []) + [plan_path]:
         tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
-        tmp.write_text(text, encoding="utf-8", newline="\n")
-        os.replace(tmp, p)
+        with tmp.open("w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        try:
+            backup.put(tmp, p)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            raise
     return plan_path
 
 
@@ -795,7 +836,7 @@ def detail_section(conn: sqlite3.Connection, rows: list[dict]) -> list[str]:
 
 def parse_markdown_tasks(md_path: Path) -> list[dict]:
     """Parse tasks from either table-style MASTER_PLAN.md (like desk) or checklist-style markdown."""
-    text = md_path.read_text(encoding="utf-8", errors="replace")
+    text = backup.read_text(md_path)
     sec = "general"
     status_for_sec = "open"
     items = []
@@ -924,9 +965,9 @@ def cmd_leave_db_mode(args, root: Path) -> int:
 def cmd_list(args, root: Path) -> int:
     with open_db(root) as conn:
         if args.status == "all":
-            rows = conn.execute("select id, status, priority, lane, title from tasks where archived_at is null order by status, id").fetchall()
+            rows = conn.execute("select id, status, priority, lane, title from tasks where archived_at is null order by status, id_order(id)").fetchall()
         else:
-            rows = conn.execute("select id, status, priority, lane, title from tasks where archived_at is null and status = ? order by id", (args.status,)).fetchall()
+            rows = conn.execute("select id, status, priority, lane, title from tasks where archived_at is null and status = ? order by id_order(id)", (args.status,)).fetchall()
         if args.json:
             print(json.dumps([dict(r) for r in rows], ensure_ascii=False, indent=2))
             return 0
@@ -942,6 +983,8 @@ def cmd_add(args, root: Path) -> int:
         return 2
     ts = now_iso()
     with open_db(root) as conn:
+        if rules.rules_on(conn) and args.status in ("done", "dropped"):
+            raise rules.Refused(f"refused: a task does not start as {args.status}. Add it, then close it with `done` or `drop`, which say what was checked.")
         tid = next_id(conn)
         with conn:
             conn.execute(
@@ -981,6 +1024,8 @@ def grant(conn, tasks: Tasks, t: dict, by: str, display: str, why: str, now: flo
             how = ("forced: " + why) if forced and took["state"] == "live" else f"its lease ran out {round(now - (took['expires_at'] or now))}s ago"
             log_event(conn, t["id"], "take", t["status"], t['status'] if tasks.canonical else "in_progress", by,
                       f"took over from {took['holder']} (generation {took['generation']}, {how}); their last note: {took['note'] or note or '(none)'}", ts)
+        if tasks.db_mode and rules.rules_on(conn) and rules.void(conn, t["id"], f"taken up again by {by}"):
+            log_event(conn, t["id"], "receipt-void", t["status"], "in_progress", by, "work on it goes on, so the old proof and the question to the owner no longer count", ts)
         lease = issue_lease(conn, t["id"], by, display, now, note="")
         tasks.bind_scope(t)
         log_event(conn, t["id"], "claim", t["status"], t["status"] if tasks.canonical else "in_progress", by, f"{why} (generation {lease['generation']})", ts)
@@ -1096,7 +1141,7 @@ def cmd_next(args, root: Path) -> int:
                 for tid in start_clock:
                     free_lease(conn, tid, now)
         first = {r[0] for r in conn.execute("select task_id from task_details where priority_raw = 'P0'")} if rules.rules_on(conn) else set()
-        cands.sort(key=lambda c: (c[0]["prio"], 0 if c[0]["id"] in first else 1, 0 if (c[1] or {}).get("wanted_reason") else 1,
+        cands.sort(key=lambda c: (c[0]["prio"], 0 if c[0]["id"] in first and c[0]["prio"] == 0 else 1, 0 if (c[1] or {}).get("wanted_reason") else 1,
                                   0 if c[0]["status"] == "open" else 1, id_key(c[0]["id"])))
         if not cands:
             print(json.dumps({"ok": False, "none_free": True, "message": "none free: no open task without a holder, a block "
@@ -1252,7 +1297,7 @@ def change_status(conn, tasks: Tasks, tid: str, new: str, by: str, token: str | 
                 proof = rules.check_close(conn, root_of(tasks), tid, proof)
             elif new == "dropped":
                 with conn:
-                    rules.check_drop(conn, tid, why, proof.get("request"), proof.get("duplicate_of"))
+                    rules.check_drop(conn, tid, why, proof.get("request"), proof.get("duplicate_of"), proof.get("because"))
         except rules.Refused as e:
             with conn:
                 log_event(conn, tid, "refused", t["status"], new, by, str(e), ts)
@@ -1340,6 +1385,7 @@ def context_snapshot(source: Path):
 def context_db(root: Path):
     """Snapshot ownership without creating files, migrating claims, or writing source tables."""
     conn = sqlite3.connect(':memory:')
+    conn.create_function("id_order", 1, id_order)
     conn.row_factory = sqlite3.Row
     try:
         source = root / '.watchpost' / 'db.sqlite'
@@ -1702,9 +1748,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("id")
     p.add_argument("--request", help="the owner's message that says so, when the owner asked for the task")
     p.add_argument("--duplicate-of", help="another live task that covers it")
+    p.add_argument("--because", help="when the two have no word in common: how the other one covers it")
     status_args(p)
     p.set_defaults(fn=lambda a, r: cmd_status(argparse.Namespace(**{**vars(a), "new_status": "dropped",
-                                                                   "proof": {"request": a.request, "duplicate_of": a.duplicate_of}}), r))
+                                                                   "proof": {"request": a.request, "duplicate_of": a.duplicate_of, "because": a.because}}), r))
 
     p = sub.add_parser("render", help="Re-render MASTER_PLAN.md from the DB")
     p.set_defaults(fn=cmd_render)
@@ -1722,8 +1769,9 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     root = resolve_root(args.cwd)
     try:
+        master_plan.find_moved(root)
         guard_tests(root)
-    except RuntimeError as error:
+    except (RuntimeError, rules.Refused) as error:
         return refuse({}, str(error), 2)
     try:
         canonical = canonical_binding(root)
@@ -1754,6 +1802,10 @@ def main(argv: list[str] | None = None) -> int:
         return args.fn(args, root)
     except rules.Refused as error:
         return refuse({}, str(error), 2)
+    except sqlite3.OperationalError:
+        raise
+    except sqlite3.DatabaseError as error:
+        return refuse({}, f"refused: the task database of this project is damaged ({error}). `restore --by <you> --why \"it was damaged\"` brings back the last good copy.", 2)
 
 
 # Writes that a project whose plan file is the source would undo on Watchpost's next sync (14.12.2026: two tasks lost).

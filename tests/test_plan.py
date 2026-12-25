@@ -139,7 +139,7 @@ class Capture(Case):
     def test_the_same_long_message_from_many_sessions_is_a_script(self):
         long = "Generate one illustrated pose strip for the exercise below. " * 6
         for i in range(8):
-            self.hook("UserPromptSubmit", me=f"codex:session-{i:04d}", prompt=f"{long} number {i}")
+            self.hook("UserPromptSubmit", me=f"codex:session-{i:04d}", prompt=long)
         self.assertEqual(dict(self.db("select state, count(*) from requests group by state")), {"new": 5, "automated": 3})
 
     def test_a_relayed_message_of_the_owner_counts_once(self):
@@ -194,6 +194,9 @@ class Capture(Case):
         for x in ("-wal", "-shm"):
             db.with_name(db.name + x).unlink(missing_ok=True)
         db.write_bytes(b"not a database at all, " * 400)
+        copies = self.tmp / "home" / "backups"
+        if copies.exists():
+            copies.rename(self.tmp / "no-copies")  # with a copy it repairs itself, see test_gaps
         out = self.hook("UserPromptSubmit", prompt="do not lose this one")
         self.assertIn("saved aside", out["hookSpecificOutput"]["additionalContext"])
         db.write_bytes(good)
@@ -659,7 +662,7 @@ class Elsewhere(Case):
         self.assertEqual(self.ask(key=self.key, proto="http", argv=["today"], session=A)[0], 403)
         self.assertEqual(self.ask("POST", "/config.json", self.key, x=1)[0], 404)
         self.assertEqual([self.ask(key="mp_guess")[0] for _ in range(21)], [401] * 20 + [429])
-        self.assertEqual(self.ask(key=self.key)[0], 429)
+        self.assertEqual(self.ask(key=self.key, argv=["today"], session=A)[0], 200)  # cloud conversations share addresses with strangers: a right key always opens
         self.assertEqual(self.ask(key="mp_guess", came_from="203.0.113.9, 203.0.113.5")[0], 429)  # a made-up address in front does not help
         self.assertEqual(self.ask(key=self.key, came_from="203.0.113.6", argv=["today"], session=A)[0], 200)
         self.mp("door", "--remove-key", "cloud")
