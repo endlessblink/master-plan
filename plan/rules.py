@@ -298,6 +298,8 @@ def record_request(conn, text: str, session: str, source: str = "typed", key: st
             "select 1 from requests where session = ? and text = ? and source = 'typed' and at between strftime('%Y-%m-%dT%H:%M:%SZ', ?, '-5 seconds') and strftime('%Y-%m-%dT%H:%M:%SZ', ?, '+5 seconds')", (session, text, at, at)).fetchone():
         return None  # two hooks of one event (the tool is installed twice), or Enter pressed twice
     if was:
+        if was["source"] == "unseen" and was["state"] == "nothing" and source in ("reported", "typed"):  # put away as somebody else's before anyone read it, and it is the owner's
+            conn.execute("update requests set state = 'new', closed_at = null where id = ?", (was["id"],))
         if source == "reported" and was["source"] == "unseen":
             conn.execute("update requests set source = 'reported', text = ? where id = ?", (text, was["id"]))
             return dict(request(conn, was["id"]))
@@ -480,7 +482,7 @@ def settle_request(conn, rid: str, by: str, task_ids: list[str], answered: str |
         state = r["state"] if state == "nothing" else state
     conn.execute("update requests set state = ?, note = ?, closed_at = ? where id = ?", (state, note, now_iso(), r["id"]))
     event(conn, r["id"], "request", r["state"], state, by, note or ", ".join(sorted(linked)))
-    if state in ("nothing", "answered") and r["state"] == "new" and r["source"] == "typed" and (state == "nothing" or wants_something(r["text"])):
+    if state in ("nothing", "answered") and r["state"] == "new" and r["source"] in ("typed", "reported") and (state == "nothing" or wants_something(r["text"])):
         text = f"{r['id']} was {'put away' if state == 'nothing' else 'answered'} without a task: \"{' '.join(r['text'].split())[:160]}\" ({' '.join((note or '').split())[:160]})"
         if state == "nothing":
             doubt(conn, r["id"], by, text)

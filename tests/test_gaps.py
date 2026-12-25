@@ -360,6 +360,25 @@ class Chat(test_plan.Elsewhere):
         self.there("UserPromptSubmit", me=B, prompt=wake("add to the list: buy a paint brush", "cmsg_AAAAm1"))
         self.assertEqual(self.db("select id, source, text from requests where source != 'automated'"), [("R-001", "typed", "add to the list: buy a paint brush")])
 
+    def test_an_opening_that_is_put_away_is_told_like_any_other(self):
+        far = {"env": self.far, "cwd": self.away}
+        self.there("UserPromptSubmit", prompt=self.opened("cmsg_AAAAm1"))
+        self.mp("report", "--message", "cmsg_AAAAm1", "--text", "buy a paint brush", **far)
+        self.mp("settle", "R-001", "--nothing", "there was nothing to do about it", **far)
+        told = self.there("Stop", last_assistant_message="fine")
+        self.assertEqual(told["decision"], "block")
+        self.assertIn("buy a paint brush", told["reason"])
+        self.assertIsNone(self.there("Stop", last_assistant_message="fine").get("decision"))
+
+    def test_an_opening_put_away_unread_opens_again_when_it_was_the_owners(self):
+        for i, me in enumerate((A, "claude:thread-200"), 1):
+            self.there("UserPromptSubmit", me=me, prompt=self.opened(f"cmsg_AAAAm{i}"))
+            self.mp("settle", f"R-00{i}", "--by", me, "--nothing", "another agent opened this conversation")
+        self.mp("compare", self.chat_file(("cmsg_AAAAm1", "2099-01-01T00:00:00Z", "user", "buy a paint brush")), env=self.far, cwd=self.away)
+        self.there("UserPromptSubmit", me=B, prompt=wake("buy a roller", "cmsg_AAAAm2"))
+        self.assertEqual(self.db("select text, state from requests where source != 'automated' order by id"), [("buy a paint brush", "new"), ("buy a roller", "new")])
+        self.assertIn("buy a roller", self.there("Stop", me=B)["reason"])
+
     def test_the_main_chat_was_first_and_the_thread_still_answers_for_it(self):
         self.there("UserPromptSubmit", me=B, prompt=wake("buy a paint brush", "cmsg_AAAAm1"))
         self.assertIn("R-001 also reached another conversation", said(self.there("UserPromptSubmit", prompt=self.opened("cmsg_AAAAm1"))))
