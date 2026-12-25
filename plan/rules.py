@@ -273,7 +273,8 @@ def changed(conn, r, text: str, session: str, key: str, quoted: bool = False) ->
         return None
     if len(b) >= WHOLE and a.startswith(b):
         return None
-    return record_request(conn, f"(the owner changed {r['id']}, it now says) {text}", session, "typed", f"{key}#{len(said)}-{hashlib.sha256(new.encode()).hexdigest()[:16]}")
+    out = record_request(conn, f"{head}{text}", session, "typed", f"{key}#{len(said)}-{hashlib.sha256(new.encode()).hexdigest()[:16]}")
+    return out and {**out, "said": text}  # the server is sent what was written, and says itself which message it changes
 
 
 def clean(text: str) -> str:

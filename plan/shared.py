@@ -495,10 +495,10 @@ def queue(conn, op: dict, how: str = "waits") -> None:
     conn.execute("insert or ignore into outbox (op_id, op, state) values (?, ?, ?)", (op["id"], json.dumps(op, ensure_ascii=False), how))
 
 
-def queue_request(conn, root: Path, r: dict, session: str, source: str, key: str | None) -> None:
+def queue_request(conn, root: Path, r: dict, session: str, source: str, key: str | None, quoted: bool = False) -> None:
     """A message that was written into the copy here outside an operation (a hand edit, a message saved aside): it has to reach the server."""
     if link(root) and not os.environ.get("MASTER_PLAN_ROOT"):
-        op = new_op("request", session, text=r["text"], source=source, key=key, **({"at": r["at"]} if r.get("at") else {}))
+        op = new_op("request", session, text=r.get("said") or r["text"], source=source, key=key, **({"quoted": True} if quoted else {}), **({"at": r["at"]} if r.get("at") else {}))
         queue(conn, op)
         conn.execute("insert into op_made (op_id, id) values (?, ?)", (op["id"], r["id"]))
 
@@ -817,6 +817,8 @@ def apply(root: Path, replica: str, op: dict) -> dict:
         with conn:
             had = conn.execute("select * from ops where id = ?", (oid,)).fetchone()
             argv = names_of(conn, argv)
+            if kind == "request" and (m := re.match(r"\(the owner changed R-\d+, it now says\) ", str(op.get("text") or ""))):  # sent again as it was stored there; only our own words
+                op = {**op, "text": names_of(conn, [m.group()])[0] + op["text"][m.end():]}
             if had:
                 pair(conn)
                 if had["state"] == "done":
@@ -842,7 +844,7 @@ def apply(root: Path, replica: str, op: dict) -> dict:
             if event["hook_event_name"] == "UserPromptSubmit":
                 r.returncode = 1
     elif kind == "request":
-        r = door.child("mp.py", ["--cwd", str(root), "take-message"], json.dumps({k: op.get(k) for k in ("text", "source", "key")}, ensure_ascii=False), {**env, "MASTER_PLAN_BY": session})
+        r = door.child("mp.py", ["--cwd", str(root), "take-message"], json.dumps({k: op.get(k) for k in ("text", "source", "key", "quoted")}, ensure_ascii=False), {**env, "MASTER_PLAN_BY": session})
     else:
         raise ValueError("op")
     with plan_db.open_db(root) as conn:
@@ -941,7 +943,7 @@ def cmd_take_message(args, root: Path) -> int:
     p = json.loads(sys.stdin.read())
     with plan_db.open_db(root) as conn:
         with conn:
-            r = rules.record_request(conn, str(p["text"]), os.environ.get("MASTER_PLAN_BY", ""), "hand-edit" if p.get("source") == "hand-edit" else str(p.get("source") or "typed"), p.get("key"))
+            r = rules.record_request(conn, str(p["text"]), os.environ.get("MASTER_PLAN_BY", ""), "hand-edit" if p.get("source") == "hand-edit" else str(p.get("source") or "typed"), p.get("key"), quoted=bool(p.get("quoted")))
         plan_db.render_markdown(conn, root)
     print(json.dumps({"ok": True, "id": r["id"] if r else None}))
     return 0

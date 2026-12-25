@@ -403,6 +403,14 @@ class Chat(test_plan.Elsewhere):
         self.there("UserPromptSubmit", me=B, prompt=wake("", "cmsg_AAAAm2"))
         self.assertEqual(self.db("select count(*) from requests where source = 'typed'"), [(2,)])
 
+    def test_a_change_no_hook_told_of_is_found_when_the_chat_is_compared(self):
+        self.there("UserPromptSubmit", prompt=wake("buy a brush &amp; paint", "cmsg_AAAAm1"))
+        chat = self.tmp / "chat.json"
+        for body, n in (("buy a brush & paint", 0), ("buy a roller & paint", 1), ("buy a roller & paint", 0)):
+            chat.write_text(json.dumps([{"id": "cmsg_AAAAm1", "author": "user", "body": body}]))
+            self.assertEqual(len(self.mp("compare", str(chat), "--by", A)["were_missing"]), n, body)
+        self.assertIn("changed R-001, it now says) buy a roller & paint", self.db("select text from requests order by rowid")[-1][0])
+
     def test_a_message_the_owner_changed_is_a_new_request_and_a_cut_one_is_completed(self):
         self.there("UserPromptSubmit", prompt=wake("buy a brush", "cmsg_AAAAm1"))
         self.there("UserPromptSubmit", prompt=wake('buy a brush <attachment kind="image" name="b.png" id="f"></attachment>', "cmsg_AAAAm1"))

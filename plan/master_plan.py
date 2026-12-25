@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import html
 import io
 import json
 import os
@@ -827,6 +828,7 @@ def cmd_codex_cloud(args, root: Path) -> int:
 
 def cmd_compare(args, root: Path) -> int:
     """What the owner wrote, against what is recorded. A message that is missing is added now, and the agent that compared answers for it."""
+    from hook import NO_WORDS
     rows = json.loads(args.messages or "[]")
     with plan_db.open_db(root) as conn:
         need_rules(conn)
@@ -838,8 +840,13 @@ def cmd_compare(args, root: Path) -> int:
                 if (mine and not str(mid).startswith((*mine, "codex-", "local-"))) or (at and at[:19] < since[:19]):
                     continue
                 seen += 1
-                had = conn.execute("select source from requests where text_hash = ?", (hashlib.sha256(str(mid).encode()).hexdigest(),)).fetchone()
-                if had and had[0] != "unseen":
+                had = conn.execute("select * from requests where text_hash = ?", (hashlib.sha256(str(mid).encode()).hexdigest(),)).fetchone()
+                if had and had["source"] != "unseen":
+                    # The chat shows how a message stands now, so a change that no hook told of is seen here. A long one may have been cut by the tool that read it.
+                    a, b = (html.unescape(rules.plain(x)) for x in (had["text"], rules.clean(text)))
+                    if args.from_chat and NO_WORDS not in text and max(len(a), len(b)) < 2000 and a != b and (r := rules.changed(conn, had, rules.clean(text), args.by or "", str(mid), quoted=True)):
+                        rules.event(conn, r["id"], "report", None, r["state"], args.by, f"changed, and missing until the chat was compared: {mid}")
+                        missing.append({"id": r["id"], "at": at, "text": plan_db.one_line(r["text"], 200)})
                     continue
                 text = rules.clean(text)  # a key in it was not stored either
                 if str(mid).startswith("local-") and conn.execute(

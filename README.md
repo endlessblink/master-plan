@@ -117,7 +117,7 @@ A real claude.ai cloud thread has not been tried yet; the tests use the real com
 | `task`, `edit`, `drop` | add, change or give up a task |
 | `next`, `claim`, `touch`, `release`, `handoff` | take a task, say where it stands, give it back |
 | `done`, `approve` | close with proof; you said it works |
-| `backup`, `restore`, `doctor` | copy now, put a copy back (`--list` shows all of them), check that everything runs |
+| `backup`, `restore`, `doctor` | copy now, put a copy back (`--list` shows all of them; the messages written since that copy come back too), check that everything runs |
 | `undo` | a task closed or dropped on your words, or a rule switched on them, is as it was |
 | `rule`, `off` | show the rules or switch one off, or turn it all off here, each with your own message |
 

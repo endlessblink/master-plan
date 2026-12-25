@@ -766,7 +766,7 @@ def on_event(p: dict, event: str, me: str, root: Path, t: str, first: bool) -> N
                     if r := rules.record_request(conn, text, me, source, key, quoted=True):
                         stored.append(r)
                         if os.environ.get("MASTER_PLAN_OFFLINE") and not os.environ.get("MASTER_PLAN_OP") and not r.get("also"):
-                            shared.queue_request(conn, root, r, me, source, key)  # found here without connection: the server has to hear of it
+                            shared.queue_request(conn, root, r, me, source, key, quoted=True)  # found here without connection: the server has to hear of it
             if stored:
                 plan_db.render_markdown(conn, root)
         if drain(conn, root):

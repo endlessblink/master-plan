@@ -36,7 +36,8 @@ The list has to be on a server (`share`, see the README). Then on the other comp
 
 ## Something is wrong
 
-- `doctor` says what. `restore --list` shows every copy on this computer, `restore --from 2027-01-31` takes the copy of a day.
+- `doctor` says what. `restore --list` shows every copy on this computer, `restore --from 2027-01-31` takes the copy of a day. Messages written since that day are kept; tasks made since are named in the answer, so write again what is still right.
+- Disconnect a claude.ai chat: only on the owner's exact sentence, "disconnect the claude.ai chat from <project>" or "נתק את השיחות בענן מפרויקט <project>": `setup --channel … --forget --request R-…`.
 - Messages go to a folder that is gone: this project was moved. Ask the owner, then `setup --moved-here` in the new folder.
 - "no longer on the task server": it was taken off there. Tell the owner; `unshare` makes the copy here a list of its own.
 - "NOT connected": this folder is a copy of a shared project. `join` connects it, `unshare` makes it a list of its own.

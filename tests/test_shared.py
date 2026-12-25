@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent / "plan")]
 from test_plan import A, B, CHAN, PLAN, Case, wake  # noqa: E402
@@ -223,6 +224,29 @@ class Shared(Case):
         self.assertEqual(self.there("select count(*) from requests"), [(1,)])
         self.assertEqual(self.mp("show", t)["task"]["title"], "Only once")
         self.same()
+
+    def test_a_message_changed_without_connection_names_the_message_it_changes(self):
+        say = lambda text: self.hook("UserPromptSubmit", prompt=f'<wake reason="mention"><project id="{CHAN}" type="project"><thread ts="cmsg_{CHAN[5:]}T1"><message trigger="true" from="human" trust="principal" author="Dana" '
+                                                               f'id="cmsg_{CHAN[5:]}M1">{text}</message></thread></project></wake>')
+        self.cut()
+        say("please change the colour of the title to green")
+        import backup
+        with next((self.tmp / "home" / "replicas").glob("*.lock")).open("a+") as f:  # the change comes while the list is busy, and is saved aside
+            backup.lock(f, None)
+            say("please change the colour of the button instead")
+            backup.unlock(f)
+        self.mp("today")
+        self.back()
+        self.mp("sync")
+        got = self.there("select id, text from requests where text like '%change the colour%' order by rowid")
+        self.assertEqual([t for _, t in got], ["please change the colour of the title to green", f"(the owner changed {got[0][0]}, it now says) please change the colour of the button instead"])
+        self.same()
+        import shared  # and when a computer sends it once more just as it was stored there
+        old = self.there("select old from aliases where new = ?", got[0][0])[0][0]
+        op = {"id": "ab" * 16, "kind": "request", "session": A, "at": "2026-12-01T00:00:00Z", "source": "typed", "key": "cmsg_AAAAm9#0-x", "text": f"(the owner changed {old}, it now says) once more"}
+        with patch.dict(os.environ, self.server):
+            self.assertEqual(shared.apply(self.tmp / "server" / "projects" / "shop", "another-1", op)["code"], 0)
+        self.assertEqual(self.there("select text from requests order by rowid")[-1][0], f"(the owner changed {got[0][0]}, it now says) once more")
 
     def test_the_line_breaks_again_while_the_waiting_changes_go_out(self):
         self.cut()
