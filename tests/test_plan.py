@@ -160,7 +160,7 @@ class Capture(Case):
         self.assertEqual(dict(self.db("select state, count(*) from requests group by state")), {"new": 5, "automated": 3})
 
     def test_a_relayed_message_of_the_owner_counts_once(self):
-        relay = '<coordinator-relay><cited id="m1" author="user" name="X">add dark mode</cited><cited id="m2" author="coordinator">working on it</cited></coordinator-relay>'
+        relay = '<coordinator-relay><relay from="coordinator" session="s"><cited id="m1" author="user" name="X">add dark mode</cited><cited id="m2" author="coordinator">working on it</cited></relay></coordinator-relay>'
         self.hook("UserPromptSubmit", prompt=relay)
         self.hook("UserPromptSubmit", prompt=relay)
         self.assertEqual(self.db("select text from requests where state = 'new'"), [("add dark mode",)])
@@ -190,7 +190,7 @@ class Capture(Case):
         self.assertEqual(self.hook("Stop", cwd=other)["decision"], "block")
         self.mp("--cwd", str(self.root), "settle", "R-001", "--by", A, "--task", "Big button :: it shows on the page", cwd=other)
         self.assertEqual(self.hook("Stop", cwd=other), {})
-        relay = '<coordinator-relay><cited id="cmsg_AAAAm3" author="user" at="2999-01-01T00:00:00Z">and a small one</cited><note>go</note></coordinator-relay>'
+        relay = '<coordinator-relay><relay from="coordinator" session="s"><cited id="cmsg_AAAAm3" author="user" at="2999-01-01T00:00:00Z">and a small one</cited><note>go</note></relay></coordinator-relay>'
         self.hook("UserPromptSubmit", me="claude:session-dddd", prompt=relay, cwd=other)
         self.assertEqual(self.db("select count(*) from requests"), [(2,)])
         self.no("setup", "--channel", "chan_AAAA", "--forget", says="owner's own message")
