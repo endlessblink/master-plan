@@ -16,6 +16,7 @@ door.log beside the settings: when, from where, which key, which event or comman
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import html
@@ -207,8 +208,14 @@ class Door(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # every request has its own line in door.log
         pass
 
+    body_read = False
+
     def answer(self, code: int, body: dict) -> None:
         log(**{"from": self.who(), "key": self.key, "do": f"{self.command} {'/key/' if self.path.startswith('/key/') else self.path[:40]}", **self.what, "answer": code})
+        if self.command == "POST" and not self.body_read:  # refused before it was read: Windows would cut the line, and the caller would never see why
+            with contextlib.suppress(OSError, ValueError):
+                self.connection.settimeout(2)
+                self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 1 << 16))
         data = json.dumps(body, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -307,6 +314,7 @@ class Door(BaseHTTPRequestHandler):
         if not do:
             return self.answer(404, {"error": "no"})
         try:
+            self.body_read = True
             p = json.loads(self.rfile.read(size))
             p = p if isinstance(p, dict) else {}
             argv, me = p.get("argv"), str(p.get("session") or p.get("session_id") or "")

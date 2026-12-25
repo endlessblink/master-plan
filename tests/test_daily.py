@@ -318,6 +318,9 @@ class ExactWords(tp.Case):
     def test_naming_the_task_is_not_telling_the_owner(self):
         self.yes("עובד")
         self.approve()
+        import hook
+        for text, told in (("T-001: closed the dialog and made it red", False), ("I worked on T-001 and closed the dialog", False), ("T-001 is closed.", True), ("I closed T-001 as you wrote", True), ("T-001 נסגרה לפי המילים שלך", True), ("סגרתי את T-001", True)):
+            self.assertEqual(hook.says_so(text, "T-001"), told, text)
         said = self.hook("Stop", last_assistant_message="I worked on T-001 and closed the dialog when it is pressed")
         self.assertIn("T-001 was closed", said["reason"])
         self.assertIn('T-001 נסגרה לפי המילים שלך "עובד"', said["systemMessage"])
@@ -345,7 +348,8 @@ class ExactWords(tp.Case):
 
     def test_every_message_put_away_is_shown_whatever_its_words(self):
         self.mp("start")
-        for i, text in enumerate(("can you add an export button?", "תוכל להוסיף כפתור ייצוא?", "fix login", "תוסיף חיפוש", "אפשר להוסיף חיפוש?", "the login page fails. can you look?"), 1):
+        for i, text in enumerate(("can you add an export button?", "תוכל להוסיף כפתור ייצוא?", "fix login", "תוסיף חיפוש", "אפשר להוסיף חיפוש?", "the login page fails. can you look?",
+                                  "is there a way to export to excel?", "what about an export button?", "מה עם כפתור ייצוא?", "יש מצב לכפתור ייצוא?", "למה אין חיפוש?"), 1):
             for how, more in (("--nothing", ""), ("--answered", " now")):
                 self.hook("UserPromptSubmit", prompt=text + more)
                 rid = self.db("select max(id) from requests")[0][0]
@@ -361,6 +365,53 @@ class ExactWords(tp.Case):
         self.assertIn("export button", said["reason"])
         self.assertEqual(self.hook("Stop"), {}, "asked once")
 
+    def test_closing_without_the_owner_is_told_and_undone(self):
+        self.mp("start")
+        for n, text in enumerate(("please add an export button", "please add an export page"), 1):
+            self.hook("UserPromptSubmit", prompt=text)
+            self.mp("settle", f"R-00{n}", "--by", A, "--task", f"Export {text.split()[-1]} :: the file downloads fine")
+        self.mp("done", "T-001", *self.PROOF, *self.HIDDEN, "--by", A)
+        said = self.hook("Stop", last_assistant_message="All good.")
+        self.assertIn("T-001", said["systemMessage"])
+        self.assertIn("without asking the owner", said["reason"])
+        self.mp("undo", "T-001", "--by", A, "--why", "they want to try it first")
+        self.assertEqual(self.db("select status from tasks where id = 'T-001'"), [("open",)])
+        self.assertEqual(self.db("select state from requests"), [("linked",), ("linked",)])
+        self.mp("drop", "T-002", "--duplicate-of", "T-001", "--by", A, "--why", "the same work")
+        self.assertIn("same work as T-001", self.hook("Stop", last_assistant_message="All good.")["systemMessage"])
+        self.mp("undo", "T-002", "--by", A)
+        self.assertEqual(self.db("select status from tasks where id = 'T-002'"), [("open",)])
+        self.mp("edit", "T-002", "--done-when", "somebody looked at a button", "--by", A, "--why", "easier to do")
+        said = self.hook("Stop")
+        self.assertIn("reworded", said["systemMessage"])
+        self.assertNotIn("decision", said)
+        self.assertEqual(self.hook("Stop"), {})
+
+    def test_an_older_day_comes_back_with_the_newer_messages(self):
+        self.mp("start")
+        self.hook("UserPromptSubmit", prompt="please add an export button")
+        self.mp("settle", "R-001", "--by", A, "--task", "Export button :: the file downloads fine")
+        self.mp("backup")
+        day = next(d for d in self.tmp.rglob("backups/*") if d.is_dir())
+        shutil.copy(day / "latest.sqlite", day / "2026-12-20.sqlite")
+        for n, text in enumerate(("a second wish for the garden", "a third wish for the yard"), 2):
+            self.hook("UserPromptSubmit", prompt=text)
+            self.mp("settle", f"R-00{n}", "--by", A, "--task" if n == 2 else "--link", "Garden wish :: the garden is green" if n == 2 else "T-001", *([] if n == 2 else ["--because", "the yard is next to that button"]))
+        r = self.mp("restore", "--from", "2026-12-20", "--by", A, "--why", "the list looked wrong to me")
+        self.assertEqual(r["messages_brought_back"], ["R-002", "R-003"])
+        self.assertIn("Garden wish", str(r["tasks_not_in_the_copy"]))
+        self.assertEqual(self.db("select id, state from requests order by id"), [("R-001", "linked"), ("R-002", "new"), ("R-003", "linked")])
+        said = str(self.hook("SessionStart", me=B))
+        self.assertIn("put back to a copy", said)
+        self.assertIn("a second wish for the garden", said)
+
+    def test_a_waiting_task_stands_once_in_the_file(self):
+        self.yes("a word about it")
+        text = (self.root / "MASTER_PLAN.md").read_text(encoding="utf-8")
+        self.assertIn("Waiting for you: 1", text)
+        self.assertIn("Blocked: 0", text)
+        self.assertNotIn("| T-001 |", text)
+
     def test_undo_never_switches_a_rule_off(self):
         self.mp("start")
         self.hook("UserPromptSubmit", prompt="make the button red")
@@ -371,6 +422,7 @@ class ExactWords(tp.Case):
         self.mp("rule", "capture", "off", "--request", "R-002", "--by", A)
         self.mp("undo", "capture", "--by", A)
         self.no("undo", "capture", "--by", A, says="refused")
+        self.no("rule", "capture", "off", "--request", "R-002", "--by", A, says="once already")
         self.hook("UserPromptSubmit", prompt="is this one kept?")
         self.assertEqual(self.db("select count(*) from requests where text = 'is this one kept?'"), [(1,)])
 

@@ -695,6 +695,8 @@ def check_drop(conn, tid: str, why: str, request_id: str | None, duplicate_of: s
             raise Refused(f"refused: {tid} and {duplicate_of} have no word in common. If they are the same work, add --because \"how {duplicate_of} covers it\".")
         conn.execute("insert or ignore into request_tasks (request_id, task_id) select request_id, ? from request_tasks where task_id = ?",
                      (duplicate_of, tid))
+        if asked_for(conn, tid):
+            doubt(conn, tid, by, f"{tid} \"{title_of(conn, tid)}\" was dropped as the same work as {duplicate_of} \"{title_of(conn, duplicate_of)}\"")
         return
     if not says_something(why):
         raise Refused(f"refused: dropping {tid} needs a real reason in --why")
@@ -733,6 +735,8 @@ YES_ALONE = set("""works working approved approve great good perfect excellent y
 NO = r"(?:not|never|no longer|cannot|can't|cant|\w+n't|dont|doesnt|didnt|isnt|wont|לא|אל|אין)"
 WISH = re.compile(r"\b(?:can|could|would|will) you\b|\bwhy (?:don't|not)\b|\bplease\b|\b(?:let's|add|fix|make|change|remove|delete|build|create|write|update|move|put|send|look|need|want|missing|fails?|broken)\b"
                   r"|\b(?:תוכל|תוכלי|אפשר|בבקשה|צריך|צריכה|רוצה|חסר|חסרה|שבור|להוסיף|לתקן|לשנות|למחוק|להוריד|תוסיף|תוסיפי|תתקן|תתקני|תשנה|תשני|תמחק|תוריד|תעשה|תכתוב|תבנה|תבדוק|תעדכן|תשלח|בוא|בואו)\b", re.I)
+ONLY_ASKS = re.compile(r"^\W*(?:when|who|where|how (?:much|many|long|often|does|do|did|is|are)|what (?:is|are|was|were|does|did|do|time|happened)|which|why (?:is|are|was|were|did|does|do)\b(?! .*\bno\b)"
+                       r"|is it|does it|did it|did you|have you|are you|was it|האם|מתי|מי|איפה|כמה|איך|מה (?:זה|זאת|השעה|קרה|קורה|המצב|הסטטוס|ההבדל|עשית|נשאר|עוד|הוא|היא)|למה|מדוע)\b(?!.*\b(?:אין|there is no|חסר)\b)", re.I | re.S)
 ASKED = re.compile(r"^\W*(?:is|does|did|are|has(?! been)|have you|should|will|would|do you|can (?:you|i|we)|was|why|how|האם|למה|מדוע|מתי|איך)\b", re.I)
 ONLY_NO = re.compile(r"^\W*(?:no|nope|nah|not yet|not now|wait|stop|לא|עדיין לא|עוד לא|לא עכשיו|רגע|חכה|חכי)\W*$", re.I)
 NO_TROUBLE = re.compile(rf"\b(?:{NO}|no)\s+(?:(?:any|more|need to|היו|היתה|הייתה|יותר)\s+)?(?:bad|change|changes|problems?|issues?|errors?|bugs?|broken|fail\w*|crash\w*|stuck|hang\w*|complaints?|wrong|רע|רעה|בעיות|בעיה|תקלות|תקלה|שגיאות|שגיאה|תלונות|שבור\w*|נכשל\w*|נתקע\w*|תקוע\w*|קורס\w*)\b"
@@ -763,7 +767,7 @@ def asks(text: str) -> bool:
 
 def wants_something(text: str) -> bool:
     """An answer to it alone may not be enough: anything but a yes, a thanks or a question that only wants to know."""
-    return any(w not in YES for w in words(text)) and (not asks(text) or bool(WISH.search(fold(text))))
+    return any(w not in YES for w in words(text)) and (not asks(text) or not ONLY_ASKS.search(fold(text)) or bool(WISH.search(fold(text))))
 
 
 def fold(text: str) -> str:
@@ -828,6 +832,15 @@ def fixed_words(r: dict, name: str, said: tuple, what: str, by_hand_too: bool = 
                       "If they want it, give them the sentence to send." + (" They can also run the command themselves in a terminal." if by_hand_too else ""))
 
 
+def asked_for(conn, tid: str) -> bool:
+    """This task came from a message of the owner."""
+    return bool(conn.execute("select 1 from request_tasks where task_id = ?", (tid,)).fetchone())
+
+
+def title_of(conn, tid: str) -> str:
+    return " ".join(str((conn.execute("select title from tasks where id = ?", (tid,)).fetchone() or [""])[0]).split())[:100]
+
+
 def by_hand(by: str | None) -> bool:
     """A person typed the command at a terminal of this computer. An agent that only calls itself a person did not."""
     import mp
@@ -840,6 +853,9 @@ def in_force(conn, days: int = 3) -> list:
     for e in conn.execute("select id, task_id, action, agent, at, reason from plan_events where action in ('doubt', 'aside') and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?) order by id desc", (f"-{int(days)} days",)).fetchall():
         tid, rule = e["task_id"], re.search(r"`undo (\w+)`", e["reason"] or "")
         what = rule[1] if tid == "-" and rule else tid
+        if tid.startswith("T") and e["action"] == "aside":  # what is asked was reworded; that stands whatever became of the task
+            out.append(e)
+            continue
         if what in seen:
             continue
         seen.add(what)

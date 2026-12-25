@@ -193,7 +193,11 @@ class Capture(Case):
         relay = '<coordinator-relay><cited id="cmsg_AAAAm3" author="user" at="2999-01-01T00:00:00Z">and a small one</cited><note>go</note></coordinator-relay>'
         self.hook("UserPromptSubmit", me="claude:session-dddd", prompt=relay, cwd=other)
         self.assertEqual(self.db("select count(*) from requests"), [(2,)])
-        self.mp("setup", "--channel", "chan_AAAA", "--forget")
+        self.no("setup", "--channel", "chan_AAAA", "--forget", says="owner's own message")
+        self.no("setup", "--channel", "chan_AAAA", "--forget", "--by", A, "--request", "R-001", says="exactly this")
+        self.hook("UserPromptSubmit", prompt="disconnect the claude.ai chat from project")
+        self.mp("setup", "--channel", "chan_AAAA", "--forget", "--by", A, "--request", "R-003")
+        self.assertIn("chan_AAAA is NOT recorded", str(self.hook("SessionStart", me=B)))
         self.assertEqual(self.hook("UserPromptSubmit", prompt=self.wake("chan_AAAA", "m4", "after it was disconnected"), cwd=other), {})
 
     def test_quoted_history_is_not_a_new_request(self):

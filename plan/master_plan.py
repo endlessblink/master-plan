@@ -511,12 +511,16 @@ def cmd_edit(args, root: Path) -> int:
             for d in args.not_after:
                 conn.execute("delete from deps where task_id = ? and depends_on = ?", (args.id, d))
             status = t["status"]
+            reworded = rules.scope_sha(conn, args.id) != before and rules.asked_for(conn, args.id) and (args.title or args.done_when)
             if rules.scope_sha(conn, args.id) != before and rules.void(conn, args.id, f"what is asked changed: {args.why}"):
                 status = "open"
                 out["reopened"] = "what is asked changed, so the old proof no longer counts"
             conn.execute("update tasks set status = ?, updated_at = ?, closed_at = case when ? in ('done', 'dropped') then closed_at end where id = ?",
                          (status, plan_db.now_iso(), status, args.id))
             rules.event(conn, args.id, "edit", t["status"], status, args.by, args.why)
+            if reworded:
+                now = lambda: f"\"{rules.title_of(conn, args.id)}\"" + (f", done when: {plan_db.one_line(rules.details(conn, args.id)['done_when'], 120)}" if args.done_when else "")
+                rules.event(conn, args.id, "aside", None, None, args.by, f"What you asked for in {args.id} was reworded: \"{plan_db.one_line(t['title'], 100)}\" is now {now()}")
         out["status"] = status
         plan_db.render_markdown(conn, root)
     return say(out)
@@ -583,21 +587,22 @@ def cmd_undo(args, root: Path) -> int:
         now = conn.execute("select status from tasks where id = ?", (tid,)).fetchone()
         move = e and conn.execute("select id, action, old_status, new_status from plan_events where task_id = ? and new_status in ('done', 'dropped') and id >= ? order by id desc limit 1", (tid, e[0])).fetchone()
         if not now or not move or now[0] != move["new_status"]:
-            raise Refused(f"refused: {tid} was not closed on the owner's words" + (f" (it is {now[0]}); `status {tid} open --why …` opens it" if now else ""))
+            raise Refused(f"refused: {tid} was not closed on the owner's words or without them" + (f" (it is {now[0]}); `status {tid} open --why …` opens it" if now else ""))
         ts, was = plan_db.now_iso(), move["old_status"] if move["old_status"] in ("open", "blocked") else "open"
         proof = rules.live_receipt(conn, tid)
         waits = bool(proof and was == "blocked" and not str(proof["visible"]).startswith("not visible:"))
         rid = e[1].rsplit(" ", 1)[-1]
+        rid = rid if re.fullmatch(r"R-\d+", rid) else ""  # closed without words of the owner, so no message has to come back
         with conn:
             conn.execute("update tasks set status = ?, updated_at = ?, closed_at = null where id = ?", (was if waits or move["action"] != "approve" else "open", ts, tid))
             if waits:  # it waits for the owner's yes again, as before
                 conn.execute("insert or replace into approvals (task_id, receipt_id, what_to_try, asked_at, asked_by) values (?, ?, ?, ?, ?)", (tid, proof["id"], proof["visible"], proof["at"], proof["actor"]))
             before = plan_db.last_note(conn, tid)
             rules.event(conn, tid, "undo", now[0], was, args.by, args.why)
-            rules.event(conn, tid, "note", None, None, args.by, f"It was {now[0]} and taken back: {args.why}. The owner's words then: {e[1][:300]}" + (f". Before that: {before}" if before else ""))
+            rules.event(conn, tid, "note", None, None, args.by, f"It was {now[0]} and taken back: {args.why}. What was done then: {e[1][:300]}" + (f". Before that: {before}" if before else ""))
             if move["action"] == "approve":
                 conn.execute("delete from request_tasks where request_id = ? and task_id = ?", (rid, tid))
-            if not conn.execute("select 1 from request_tasks where request_id = ?", (rid,)).fetchone():
+            if rid and not conn.execute("select 1 from request_tasks where request_id = ?", (rid,)).fetchone():
                 conn.execute("update requests set state = 'new', closed_at = null where id = ?", (rid,))
                 conn.execute("insert into request_also (request_id, session, at) values (?, ?, ?) on conflict(request_id, session) do update set settled_at = null", (rid, args.by, ts))
         plan_db.render_markdown(conn, root)
@@ -925,6 +930,12 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
     here = Path(conn.execute("pragma database_list").fetchone()[2]).parent.parent
     if not os.environ.get("MASTER_PLAN_ROOT") and not os.environ.get("MASTER_PLAN_ONLY_CHANNELS"):
         out += [f"Tell the owner in one line: {x}" for x in (shared.trouble(here), shared.apart(here), left_behind_line(here)) if x]
+    for chan, x in (config().get("cut") or {}).items() if not os.environ.get("MASTER_PLAN_ONLY_CHANNELS") else ():
+        if store(Path(x["root"])) == here:
+            out.append(f"Tell the owner in one line: what is written in the claude.ai chat {chan} is NOT recorded here since {x['at'][:10]}. If they want it back: `setup --channel {chan} --root {x['root']}`")
+    put_back = conn.execute("select agent, at, reason from plan_events where action = 'restore' and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-3 days') order by id desc limit 1").fetchone()
+    if put_back:
+        out.append(f"Tell the owner in one line, if nobody did: on {put_back['at'][:16]} the list was put back to a copy ({line(put_back['reason'], 700)})")
     kept = list((backup.home() / "spool").glob("*.bad")) if not os.environ.get("MASTER_PLAN_ROOT") else []
     if kept:
         out.append(f"Could not be stored and are kept as files ({len(kept)}). Read each, `report` what it holds, then delete it: " + ", ".join(str(f) for f in kept[:limit]))
@@ -1020,11 +1031,13 @@ def cmd_rule(args, root: Path) -> int:
                 if args.state == "off" and args.name in RULE_OFF:  # these two guard the record itself, so no sentence is read into it
                     said = " ".join(r["text"].split())
                     rules.fixed_words(r, (shared.link(root) or {}).get("project") or root.name, RULE_OFF[args.name], f"switching {args.name} off", False)
+                    if conn.execute("select 1 from plan_events where action = 'rule' and reason like ?", (f"% off ({r['id']})",)).fetchone():
+                        raise Refused(f"refused: {r['id']} switched it off once already, and it was switched on again since. It needs a new message")
                 else:
                     said = rules.exact_words(r, args.words, f"switch the rule {args.name} {args.state}", rules.says_leave_the_rule)
                 rules.doubt(conn, "-", args.by, f"the rule \"{rules.RULES[args.name]}\" was switched {args.state} (`undo {args.name}` takes it back) on the owner's words \"{plan_db.one_line(said, 160)}\" in {r['id']}")
                 rules.set_meta(conn, f"rule.{args.name}", args.state)
-                rules.event(conn, "-", "rule", None, None, args.by, f"{args.name} {args.state} ({args.request})")
+                rules.event(conn, "-", "rule", None, None, args.by, f"{args.name} {args.state} ({r['id']})")
         return say({"ok": True, "rules": {k: {"on": rules.on(conn, k), "what": v} for k, v in rules.RULES.items()}})
 
 
@@ -1186,9 +1199,41 @@ def cmd_restore(args, root: Path) -> int:
         with conn:
             for k, n in top.items():  # an id that was given once is never given to something else
                 rules.set_meta(conn, f"floor.{k}", str(n))
-            rules.event(conn, "-", "restore", None, None, args.by, f"{r['tasks']} tasks from {r['from']}: {args.why}")
+            back = newer(conn, r["moved_aside"])
+            rules.event(conn, "-", "restore", None, None, args.by, f"{r['tasks']} tasks from {Path(r['from']).stem}: {args.why}"
+                        + (f". Messages newer than the copy, brought back: {', '.join(back['messages_brought_back'])}" if back["messages_brought_back"] else "")
+                        + (f". Tasks that are not in the copy and are gone from the list: {'; '.join(back['tasks_not_in_the_copy'])}" if back["tasks_not_in_the_copy"] else ""))
         plan_db.render_markdown(conn, root)
-    return say({"ok": True, **r})
+    if back["messages_brought_back"] or back["tasks_not_in_the_copy"]:
+        print("Tell the owner in one line that the list was put back and what is not in it.", file=sys.stderr)
+    return say({"ok": True, **r, **{k: v for k, v in back.items() if v}})
+
+
+def newer(conn, aside: str | None) -> dict:
+    """What the owner wrote after the copy was made comes back from the list that was moved aside. Its tasks are only named: which of them were
+    right is what the restore was about."""
+    out: dict = {"messages_brought_back": [], "tasks_not_in_the_copy": []}
+    if not aside or not Path(aside).exists():
+        return out
+    with contextlib.suppress(sqlite3.Error), closing(sqlite3.connect(aside)) as c:
+        c.row_factory = sqlite3.Row
+        have = {x[0] for x in conn.execute("select id from tasks")}
+        out["tasks_not_in_the_copy"] = [f"{x['id']} {plan_db.one_line(x['title'], 80)}" for x in c.execute("select id, title from tasks order by rowid") if x["id"] not in have]
+        for x in c.execute("select * from requests where source in ('typed', 'reported', 'unseen') order by rowid").fetchall():
+            if conn.execute("select 1 from requests where text_hash = ?", (x["text_hash"],)).fetchone():
+                continue
+            tied = [y[0] for y in c.execute("select task_id from request_tasks where request_id = ?", (x["id"],))]
+            state = "new" if x["state"] == "linked" and not (tied and set(tied) <= have) else x["state"]
+            rid = x["id"] if not conn.execute("select 1 from requests where id = ?", (x["id"],)).fetchone() else rules.next_request_id(conn)
+            conn.execute("insert into requests (id, session, source, text, text_hash, at, state, note, closed_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                         (rid, x["session"], x["source"], x["text"], x["text_hash"], x["at"], state, x["note"], None if state == "new" else x["closed_at"]))
+            conn.executemany("insert or ignore into request_tasks (request_id, task_id) values (?, ?)", [(rid, y) for y in tied if y in have])
+            conn.executemany("insert or ignore into from_chat (request_id, key) values (?, ?)", [(rid, y[0]) for y in c.execute("select key from from_chat where request_id = ?", (x["id"],))])
+            out["messages_brought_back"].append(rid)
+    return out
+
+
+CUT = ("disconnect the claude.ai chat from {name}", "נתק את השיחות בענן מפרויקט {name}")
 
 
 def cmd_setup(args, root: Path) -> int:
@@ -1204,8 +1249,22 @@ def cmd_setup(args, root: Path) -> int:
             n = hook.drain(conn, root)
             plan_db.render_markdown(conn, root)
         return say({"ok": True, "from": old[0], "messages_that_waited": n})
+    if args.channel and args.channel in (config().get("channels") or {}) and not rules.by_hand(args.by):  # what is written there is not recorded any more, so it takes the same as `off`
+        old = Path(config()["channels"][args.channel])
+        if is_on(old) and (args.forget or Path(args.root or root).resolve() != old):
+            with plan_db.open_db(store(old)) as conn:
+                asked = rules.owner_words(conn, args.request, None, "disconnecting this chat")
+                rules.fixed_words(asked, old.name, CUT, "disconnecting this chat")
+                rules.event(conn, "-", "cut", None, None, args.by or "", f"the chat {args.channel} was disconnected ({asked['id']})")
+                conn.commit()
+            print(f"Tell the owner in your answer: what is written in that chat is not recorded in {old.name} from now on, as they wrote.", file=sys.stderr)
     with change_config() as c:
         if args.channel:
+            was = (c.get("channels") or {}).get(args.channel)
+            if args.forget and was:
+                c.setdefault("cut", {})[args.channel] = {"root": was, "at": plan_db.now_iso()}
+            elif not args.forget:
+                (c.get("cut") or {}).pop(args.channel, None)
             if not args.forget and not is_on(Path(args.root or root)):
                 raise Refused("refused: turn the project on first (`start`), then connect the channel to it")
             c.setdefault("channels", {}).pop(args.channel, None)
@@ -1468,7 +1527,9 @@ def add_commands(sub) -> None:
     p.add_argument("--timezone", metavar="Asia/Jerusalem", help="where the owner is, on a server whose clock is elsewhere: decides what is due today")
     p.add_argument("--channel", help="a claude.ai project (chan_...) whose sessions work on one project from another folder")
     p.add_argument("--root", help="that project's folder")
-    p.add_argument("--forget", action="store_true", help="disconnect the channel")
+    p.add_argument("--forget", action="store_true", help="disconnect the channel (needs --request: the owner's own message that says so)")
+    p.add_argument("--request")
+    p.add_argument("--by", default="")
     p.add_argument("--moved-here", action="store_true", help="this folder is the project whose old folder is gone: its connections, copies and waiting messages come here (after the owner's yes)")
     p.add_argument("--messages", choices=("off",), help="stop recording messages for a project that was started with --messages-only; what was recorded is kept")
     p.set_defaults(fn=cmd_setup)

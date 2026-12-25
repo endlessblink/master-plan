@@ -493,14 +493,15 @@ def written_twice(conn, me: str) -> tuple:
     return [m for m in mine if any(soon_after(m[2], o[2]) for o in other)], other
 
 
-SAYS_CLOSED = re.compile(r"\b(?:clos\w+|dropp\w+|approv\w+|undo|switch\w+|turned|put away|נסגר\w*|סגר\w*|סוגר\w*|אושר\w*|ירד\w*|הורד\w*|הוסר\w*|הסר\w*|כוב\w*|כיבי\w*|בוטל\w*)\b", re.I)
+SAYS_CLOSED = re.compile(r"\b(?:clos\w+|dropp\w+|approv\w+|undo|switch\w+|turned|put away|done|finished|completed?|בוצע\w*|הושל\w*|נסגר\w*|סגר\w*|סוגר\w*|אושר\w*|ירד\w*|הורד\w*|הוסר\w*|הסר\w*|כוב\w*|כיבי\w*|בוטל\w*)\b", re.I)
 
 
 def says_so(answer: str, name: str) -> bool:
     """The answer says of this very thing that it was closed; "I worked on T-001 and closed the dialog" does not."""
     between = r"(?:[\s:,*`\"'()–—-]|\b(?:was|is|has|been|now|the|task|message|rule|הייתה|היה|עכשיו|המשימה|משימה|ההודעה|הודעה|הכלל|את)\b){0,8}"
     n = re.escape(name)
-    return bool(re.search(rf"{SAYS_CLOSED.pattern}{between}{n}\b|\b{n}\b{between}{SAYS_CLOSED.pattern}", answer, re.I))
+    end = r"(?=\W*(?:$|[.,;!?)\n]|(?:on|as|because|by|and|since|without|today|now|per|again|לפי|כי|בלי|עכשיו|היום)\b))"  # and not "T-001: closed the dialog"
+    return bool(re.search(rf"{SAYS_CLOSED.pattern}{between}{n}\b|\b{n}\b{between}{SAYS_CLOSED.pattern}{end}", answer, re.I))
 
 
 def for_owner(what: str, hebrew: bool) -> str:
@@ -509,6 +510,12 @@ def for_owner(what: str, hebrew: bool) -> str:
         return what.replace("the owner's words", "your words")
     if m := re.match(r"(T-\d+) was (closed|dropped) on the owner's words (\".*\") in R-\d+", what):
         return f"{m[1]} {'נסגרה' if m[2] == 'closed' else 'ירדה מהרשימה'} לפי המילים שלך {m[3]}"
+    if m := re.match(r"(T-\d+) (\".*\") was closed without asking the owner to try it \((.*)\)$", what):
+        return f"{m[1]} {m[2]} נסגרה בלי לבקש ממך לנסות ({m[3]})"
+    if m := re.match(r"(T-\d+) (\".*\") was dropped as the same work as (T-\d+) (\".*\")$", what):
+        return f"{m[1]} {m[2]} ירדה מהרשימה כי היא אותה עבודה כמו {m[3]} {m[4]}"
+    if m := re.match(r"What you asked for in (T-\d+) was reworded: (.*)$", what):
+        return f"הניסוח של {m[1]} שביקשת השתנה: {m[2]}"
     if m := re.match(r"R-\d+ was put away without a task: (\".*\") \(", what):
         return f"ההודעה שלך {m[1]} נסגרה בלי משימה"
     if m := re.match(r"R-\d+ was answered without a task: (\".*\") \(", what):
@@ -560,6 +567,8 @@ def on_stop(conn, me: str, t: str, answer: str = "") -> None:
         conn.execute("insert into gate_blocks (session, what, times) values (?, ?, 1) on conflict(session, what) do update set times = times + 1", (me, what))
         conn.executemany("insert or ignore into gate_blocks (session, what, times) values (?, ?, 1)", [(me, f"twice:{o[0]}") for o in twice])
     times = conn.execute("select times from gate_blocks where session = ? and what = ?", (me, what)).fetchone()[0]
+    if links and times > 1 and not mine and not held and not clashes and not twice and not done_on:  # a second look at links is asked for once
+        return
     if times > rules.MAX_BLOCKS and not twice and not done_on:
         print(json.dumps({"systemMessage": f"Master Plan: still open, goes to the next conversation that is active: {what}"}, ensure_ascii=False))
         return

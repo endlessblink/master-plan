@@ -204,7 +204,7 @@ class Shared(Case):
         got = self.back()
         self.assertEqual((got["project"]["waiting"], got["project"]["conflicts"]), (0, []))
         self.assertEqual(self.there("select id, status from tasks where title = 'Dark theme'"), [("T-002", "done")])
-        self.assertEqual(self.there("select action from plan_events where task_id = 'T-002' order by id"), [(x,) for x in ("add", "claim", "note", "status")])
+        self.assertEqual(self.there("select action from plan_events where task_id = 'T-002' order by id"), [(x,) for x in ("add", "claim", "note", "doubt", "status")])
         self.assertEqual(self.there("select id, state, at from requests"), [("R-001", "linked", at[0][0])])
         self.assertEqual(self.mp("show", tid)["task"]["id"], "T-002")  # the temporary name still works
         self.mp("edit", tid, "--priority", "P1", "--why", "it is urgent", "--by", A)
@@ -232,6 +232,10 @@ class Shared(Case):
         self.no("sync")
         self.line.state = "silent"
         self.no("sync")
+        for _ in range(60):  # nobody waits for the answer any more, and the server finishes its work all the same
+            if self.there("select count(*) from tasks") == [(6,)]:
+                break
+            time.sleep(0.5)
         self.assertEqual(self.there("select count(*) from tasks"), [(6,)])
         self.back()
         self.assertEqual(self.there("select title from tasks order by id"), [("Export button",)] + [(f"Thing {i}",) for i in range(5)])

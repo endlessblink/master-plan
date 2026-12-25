@@ -747,12 +747,15 @@ def render(conn: sqlite3.Connection, root: Path) -> Path:
         holders[r["task_id"]] = f"{l['holder']} ({'lease ran out' if l['state'] == 'expired' else str(int(l['seconds_left'] // 60)) + ' min left'})"
 
     by_status = {s: [r for r in rows if r["status"] == s] for s in VALID_STATUSES}
+    asked = {r[0] for r in conn.execute("select task_id from approvals")} if ruled else set()  # these have a list of their own at the top
+    waits_for_you = f"| Waiting for you: {len(asked)} " if asked else ""
+    by_status["blocked"] = [r for r in by_status["blocked"] if r["id"] not in asked]
     out = [
         f"# MASTER PLAN — {root.name}",
         "",
         "> Written by master-plan after every change. Ask your agent to add or change a task; what you change here by hand is kept and shown to it." if ruled else
         "> Auto-generated from `.watchpost/db.sqlite` via `plan-db`. Do NOT edit task tables by hand — use `plan-db` (or Watchpost).",
-        f"> Last rendered: {now_iso()} | Open: {len(by_status['open'])} | In Progress: {len(by_status['in_progress'])} | Blocked: {len(by_status['blocked'])} | Done: {len(by_status['done'])}",
+        f"> Last rendered: {now_iso()} | Open: {len(by_status['open'])} | In Progress: {len(by_status['in_progress'])} {waits_for_you}| Blocked: {len(by_status['blocked'])} | Done: {len(by_status['done'])}",
         "",
         NOTES_START,
         notes if notes else "<!-- הערות חופשיות שלך כאן — האזור הזה לא נדרס לעולם -->",
@@ -1351,6 +1354,8 @@ def change_status(conn, tasks: Tasks, tid: str, new: str, by: str, token: str | 
         if held and not mine:
             log_event(conn, tid, "override" if l["state"] == "live" else "unheld", t["status"], new, by,
                       f"{by} set {new} while {l['holder']} held it (generation {l['generation']}, lease {l['state']})", ts)
+        if ruled and new == "done" and proof.get("not_visible") and rules.asked_for(conn, tid):
+            rules.doubt(conn, tid, by, f"{tid} \"{rules.title_of(conn, tid)}\" was closed without asking the owner to try it ({' '.join(str(proof['not_visible']).split())[:160]})")
         log_event(conn, tid, "status", t["status"], new, by, why or "", ts)
         if why and tasks.db_mode:
             conn.execute("insert into comments (task_id, content, created_at) values (?, ?, ?)", (tid, f"[{by} -> {new}] {why}", ts))
