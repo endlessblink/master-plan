@@ -21,10 +21,32 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
       - run: python tests/run.py 4 ${{ matrix.part }}
+  scenarios:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, python: "3.9", part: 1/1 }
+          - { os: windows-latest, python: "3.13", part: 1/2 }
+          - { os: windows-latest, python: "3.13", part: 2/2 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python tests/scenarios.py pairs 4 ${{ matrix.part }}
+      - run: python tests/scenarios.py random 1 6 10 3
+        if: matrix.part == '1/1'
   version:
     runs-on: ubuntu-24.04
     timeout-minutes: 5

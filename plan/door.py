@@ -161,7 +161,7 @@ def sync(p: dict, allowed: list) -> dict:
     import shared
     root = (master_plan.config().get("channels") or {}).get(p.get("project")) if p.get("project") in allowed else None
     if not root:
-        raise ValueError("project")
+        raise NotHere("project")
     return shared.do_sync(p, Path(root))
 
 
@@ -175,6 +175,8 @@ def do_run(p: dict, allowed: list) -> dict:
         root = (master_plan.config().get("channels") or {}).get(allowed[0])
     if not root:
         return {"code": 2, "err": "refused: this conversation is not connected to a project here\n"}
+    if not Path(root).is_dir():
+        return {"code": 2, "err": "refused: the project's folder is not on that computer now (moved, or on a disk that is not connected), so nothing was changed. What the owner writes is kept aside there. Tell them in one line\n"}
     if argv[0] == "compare" and "--messages" not in argv:
         return {"code": 2, "err": "refused: files are read where they are, not on the server\n"}
     rest, i = [argv[0]], 1
@@ -190,6 +192,10 @@ def do_run(p: dict, allowed: list) -> dict:
     import shared
     r = child("mp.py", ["--cwd", str(root), *rest], "", {"MASTER_PLAN_BY": me, "MASTER_PLAN_SEEN_COMMITS": shared.seen(p), "MASTER_PLAN_SEEN_DATES": shared.dates(p), "MASTER_PLAN_SEEN_TASKS": str(p.get("tasks") or "")[:20000]})
     return {"code": r.returncode, "out": r.stdout, "err": r.stderr}
+
+
+class NotHere(Exception):
+    """No such project for this key: it was taken off the server."""
 
 
 class Door(BaseHTTPRequestHandler):
@@ -308,6 +314,8 @@ class Door(BaseHTTPRequestHandler):
             else:
                 self.what = {"what": first if known else "refused command" if argv else str(p.get("hook_event_name"))[:30], "session": me[-12:]}
             self.answer(200, do(p, allowed))
+        except NotHere:
+            self.answer(404, {"error": "project"})
         except ValueError:
             self.answer(400, {"error": "json"})
         except Exception as e:  # whatever it was, the other side hears "not now" and keeps what it sent

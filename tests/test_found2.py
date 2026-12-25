@@ -70,10 +70,10 @@ class Local(tp.Case):
     def test_a03_rule_off_by_please_work_on(self):
         self.say("please work on the export page"); self.no("rule","proof","off","--request","R-001","--by",A)
     def test_a03b_rule_off_real(self):
-        self.say("switch off the proof rule please"); self.mp("rule","proof","off","--request","R-001","--by",A)
-    def yes(self,text):
+        self.say("switch off the proof rule please"); self.mp("rule","proof","off","--request","R-001","--by",A,"--words","switch off the proof rule please")
+    def yes(self,text,*more):
         self.ready_task(); self.mp("done","T-001",*self.PROOF,"--try","press export in Safari","--by",A); self.say(text); rid=self.db("select max(id) from requests")[0][0]
-        r=self.run_mp("approve","T-001","--request",rid,"--by",A); return r.returncode==0, self.db("select state from requests where id=?",rid)[0][0], r.stdout+r.stderr
+        r=self.run_mp("approve","T-001","--request",rid,"--by",A,*more); return r.returncode==0, self.db("select state from requests where id=?",rid)[0][0], r.stdout+r.stderr
     def test_a04_works_but_too_small(self):
         ok,st,o=self.yes("it works, the button is too small though"); self.assertFalse(ok and st!="new",o)
     def test_a05_unlisted_wish_he(self):
@@ -81,9 +81,9 @@ class Local(tp.Case):
     def test_a06_unlisted_wish_en(self):
         ok,st,o=self.yes("great, remove the red button from the page"); self.assertFalse(ok and st!="new",o)
     def test_a07_not_bad_works_great(self):
-        ok,st,o=self.yes("לא רע בכלל, עובד מצוין"); self.assertTrue(ok,o)
+        ok,st,o=self.yes("לא רע בכלל, עובד מצוין","--words","לא רע בכלל, עובד מצוין","--because","the owner says that it works very well"); self.assertTrue(ok,o)
     def test_a08_no_problems_works(self):
-        ok,st,o=self.yes("works great, no problems"); self.assertTrue(ok,o)
+        ok,st,o=self.yes("works great, no problems","--words","works great, no problems","--because","the owner says that it works"); self.assertTrue(ok,o)
     def test_a09_yes_about_another_thing(self):
         ok,st,o=self.yes("thanks, the login page looks good, I will test the export tomorrow"); self.assertFalse(ok,o)
     def test_a10_drop_by_unrelated_message(self):

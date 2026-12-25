@@ -17,13 +17,21 @@ PLAN = Path(__file__).resolve().parent.parent / "plan"
 A, B = "claude:session-aaaa", "codex:session-bbbb"
 
 
+def gone(folder):
+    """Delete a folder for good; git's own files are read-only, which Windows takes literally."""
+    def again(do, path, _):
+        os.chmod(path, 0o700)
+        do(path)
+    shutil.rmtree(folder, onerror=again)
+
+
 class Case(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="mp-test-")).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.root = self.tmp / "project"
         self.root.mkdir()
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "MASTER_PLAN", "PLAN_DB"))}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "MASTER_PLAN", "PLAN_DB", "PYTHONUTF8"))}
         self.env.update(MASTER_PLAN_HOME=str(self.tmp / "home"), MASTER_PLAN_TEST_ROOT=str(self.tmp), GIT_CONFIG_GLOBAL=os.devnull,
                         HOME=str(self.tmp / "user"), USERPROFILE=str(self.tmp / "user"))  # never this computer's own conversations and settings
         (self.tmp / "user").mkdir()
@@ -218,7 +226,7 @@ class Capture(Case):
     def test_switches(self):
         self.no("rule", "stop_gate", "off", "--by", A, says="owner's own message")
         self.hook("UserPromptSubmit", prompt="turn off the stopping rule")
-        self.mp("rule", "stop_gate", "off", "--by", A, "--request", "R-001")
+        self.mp("rule", "stop_gate", "off", "--by", A, "--request", "R-001", "--words", "turn off the stopping rule")
         self.assertEqual(self.hook("Stop"), {})
         self.assertEqual(self.hook("SessionStart", env={"MASTER_PLAN": "off"}), {})
 
@@ -269,8 +277,9 @@ class Closing(Case):
         self.db_time("R-001", "2020-01-01T00:00:00Z")
         self.no("approve", t, "--by", A, "--request", "R-001", says="before you asked")
         self.assertIn(t, self.hook("UserPromptSubmit", prompt="מעולה, עובד לי בספארי")["hookSpecificOutput"]["additionalContext"])
-        self.assertIn("עובד לי", self.mp("approve", t, "--by", A, "--request", "R-002")["owner_wrote"])
+        self.assertIn("עובד לי", self.mp("approve", t, "--by", A, "--request", "R-002", "--words", "מעולה, עובד לי בספארי", "--because", "the owner tried it in Safari, as asked")["owner_wrote"])
         self.assertEqual(self.db("select status from tasks"), [("done",)])
+        self.mp("settle", "R-002", "--by", A, "--link", t)
         self.assertEqual(self.hook("Stop"), {})
 
     def db_time(self, rid, at):
@@ -318,7 +327,7 @@ class Closing(Case):
         twin = self.ready_task("Export")
         self.mp("drop", twin, "--by", A, "--why", "the same as the other one", "--duplicate-of", t)
         self.hook("UserPromptSubmit", prompt="forget the export button")
-        self.mp("drop", t, "--by", A, "--why", "the owner gave it up", "--request", "R-002")
+        self.mp("drop", t, "--by", A, "--why", "the owner gave it up", "--request", "R-002", "--words", "forget the export button")
 
     def test_two_agents_one_task(self):
         t = self.ready_task()
@@ -479,7 +488,9 @@ Why it matters.
         b = self.mp("backup")
         self.assertEqual((b["ok"], b["tasks_in_copy"], len(b["days"])), (True, 1, 1))
         day = Path(b["folder"]) / f"{b['days'][0]}.sqlite"
-        self.assertEqual(sqlite3.connect(day).execute("select count(*) from tasks").fetchone(), (0,))
+        c = sqlite3.connect(day)
+        self.assertEqual(c.execute("select count(*) from tasks").fetchone(), (0,))
+        c.close()
         for i in range(20):
             shutil.copy(day, day.with_name(f"2020-01-{i + 1:02d}.sqlite"))
         day.unlink()

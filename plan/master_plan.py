@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -77,21 +78,36 @@ def stands_here(conn, root: Path) -> None:
             conn.execute("insert into this_place (path) values (?)", (str(root),))
 
 
-def find_moved(root: Path) -> None:
-    """The project's folder was renamed or moved: its settings, copies and waiting changes come along. Known by what the project itself says."""
+def left_behind(root: Path) -> list:
+    """Folders that are gone and that this computer's settings still point to, of this same project by its first commit: it was copied here and deleted there."""
+    c = config()
+    gone = {k for k in {*(c.get("shared") or {}), *(c.get("messages") or {}), *(c.get("channels") or {}).values()} if k != str(root) and not Path(k).exists()}
+    mine = backup.first_commit(root) if gone else ""
+    return sorted(k for k in gone if mine and backup.of(backup.folder(Path(k)))[1] == mine)
+
+
+def left_behind_line(root: Path) -> str:
+    old = left_behind(root)
+    return (f"messages of this project still go to {', '.join(old)}, a folder that is gone, so they are kept aside and do not reach this list. If this folder is that project in its new place: "
+            f"`setup --moved-here` (after the owner's yes)") if old else ""
+
+
+def find_moved(root: Path, sure: str = "") -> None:
+    """The project's folder was renamed or moved: its settings, copies and waiting changes come along. Known by what the project itself says,
+    or by its owner (`sure`: the folder it was in)."""
     c = config()
     known = {*(c.get("shared") or {}), *(c.get("messages") or {}), *(c.get("channels") or {}).values()}
     gone = [k for k in known if not Path(k).exists()]
-    if str(root) in known or not gone:
+    if not sure and (str(root) in known or not gone):
         return
-    old, db = "", root / ".watchpost" / "db.sqlite"
-    if db.exists():
+    old, db = sure, root / ".watchpost" / "db.sqlite"
+    if db.exists() and not sure:
         try:
             with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=5)) as x:
                 old = (x.execute("select path from this_place").fetchone() or [""])[0]
         except sqlite3.Error:
             pass
-    if old in gone and backup.is_a_copy(root, Path(old)):
+    if old in gone and not sure and backup.is_a_copy(root, Path(old)):
         return  # the original is away for a moment (a disk, a rename); its connection waits for it
     if old not in gone:
         mine = backup.first_commit(root) if c.get("messages") else ""
@@ -197,7 +213,7 @@ def start_messages(root: Path) -> Path:
 
 def git(root: Path, *args: str) -> str | None:
     try:
-        out = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=15)
+        out = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
     except (OSError, subprocess.SubprocessError):
         return None
     return out.stdout.strip() if out.returncode == 0 else None
@@ -238,7 +254,7 @@ def is_on(root: Path) -> bool:
 def cmd_start(args, root: Path) -> int:
     if args.messages_only:
         start_messages(root)
-        return say({"ok": True, "root": str(root), "messages_only": True, "back": "setup --messages off"})
+        return say({"ok": True, "root": str(root), "messages_only": True, **channels_back(root), "back": "setup --messages off"})
     if store(root) != root:
         raise Refused("refused: this project records messages only, and its tasks stay in its own list. `setup --messages off` first, if the tasks should move here.")
     db = root / ".watchpost" / "db.sqlite"
@@ -252,6 +268,8 @@ def cmd_start(args, root: Path) -> int:
         old = backup.folder(root)
         old.rename(old.with_name(f"{old.name}.before-{time.strftime('%Y%m%dT%H%M%S')}"))
     was_off = str(root) in (config().get("off") or [])
+    if was_off and not (root / ".watchpost" / "last-render.md").exists() and (root / "MASTER_PLAN.md").exists():  # .watchpost was deleted meanwhile: what was changed in the file cannot be told apart
+        shutil.copyfile(root / "MASTER_PLAN.md", root / f"MASTER_PLAN.md.before-{time.strftime('%Y%m%dT%H%M%S')}")
     if was_off:
         with change_config() as c:
             c["off"] = [x for x in c["off"] if x != str(root)]
@@ -271,6 +289,8 @@ def cmd_start(args, root: Path) -> int:
     src = Path(args.from_file) if args.from_file else next((root / x for x in ("MASTER_PLAN.md", "docs/MASTER_PLAN.md") if (root / x).exists()), None)
     if src and not src.is_absolute():
         src = root / src
+    if was_off and not args.from_file and backup.has_own(root):  # the file `off` wrote from this very list; what was changed in it since comes in as the owner's hand edit
+        src = None
     if args.from_file and not (src and src.exists()):
         raise Refused(f"refused: {src} does not exist")
     out: dict = {"ok": True, "root": str(root)}
@@ -280,6 +300,7 @@ def cmd_start(args, root: Path) -> int:
         was = sqlite3.connect(":memory:")
         with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=15)) as c:
             c.backup(was)
+    was_something = bool(was and was.execute("select count(*) from sqlite_master where name = 'tasks'").fetchone()[0] and was.execute("select count(*) from tasks").fetchone()[0])
     try:
         start_in(args, root, src, out)
     except Exception:  # all or nothing: a start that failed leaves the project as it was
@@ -295,12 +316,22 @@ def cmd_start(args, root: Path) -> int:
     if src and src != plan:
         out["old_plan_file"] = f"{src} is no longer read; tell the owner, so nobody edits a stale copy"
     out["plan"] = str(plan)
-    if not was and (old := backup.relatives(root)):
+    out.update(channels_back(root))
+    if (not was or not was_off and not was_something) and (old := backup.relatives(root)):
         out["copies_of_the_same_project"] = [{"folder": x["folder"], "tasks": x["tasks"], "last_change": x["at"]} for x in old]
         out["next"] = "tasks of this project were kept under another folder. Tell the owner; `restore --project <that folder>` brings them here"
     if (note := codex_note(root)):
         out["codex"] = note
     return say(out)
+
+
+def channels_back(root: Path) -> dict:
+    """The claude.ai projects that were connected when it was turned off are connected again, unless one works on something else by now."""
+    with change_config() as c:
+        was = (c.get("channels_off") or {}).pop(str(root), [])
+        back = [x for x in was if x not in (c.get("channels") or {})]
+        c.setdefault("channels", {}).update({x: str(root) for x in back}) if was else None
+    return {"channels": back, **({"channels_elsewhere_now": sorted({*was} - {*back})} if len(back) < len(was) else {})} if was else {}
 
 
 def start_in(args, root: Path, src: Path | None, out: dict) -> None:
@@ -496,12 +527,13 @@ def cmd_approve(args, root: Path) -> int:
         r = rules.owner_words(conn, args.request, a["asked_at"], f"approving {args.id}")
         d = rules.details(conn, args.id)
         about = rules.subject(" ".join([conn.execute("select title from tasks where id = ?", (args.id,)).fetchone()[0], d["done_when"], d["details"], a["what_to_try"]]))
-        why_not, rest = rules.reads_as_yes(r["text"], about)
-        if why_not or rest:
-            rules.exact_words(r, args.words, args.because, f"say that {args.id} works", why_not or f"beside the yes it says: {', '.join(rest[:8])}", rules.reads_as_yes(args.words or "", about)[0],
+        others = conn.execute("select count(*) from approvals where task_id != ? and asked_at <= ?", (args.id, r["at"])).fetchone()[0]
+        more = False
+        if others or not rules.is_yes(r["text"]):
+            rules.exact_words(r, args.words, args.because, f"say that {args.id} works", lambda x: f"{others} more wait for a yes and it names none" if others and not rules.share_a_word(rules.subject(x), about) and args.id.lower() not in x.lower() else rules.works(x, about),
                               f"If it does not work, `status {args.id} open --why …`. The rest of the message stays open and is settled by itself.")
             rules.doubt(conn, args.id, args.by, f"{args.id} was closed on the owner's words \"{plan_db.one_line(args.words, 160)}\" in {r['id']}")
-        more = bool(why_not or rest) or rules.listed_items(r["text"]) > 1
+            more = bool(rules.works(r["text"], about))
         ts = plan_db.now_iso()
         with conn:
             conn.execute("update tasks set status = 'done', updated_at = ?, closed_at = ? where id = ?", (ts, ts, args.id))
@@ -610,9 +642,16 @@ def typed_here(project: Path, after: float) -> dict:
         said = hook.whole(said)
         if not isinstance(said, str) or not said.strip() or datetime.fromisoformat(at.replace("Z", "+00:00")).timestamp() < after:
             return
-        for text, source, _ in hook.sort_out({}, said):
-            if source == "typed" and text.strip():
-                found.setdefault(f"local-{key}", (at, text))
+        for text, source, own in hook.sort_out({}, said):
+            if source != "typed" or not text.strip():
+                continue
+            if str(own).startswith("cmsg_"):  # it came from the project's chat, and is known by its number there
+                found.setdefault(own, ("", text))
+                continue
+            k = f"local-{key}"
+            while k in found and found[k][1] != text:  # several in one moment
+                k += "+"
+            found.setdefault(k, (at, text))
     slug = re.sub(r"[^A-Za-z0-9]", "-", str(project))
     for f in (Path.home() / ".claude" / "projects").glob(f"{slug}*/*.jsonl"):
         if f.stat().st_mtime < after:
@@ -641,8 +680,9 @@ def compare_batches(argv: list, project: Path) -> list:
     files, rest, i = [], [], 1
     while i < len(argv):
         if argv[i].startswith("-"):
-            rest += argv[i:i + 2] if "=" not in argv[i] else [argv[i]]
-            i += 2 if "=" not in argv[i] else 1
+            n = 1 if "=" in argv[i] or argv[i] in ("--whole", "--from-chat") else 2  # these two stand alone
+            rest += argv[i:i + n]
+            i += n
         else:
             files.append(argv[i])
             i += 1
@@ -668,7 +708,23 @@ def compare_batches(argv: list, project: Path) -> list:
             part, size = [], 0
         part.append(r)
         size += n
-    return [["compare", "--messages", json.dumps(x, ensure_ascii=False), *rest] for x in [*out, part]]
+    parts = [*out, part]
+    ids = [[short(str(r[0])) for r in x] for x in parts]  # each portion knows what the others hold, or it would miss them
+    return [["compare", "--messages", json.dumps(x, ensure_ascii=False), *(["--also-read", ",".join(i for m, y in enumerate(ids) if m != n for i in y)] if len(parts) > 1 else []), *rest] for n, x in enumerate(parts)]
+
+
+def short(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()[:12]
+
+
+def one_answer(said: list) -> dict:
+    """The answers of all portions as one."""
+    out = {"ok": all(x["ok"] for x in said), "owner_messages_read": 0, "were_recorded": 0, "were_missing": []}
+    for x in said:
+        for k in ("owner_messages_read", "were_recorded", "were_missing"):
+            out[k] += x[k]
+        out.update({k: x[k] for k in ("next", "warning") if k in x and not (k == "warning" and "nothing was compared" in x[k])})
+    return out
 
 
 def cmd_link(args, root: Path) -> int:
@@ -723,8 +779,9 @@ def cmd_compare(args, root: Path) -> int:
                 had = conn.execute("select source from requests where text_hash = ?", (hashlib.sha256(str(mid).encode()).hexdigest(),)).fetchone()
                 if had and had[0] != "unseen":
                     continue
+                text = rules.clean(text)  # a key in it was not stored either
                 if str(mid).startswith("local-") and conn.execute(
-                        "select 1 from requests where text = ? and abs(strftime('%s', at) - strftime('%s', ?)) < 900", (str(text).strip(), at)).fetchone():
+                        "select 1 from requests where text = ? and abs(strftime('%s', at) - strftime('%s', ?)) < 900", (text, at)).fetchone():
                     continue  # its own hook stored it, under another key
                 r = rules.record_request(conn, str(text), args.by or "", "reported", str(mid))
                 if r:
@@ -735,9 +792,9 @@ def cmd_compare(args, root: Path) -> int:
             unread = []
             if args.from_chat and seen:
                 # What is recorded since the last time and does not stand in what was read shows that something was not read.
-                last, ids = rules.meta(conn, "compared_at") or since, {str(r[0]) for r in rows}
+                last, ids = rules.meta(conn, "compared_at") or since, {short(str(r[0])) for r in rows} | set(filter(None, (args.also_read or "").split(",")))
                 unread = [x[0] for x in conn.execute("select f.request_id, f.key from from_chat f join requests r on r.id = f.request_id where r.at >= ? and r.at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes')",
-                                                     (last,)) if x[1].split("#")[0] not in ids]
+                                                     (last,)) if short(x[1].split("#")[0]) not in ids]
                 if args.whole and not unread:
                     rules.set_meta(conn, "compared_at", rules.now_iso())
         plan_db.render_markdown(conn, root)
@@ -808,7 +865,10 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
         out.append(f"Changes made without connection that were NOT applied, because someone else changed the same thing ({len(clashes)}). Decide each: "
                    "`conflict C-… --apply` or `--drop`, with --why:")
         out += [f"- {shared.conflict_line(c, 200)}" for c in clashes[:limit]]
-    kept = [f for d in ("not-stored", "spool") if (backup.home() / d).exists() for f in (backup.home() / d).glob("*.json" if d == "not-stored" else "*.bad")] if not os.environ.get("MASTER_PLAN_ROOT") else []
+    here = Path(conn.execute("pragma database_list").fetchone()[2]).parent.parent
+    if not os.environ.get("MASTER_PLAN_ROOT") and not os.environ.get("MASTER_PLAN_ONLY_CHANNELS"):
+        out += [f"Tell the owner in one line: {x}" for x in (shared.trouble(here), left_behind_line(here)) if x]
+    kept = list((backup.home() / "spool").glob("*.bad")) if not os.environ.get("MASTER_PLAN_ROOT") else []
     if kept:
         out.append(f"Could not be stored and are kept as files ({len(kept)}). Read each, `report` what it holds, then delete it: " + ", ".join(str(f) for f in kept[:limit]))
     reqs = rules.open_requests(conn)
@@ -884,9 +944,8 @@ def cmd_rule(args, root: Path) -> int:
         if args.name:
             with conn:
                 r = rules.owner_words(conn, args.request, None, f"switching the rule {args.name} {args.state}")
-                if not rules.about_rule(r["text"], args.name, args.state):
-                    rules.exact_words(r, args.words, args.because, f"switch the rule {args.name} {args.state}", "it does not say so in words about this rule", rules.about_rule(args.words or "", args.name, args.state) and "" or "it does not name the rule")
-                rules.doubt(conn, "-", args.by, f"the rule \"{rules.RULES[args.name]}\" was switched {args.state} on the owner's words \"{plan_db.one_line(args.words or r['text'], 160)}\" in {r['id']}")
+                rules.exact_words(r, args.words, args.because, f"switch the rule {args.name} {args.state}", lambda x: rules.about_rule(x, args.name, args.state))
+                rules.doubt(conn, "-", args.by, f"the rule \"{rules.RULES[args.name]}\" was switched {args.state} on the owner's words \"{plan_db.one_line(args.words, 160)}\" in {r['id']}")
                 rules.set_meta(conn, f"rule.{args.name}", args.state)
                 rules.event(conn, "-", "rule", None, None, args.by, f"{args.name} {args.state} ({args.request})")
         return say({"ok": True, "rules": {k: {"on": rules.on(conn, k), "what": v} for k, v in rules.RULES.items()}})
@@ -906,30 +965,45 @@ def cmd_off(args, root: Path) -> int:
     """This project goes back to an ordinary MASTER_PLAN.md. The database and its copies are kept, and `start` picks up from there."""
     import shared
     project = next((Path(k) for k, v in (config().get("messages") or {}).items() if v == str(root)), root)
-    if shared.link(root):
-        raise Refused("refused: this project's list is on the server; `unshare` brings it back first")
     if not is_on(project):
         raise Refused("refused: this project is not on master-plan")
-    out = {"ok": True, "root": str(project)}
+    out, asked = {"ok": True, "root": str(project)}, None
     with plan_db.open_db(root) as conn:
         if not str(args.by or "").startswith("person:"):
             r = rules.owner_words(conn, args.request, None, "turning master-plan off here")
-            if not rules.asks_off(r["text"]):
-                rules.exact_words(r, args.words, args.because, "ask to turn master-plan off here", "it does not say so by name", "" if rules.asks_off(args.words or "") else "they do not name it")
+            if rules.asks_off(r["text"]):
+                rules.exact_words(r, args.words, args.because, "ask to turn master-plan off here", rules.asks_off)
+            asked = r
+    done = ["--answered", "master-plan was turned off on this computer, as asked"]
+    whole = asked and asked["state"] == "new" and not rules.asks_off(asked["text"])
+    if (far := shared.link(root)):  # only this computer leaves; the list stays on the server for the others
+        if whole:
+            with contextlib.redirect_stdout(io.StringIO()):
+                shared.command(["settle", asked["id"], *done], root, far, args.by)
+        out["server"] = shared.leave(root)["note"]
+        whole = None
+    with plan_db.open_db(root) as conn:
+        if whole:
+            with conn:
+                rules.settle_request(conn, asked["id"], args.by, [], done[1], None, None, because="the owner asked for exactly this")
         rules.event(conn, "-", "off", None, None, args.by, args.why)
         conn.commit()
         if project == root:
             plan = plan_db.render(conn, root)
             text = "\n".join(x for x in plan.read_text(encoding="utf-8").splitlines() if not x.startswith(("> Auto-generated", "> Written by master-plan"))) + "\n"
-            plan.write_text(text, encoding="utf-8", newline="\n")
-            (root / ".watchpost" / "last-render.md").write_text(text, encoding="utf-8", newline="\n")  # what is changed in it from now on is noticed if it is turned on again
+            plan.write_bytes(text.encode())
+            (root / ".watchpost" / "last-render.md").write_bytes(text.encode())  # what is changed in it from now on is noticed if it is turned on again
             with conn:
                 rules.set_meta(conn, "rules", "off")
                 rules.set_meta(conn, "mode", "plan_file")
             out["plan"] = f"{plan} is an ordinary file again; edit it freely"
     with change_config() as c:
         c.setdefault("off", []).append(str(project)) if project == root else (c.get("messages") or {}).pop(str(project), None)
-        c["channels"] = {k: v for k, v in (c.get("channels") or {}).items() if v != str(project)}
+        mine = [k for k, v in (c.get("channels") or {}).items() if v == str(project)]
+        c["channels"] = {k: v for k, v in (c.get("channels") or {}).items() if k not in mine}
+        if mine:
+            c.setdefault("channels_off", {})[str(project)] = mine
+            out["channels"] = f"what is written in {', '.join(mine)} is not recorded now; `start` connects {'it' if len(mine) == 1 else 'them'} again"
     shutil.rmtree(backup.home() / "sessions", ignore_errors=True)
     where = git(project, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude") if project == root else None
     if where and Path(where).exists():
@@ -1034,6 +1108,16 @@ def cmd_restore(args, root: Path) -> int:
 def cmd_setup(args, root: Path) -> int:
     if args.codex:
         return say(allow_codex(root))
+    if args.moved_here:
+        old = left_behind(root)
+        if len(old) != 1:
+            raise Refused("refused: " + (f"more than one folder is gone: {', '.join(old)}. Ask the owner which one this was, and connect it with `setup --channel … --root …`" if old else "no connection of this project points to a folder that is gone"))
+        find_moved(root, old[0])
+        with plan_db.open_db(root) as conn:
+            import hook
+            n = hook.drain(conn, root)
+            plan_db.render_markdown(conn, root)
+        return say({"ok": True, "from": old[0], "messages_that_waited": n})
     with change_config() as c:
         if args.channel:
             if not args.forget and not is_on(Path(args.root or root)):
@@ -1055,7 +1139,8 @@ def cmd_setup(args, root: Path) -> int:
                 raise Refused("refused: these messages are on the server; `unshare` first")
             if not (c.get("messages") or {}).pop(str(here), None):
                 raise Refused("refused: this project does not record messages only")
-    return say({"ok": True, "auto_start": bool(c.get("auto_start")), "channels": c.get("channels", {}), "what": "on: every git project without a plan gets one in its first conversation"})
+    return say({"ok": True, "auto_start": bool(c.get("auto_start")), "own_commands": bool(c.get("own_commands")), "timezone": c.get("timezone") or "", "channels": c.get("channels", {}),
+                "what": "auto_start: every git project without a plan gets one in its first conversation. own_commands: master-plan's own everyday commands run without a question each time"})
 
 
 MESSAGE_RULES = ("capture", "settle_fits", "second_look", "stop_gate", "session_start", "backup")
@@ -1111,6 +1196,12 @@ def cmd_doctor(args, root: Path) -> int:
             facts[f"{t}_hooks_last_ran"] = None
     if not any(facts[f"{t}_hooks_last_ran"] for t in ("claude", "codex")):
         problems.append("the hooks never ran on this computer. Claude Code: enable the plugin. Codex: also trust it once with /hooks")
+    if (note := left_behind_line(root)):
+        problems.append(note)
+    import shared
+    if shared.link(store(root)):
+        if (note := shared.trouble(store(root))):
+            problems.append(note)
     late = codex_silent_since(facts["codex_hooks_last_ran"])
     if late:
         problems.append(f"Codex was used {late} and its Master Plan hooks did not run since. Open Codex, type /hooks and trust them; an update of the plugin asks for it again")
@@ -1220,6 +1311,7 @@ def add_commands(sub) -> None:
     p.add_argument("file", nargs="*", help="what the chat tools returned, saved as it is; without a file, the conversations on this computer are read")
     p.add_argument("--messages", help=argparse.SUPPRESS)
     p.add_argument("--silent", help=argparse.SUPPRESS)
+    p.add_argument("--also-read", help=argparse.SUPPRESS)
     p.add_argument("--whole", action="store_true", help="the project's chat and every thread active since the last time were read, whole")
     p.add_argument("--from-chat", action="store_true", help=argparse.SUPPRESS)
     by(p, required=False)
@@ -1245,7 +1337,7 @@ def add_commands(sub) -> None:
     p = sub.add_parser("approve", help="The owner tried it and said yes, in a message of theirs")
     p.add_argument("id")
     p.add_argument("--request", required=True, help="the message where the owner says so")
-    p.add_argument("--words", metavar="\"…\"", help="when it was refused: the owner's exact words, copied from that message, that say so")
+    p.add_argument("--words", metavar="\"…\"", help="the owner's own sentence that says so, copied whole from that message")
     p.add_argument("--because", help="when it was refused and is a yes: how the words say that it works")
     by(p)
     p.set_defaults(fn=cmd_approve)
@@ -1258,7 +1350,7 @@ def add_commands(sub) -> None:
     p.add_argument("name", nargs="?", choices=tuple(rules.RULES))
     p.add_argument("state", nargs="?", choices=("on", "off"), default="on")
     p.add_argument("--request")
-    p.add_argument("--words", metavar="\"…\"", help="when it was refused: the owner's exact words, copied from that message, that say so")
+    p.add_argument("--words", metavar="\"…\"", help="the owner's own sentence that says so, copied whole from that message")
     p.add_argument("--because", help="when it was refused and is right: how the words are about this rule")
     by(p, False)
     p.set_defaults(fn=cmd_rule)
@@ -1276,7 +1368,7 @@ def add_commands(sub) -> None:
 
     p = sub.add_parser("off", help="Turn master-plan off for this project: MASTER_PLAN.md is an ordinary file again, the list and its copies are kept")
     p.add_argument("--request", help="the owner's message that asks for it")
-    p.add_argument("--words", metavar="\"…\"", help="when it was refused: the owner's exact words, copied from that message, that say so")
+    p.add_argument("--words", metavar="\"…\"", help="the owner's own sentence that says so, copied whole from that message")
     p.add_argument("--because", help="when it was refused and is right: how the words ask for it")
     by(p)
     p.add_argument("--why", required=True)
@@ -1290,6 +1382,7 @@ def add_commands(sub) -> None:
     p.add_argument("--channel", help="a claude.ai project (chan_...) whose sessions work on one project from another folder")
     p.add_argument("--root", help="that project's folder")
     p.add_argument("--forget", action="store_true", help="disconnect the channel")
+    p.add_argument("--moved-here", action="store_true", help="this folder is the project whose old folder is gone: its connections, copies and waiting messages come here (after the owner's yes)")
     p.add_argument("--messages", choices=("off",), help="stop recording messages for a project that was started with --messages-only; what was recorded is kept")
     p.set_defaults(fn=cmd_setup)
 

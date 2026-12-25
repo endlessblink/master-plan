@@ -33,7 +33,8 @@ What it cannot promise:
 - When the disk is full nothing can be written; then the agent is told that your message was not kept, and tells you.
 - The text that stops an agent is shown to you too; the program has no way to show it only to the agent.
 - An agent stopped twice may still finish. What it left open is shown to the next conversation, first in line.
-- Codex in the cloud runs no hooks and has no project chat to compare with. What you write there is not recorded unless an agent brings it in.
+- Codex in the cloud runs no hooks. What you write there is recorded only after `setup --codex-cloud`, by an instruction and a script in the project: at once when the
+  environment has the address and a key, otherwise from the pushed branch. A branch that says nothing about who asked is shown; a task that pushes nothing is not seen.
 
 ### Turn it on
 
@@ -84,7 +85,7 @@ claude.ai account. With an address and a key, the same plugin there works on the
 | A cloud thread | through the door | through the door | through the door |
 | The project's main chat | through the door (not tried yet); also when it is quoted to a thread, or later with `report` | seen once, not in the official docs | yes, the database refuses |
 | Codex on the computer | yes, after its hooks are trusted once | yes | yes |
-| Codex in the cloud | no, its plugin hooks do not run there | no | yes, the database refuses |
+| Codex in the cloud | by an instruction to the agent, after `setup --codex-cloud`; its hooks do not run there | no | yes, the database refuses |
 
 A cloud thread's first message can arrive before the plugin does, so no event tells of it. The hook therefore also reads the
 conversation's own file, at every message and before the agent finishes, and stores what is missing (each message once, by its id).
@@ -104,6 +105,8 @@ A real claude.ai cloud thread has not been tried yet; the tests use the real com
 
 ### Commands
 
+`master-plan` in this page stands for `python3 <the plugin's folder>/plan/mp.py`. There is nothing to put on your PATH: tell the agent what you want, it knows where that is.
+
 | Command | What it does |
 | --- | --- |
 | `today` | what is open, most urgent first |
@@ -121,13 +124,14 @@ A real claude.ai cloud thread has not been tried yet; the tests use the real com
 
 `share --name <project> --url https://... --admin "ssh <host> <command>"` moves a project's list to the server in one step and keeps a whole
 copy here. If anything differs on the other side, nothing changes. The next project needs only `share --name <project>`; add
-`--channel chan_...` for its claude.ai project and `--open-to <key>` for a key that cloud conversations already use. `unshare` brings the list back.
+`--channel chan_...` for its claude.ai project and `--open-to <key>` for a key that cloud conversations already use. `unshare` is for one computer: it goes on
+with a list of its own, and the server and the other computers keep theirs. `unshare --remove-from-server` takes the list off the server for everyone.
 
 | | What happens |
 |---|---|
 | The server answers | the command or message runs there, and the copy here is replaced by the new state |
 | It does not | the same command runs on the copy here and waits in line; ids made then look like `T-9010001` and keep working later |
-| It refuses one request and takes the others | that one steps aside after a few tries, is kept as a file, and every conversation is told of it; nothing waits behind it |
+| It refuses one request and takes the others | that one steps aside after a few tries, stays in the list here and is sent again by itself; every new conversation is told of it, and nothing waits behind it |
 | Its list was put back from an older copy | what this computer still knows is sent again: messages by themselves, changes as one open message that names them |
 | It answers again | what waited goes out in order, each change once, with the time it was really made. `sync --all` does it without waiting for the next command |
 | Someone changed the same task meanwhile | the change is **not** applied. It is a conflict, shown to its conversation and to every new one, until `conflict C-1 --apply` or `--drop` |
@@ -151,7 +155,7 @@ The board below protects code when several agents share a repository. The plan d
 
 | Layer | Where it lives | What it holds |
 | --- | --- | --- |
-| **Task Plan (`MASTER_PLAN.md`)** | Inside your git repository (`MASTER_PLAN.md` or `docs/MASTER_PLAN.md`) | Stable task backlog, priorities (`P0`–`P3`), statuses, and readable titles for humans, git history, and dashboards. |
+| **Task plan** | A database in the project's `.watchpost/` folder; `MASTER_PLAN.md` is written from it and is not kept in git. In a project that did not turn the plan on, the file itself is the list, and may be in git. | Tasks, priorities (`P0`–`P3`), what became of each message, and proof. |
 | **Live Coordination Board (`board/`)** | Per-repo SQLite DB in `~/.local/share/master-plan/boards/` (never inside `.git`) | Worktree/branch claims, session ownership, cross-agent notes, drift notices, safe branch joining, and unsaved-work recovery snapshots. |
 
 ---
@@ -167,14 +171,7 @@ The board below protects code when several agents share a repository. The plan d
 
 ### 1. Install as a Claude Code Plugin (Skills)
 
-Inside Claude Code, run:
-
-```text
-/plugin marketplace add endlessblink/master-plan
-/plugin install master-plan
-```
-
-This installs the plan above and the 6 skills: `/master-plan:start`, `/master-plan:task`, `/master-plan:next`, `/master-plan:save`, `/master-plan:done`, and `/master-plan:board`.
+See [Turn it on](#turn-it-on). It installs the plan above and the 6 skills: `/master-plan:start`, `/master-plan:task`, `/master-plan:next`, `/master-plan:save`, `/master-plan:done`, and `/master-plan:board`.
 
 ### 2. Install the Multi-Agent Board CLI (`master-plan-board`)
 
@@ -286,6 +283,10 @@ Several agents can work on this repo at once. To pick up a task, run `wp-task ne
 - [Unfinished Work Recovery](docs/board-recovery.md)
 
 ## Running Tests
+
+`python3 tests/scenarios.py pairs` plays 238 situations: every place you can write from, every kind of message and everything that can go wrong with the
+connection, the disk or the program, so that each two of them meet at least once. After each, every message has to be stored once, word for word, or said aloud
+to be missing, and nothing closed that nobody settled. `random` lets three conversations run at once with faults that come and go. Both run on Linux and Windows with every change.
 
 ```bash
 npm test

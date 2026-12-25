@@ -22,7 +22,8 @@ def ids(suite):
 def run(name: str):
     start = time.monotonic()
     try:
-        r = subprocess.run([sys.executable, "-m", "unittest", name], cwd=HERE, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240)
+        r = subprocess.run([sys.executable, "-m", "unittest", name], cwd=HERE, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240,
+                           env={**os.environ, "PYTHONUTF8": "1"})  # for the test itself; the programs it starts get the computer's own setting (test_plan.Case)
         return name, r.returncode, r.stdout + r.stderr, time.monotonic() - start
     except subprocess.TimeoutExpired as e:
         return name, 9, f"stopped after {e.timeout} seconds", time.monotonic() - start

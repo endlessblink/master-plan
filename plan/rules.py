@@ -271,13 +271,18 @@ def changed(conn, r, text: str, session: str, key: str, quoted: bool = False) ->
     return record_request(conn, f"(the owner changed {r['id']}, it now says) {text}", session, "typed", f"{key}#{len(said)}-{hashlib.sha256(new.encode()).hexdigest()[:16]}")
 
 
+def clean(text: str) -> str:
+    """The text as it is stored: without keys, and without halves of an emoji."""
+    import hook
+    return SECRETS.sub("[a key or token was removed here]", hook.whole(str(text or ""))).strip()
+
+
 def record_request(conn, text: str, session: str, source: str = "typed", key: str | None = None, quoted: bool = False) -> dict | None:
     """Store one message. None: the same message was already stored (a `key` seen before) and there is nothing new to say about it.
 
     One message can reach two conversations, such as a project's main chat and the thread it opened for the work. It stays one
     message, but each of them has to say what it did with it: settling it in one place must not hide it from the other."""
-    import hook
-    text = SECRETS.sub("[a key or token was removed here]", hook.whole(text or "")).strip()
+    text = clean(text)
     if not text:
         return None
     digest = hashlib.sha256((key or text).encode()).hexdigest()
@@ -688,8 +693,8 @@ def check_drop(conn, tid: str, why: str, request_id: str | None, duplicate_of: s
             raise Refused(f"refused: {r['id']} is the message that asked for {tid}, so it cannot be the one that drops it")
         d = details(conn, tid)
         about = subject(" ".join([conn.execute("select title from tasks where id = ?", (tid,)).fetchone()[0], d["done_when"], d["details"]]))
-        if gives_up(r["text"], about):
-            exact_words(r, quote, because, f"drop {tid}", gives_up(r["text"], about), gives_up(quote or "", about))
+        if not (re.search(rf"\b{re.escape(tid)}\b", r["text"], re.I) and not gives_up(r["text"], tid, set())):  # "drop T-012" and nothing else
+            exact_words(r, quote, because, f"drop {tid}", lambda x: gives_up(x, tid, about))
             doubt(conn, tid, by, f"{tid} was dropped on the owner's words \"{' '.join(quote.split())[:160]}\" in {r['id']}")
 
 
@@ -705,70 +710,87 @@ def owner_words(conn, request_id: str | None, after: str | None, what: str) -> d
     return r
 
 
-WISH = re.compile(r"\b(also|but|please|add|change|fix|make|next|another|instead|can you|could you|should)\b|(?<![א-ת])ו?(גם|אבל|רק|בבקשה|תוסיף|להוסיף|תשנה|לשנות|תתקן|לתקן|צריך|אפשר|עכשיו|עוד|במקום|תעשה)(?![א-ת])|\?", re.I)
-NOT_YES = re.compile(r"\b(not|no|never|broken|still|fails?|failed|error|wrong|stuck|crash\w*|\w+n['’]?t)\b|(?<![א-ת])ו?(לא|אין|עדיין|שבור|תקוע|נתקע|בעיה|תקלה|שגיאה|קורס)(?![א-ת])", re.I)
-YES = re.compile(r"\b(works?|working|worked|good|great|ok|okay|yes|approved?|perfect|fine|thanks?|thank you|love|nice|excellent|awesome|looks|cool|done|lgtm)\b|"
-                 r"(?<![א-ת])[ושכ]?ה?(עובד\w*|מעולה|טוב\w*|כן|מאשר\w*|מאושר\w*|אישור|סבבה|יופי|תודה|מצוין|מצויין|נהדר|אהבתי|מושלם|אוקיי|אוקי|בסדר|הסתדר|הצליח|אחלה)(?![א-ת])|[👍✅👌🙏❤]", re.I)
+# Closing, dropping, switching a rule and turning off lose something when they are read into a message by mistake, so a program does not
+# guess here. A whole message made only of these words is taken as it is; for anything else the agent copies the owner's sentence,
+# and the owner hears of it. A word that is missing here costs one more question, never a lost request.
+SMALL = set("""the a an it its this that is are was and to for of on in at me my i please now here all everything one just with task
+את זה זו זאת לי של על כאן עכשיו בבקשה הכל הכול משימה המשימה לנו""".split())
+WORKS = set("works working worked approve approved lgtm עובד עובדת עובדים מאשר מאשרת מאושר מאושרת".split())
+PRAISE = set("yes ok okay great good perfect excellent nice thanks thank you fine well כן אוקיי אוקי מעולה מצוין מצויין מושלם נהדר טוב יופי סבבה תודה".split())
+GIVE_UP = set("""drop dropped cancel cancelled forget skip remove delete need not needed never mind about give up
+תבטל לבטל בטל מבטל מבטלת תשכח תעזוב עזוב תוותר לוותר מוותר מוותרת תוריד להוריד תמחק למחוק לא צריך צריכה אין צורך""".split())
+SWITCH = {"off": set("turn switch off stop disable תכבה לכבות כבה תפסיק להפסיק תבטל לבטל תסיר להסיר".split()),
+          "on": set("turn switch on enable again back תדליק להדליק תפעיל להפעיל תחזיר להחזיר".split())}
+RULE = set("rule rules חוק החוק כלל הכלל".split())
+ITS_NAME = set("master plan masterplan plugin project מאסטר פלן פלאן מאסטרפלן תוסף התוסף פרויקט בפרויקט הפרויקט".split())
 
 
-FINE = re.compile(r"\b(?:no|zero|without)\s+(?:more\s+)?(?:problems?|issues?|errors?|complaints?)\b|\bnot bad(?: at all)?\b|(?<![א-ת])(?:לא רע(?: בכלל)?|(?:אין|בלי) (?:שום )?(?:בעיות|בעיה|תקלות|שגיאות))(?![א-ת])", re.I)
-PLACE = re.compile(r"\b(?:in|on)\s+(?:my\s+|the\s+)?\w+|(?<![א-ת])ב[א-ת]{3,}(?:\s+שלי)?(?![א-ת])", re.I)  # "in Safari", "on my phone"
-BESIDE = {"tried", "tested", "checked", "test", "now", "today", "just", "everything", "really", "very", "much", "well", "again", "ניסיתי", "בדקתי", "עכשיו", "היום", "הכל", "ממש", "מאוד", "זה", "אצלי"}
-GIVE_UP = re.compile(r"\b(drop|cancel|forget|skip|remove|delete|no need|not needed|never mind|give up|leave it|don['’]?t (?:need|want|do))\b|(?<![א-ת])ו?(לא צריך|אין צורך|לא רוצה|לא רלוונטי|תבטל|לבטל|בטל|עזוב|תעזוב|תוותר|לוותר|מוותר|תוריד|להוריד|תמחק|למחוק|ירד)(?![א-ת])", re.I)
-SWITCH = {"off": re.compile(r"\b(off|stop|disable|without|no more|don['’]?t)\b|כבה|לכבות|תפסיק|להפסיק|בלי|תבטל|לבטל|תסיר|להסיר", re.I),
-          "on": re.compile(r"\b(on|enable|again|back)\b|תדליק|להדליק|תפעיל|להפעיל|תחזיר|להחזיר", re.I)}
-RULE = re.compile(r"\brules?\b|(?<![א-ת])ה?(?:חוק|כלל)(?:ים)?(?![א-ת])", re.I)
-ITS_NAME = re.compile(r"\bmaster[ -]?plan\b|מאסטר[ -]?פלן|\bplugin\b|(?<![א-ת])ה?תוסף(?![א-ת])", re.I)
+def beyond(text: str, *known: set, about: set = frozenset()) -> list:
+    """What a text says beside the known words and what the thing is about, as it is written there."""
+    said = set().union(SMALL, *known)
+    return [w for w in dict.fromkeys(words(re.sub(r"\bT-\d+\b", " ", text or "", flags=re.I))) if w not in said and not (about and share_a_word(subject(w) or {w}, about))]
 
 
-def left_over(text: str, about: set, *said) -> list:
-    """What a message says beside the words it was read for, the place it was tried in, and what the task is about."""
-    for x in (*said, PLACE):
-        text = x.sub(" ", text)
-    return [w for w in sorted(subject(text)) if w not in BESIDE and not share_a_word({w}, about)]
+def has(text: str, known: set) -> bool:
+    return bool(known & set(words(text)))
 
 
-def reads_as_yes(text: str, about: set) -> tuple:
-    """(why it does not read as a yes, what it says beside the yes). Both empty only when the whole message is a yes to this task: words
-    alone cannot tell which of two things a yes is about, so anything more has to be quoted by the agent, and the owner sees it."""
-    rest = FINE.sub(" ", text)
-    if m := NOT_YES.search(rest):
-        return f"it says \"{m.group()}\"", []
-    if not YES.search(rest) and rest == text:
-        return "nothing in it says that it works", []
-    return "", left_over(rest, about, YES) or [m.group() for m in [WISH.search(rest)] if m]
+def says_more(text: str, need: set, *known: set, about: set = frozenset(), missing: str) -> str:
+    """Why a text does not plainly say it; empty when it does."""
+    if not has(text, need):
+        return missing
+    rest = beyond(text, need, *known, about=about)
+    return f"it also says: {', '.join(rest[:8])}" if rest else ""
 
 
-def gives_up(text: str, about: set) -> str:
-    """Why a message does not plainly drop this task; empty when it does."""
-    if not GIVE_UP.search(text):
-        return "nothing in it gives something up"
-    if not share_a_word(subject(text), about):
+def is_yes(text: str) -> bool:
+    """The whole message says that it works, and nothing else. "yes" alone answers whatever was asked last, so it is not enough."""
+    return "?" not in text and not says_more(text, WORKS, PRAISE, missing="no")
+
+
+def works(text: str, about: set) -> str:
+    return says_more(text, WORKS, PRAISE, about=about, missing="nothing in it says that it works")
+
+
+def gives_up(text: str, tid: str, about: set) -> str:
+    if not re.search(rf"\b{re.escape(tid)}\b", text, re.I) and not share_a_word(subject(text), about):
         return "it does not name the task"
-    rest = left_over(text, about, GIVE_UP)
-    return f"it says more: {', '.join(rest[:8])}" if rest else ""
+    return says_more(text, GIVE_UP, about=about, missing="nothing in it gives something up")
 
 
-def about_rule(text: str, name: str, state: str) -> bool:
-    named = RULE.search(text) or any(re.search(rf"\b{re.escape(x)}", text, re.I) for x in name.split("_") if len(x) > 4)
-    return bool(named and SWITCH[state].search(text))
+def about_rule(text: str, name: str, state: str) -> str:
+    about = {x for x in name.split("_") if len(x) > 3} | subject(RULES[name])
+    if not share_a_word(set(words(text)), {x for x in name.split("_") if len(x) > 3}) and not has(text, RULE):
+        return "it does not name the rule"
+    return says_more(text, SWITCH[state], RULE, about=about, missing=f"nothing in it asks to switch something {state}")
 
 
-def asks_off(text: str) -> bool:
-    return bool(ITS_NAME.search(text) and SWITCH["off"].search(text))
+def asks_off(text: str) -> str:
+    return says_more(text, SWITCH["off"], ITS_NAME, missing="nothing in it asks to turn something off") if has(text, ITS_NAME) else "it does not name master-plan"
 
 
-def exact_words(r: dict, quote: str | None, because: str | None, what: str, why: str, still: str, more: str = "") -> None:
-    """A message that can be read in more than one way: the agent copies the words that say it, and when those are not plain either, says how they do."""
-    def flat(x):
-        return " ".join((x or "").split()).casefold()
-    if not quote:
-        raise Refused(f"refused: {r['id']} does not plainly {what}: {why}. The owner wrote: \"{' '.join(r['text'].split())[:400]}\". Read it again. If some of these words do {what}, "
-                      f"copy exactly those: --words \"…\". If none do, ask the owner. {more}".rstrip())
-    if flat(quote) not in flat(r["text"]) or not words(quote):
-        raise Refused(f"refused: \"{quote[:200]}\" does not stand in {r['id']}. --words takes the owner's own words, copied and not retold: \"{' '.join(r['text'].split())[:400]}\"")
-    if still and not says_something(because):
-        raise Refused(f"refused: the words \"{quote[:200]}\" do not plainly {what} ({still}). If the owner meant that, add --because \"how these words say so\"; if you are not sure, ask them.")
+def sentence_around(text: str, quote: str) -> str | None:
+    """The whole sentences of `text` in which these words stand; None when they do not stand there."""
+    m = re.search(r"\s+".join(re.escape(x) for x in quote.split()), text, re.I)
+    if not m:
+        return None
+    cuts = [0, *(x.end() for x in re.finditer(r"\n|[.!?;…]+(?=\s|$)", text)), len(text)]
+    return text[max(c for c in cuts if c <= m.start()):min(c for c in cuts if c >= m.end())]
+
+
+def exact_words(r: dict, quote: str | None, because: str | None, what: str, plainly, more: str = "") -> None:
+    """The agent copies the owner's whole sentence that says it. `plainly` tells why a text does not plainly say so; then the agent says how it does."""
+    wrote = " ".join(r["text"].split())[:400]
+    if not (quote or "").strip():
+        raise Refused(f"refused: to {what}, copy the owner's own sentence that says so: --words \"…\". The owner wrote: \"{wrote}\". Read it again: is it about exactly this? "
+                      f"If you are not sure, leave it open and ask the owner. {more}".rstrip())
+    around = sentence_around(r["text"], quote.strip())
+    if around is None:
+        raise Refused(f"refused: \"{quote[:200]}\" does not stand in {r['id']}. --words takes the owner's own words, copied and not retold: \"{wrote}\"")
+    if re.sub(r"^\d+\s+", "", " ".join(words(around))) != re.sub(r"^\d+\s+", "", " ".join(words(quote))):
+        raise Refused(f"refused: these words are cut out of a longer sentence, which may say something else. Copy the whole sentence: \"{' '.join(around.split())[:400]}\"")
+    if (why := plainly(quote)) and not says_something(because):
+        raise Refused(f"refused: \"{quote[:200]}\" does not plainly {what} ({why}). If you are not sure, leave it open and ask the owner. If they did mean that, add --because \"how these words say so\".")
 
 
 def doubt(conn, tid: str, by: str, what: str) -> None:

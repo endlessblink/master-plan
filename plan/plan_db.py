@@ -167,6 +167,8 @@ def open_db(root: Path):
         lock_file(lf)
         back = None
         why = "" if canonical else backup.unusable(db_path)
+        if why and str(root) in (master_plan.config().get("off") or []):
+            raise rules.Refused("refused: the owner turned master-plan off here; `start` brings the list back")
         if why and not backup.has_own(root) and master_plan.was_on(root) and not shared.link(root):
             raise sqlite3.DatabaseError(f"the task database is {why}, and there is no copy of it")
         if why and backup.has_own(root):
@@ -1778,7 +1780,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("id")
     p.add_argument("--request", help="the owner's message that says so, when the owner asked for the task")
     p.add_argument("--duplicate-of", help="another live task that covers it")
-    p.add_argument("--words", metavar="\"…\"", help="when it was refused: the owner's exact words, copied from that message, that drop it")
+    p.add_argument("--words", metavar="\"…\"", help="the owner's own sentence that drops it, copied whole from that message")
     p.add_argument("--because", help="when it was refused and is right: how the other one covers it, or how the words drop it")
     status_args(p)
     p.set_defaults(fn=lambda a, r: cmd_status(argparse.Namespace(**{**vars(a), "new_status": "dropped",

@@ -71,6 +71,15 @@ export function worktreeOf(file) {
   try { return real(git(dir, 'rev-parse', '--show-toplevel')); } catch { return null; }
 }
 
+/** The stash entries of the project, newest first, with the branch each was made on. */
+export function stashes(cwd) {
+  const r = spawnSync('git', ['-C', cwd, 'stash', 'list', '--format=%H%x09%gs'], { encoding: 'utf8', timeout: 1000 });
+  return String(r.status === 0 ? r.stdout : '').split('\n').filter(Boolean).map((line, n) => {
+    const [sha, text] = line.split('\t');
+    return { n, sha, text, branch: /^(?:WIP on|On) (.+?): /.exec(text)?.[1] || null };
+  });
+}
+
 /** What a worktree looks like now: its branch tip and every changed or new file with its size and time (R-36758). */
 export function snapshotOf(worktree) {
   let head = null;

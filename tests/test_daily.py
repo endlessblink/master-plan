@@ -59,6 +59,7 @@ class Shells(tp.Case):
 
     @unittest.skipUnless(os.name == "nt", "Windows")
     def test_windows(self):
+        self.line = self.line.replace("${CLAUDE_PLUGIN_ROOT}", str(REPO))  # Claude Code puts the folder in before the shell sees the line
         self.stored(["powershell.exe", "-NoProfile", "-Command", self.line])
         if shutil.which("pwsh"):
             self.stored(["pwsh", "-NoProfile", "-Command", self.line])
@@ -110,7 +111,7 @@ class OnAndOff(tp.Case):
         self.mp("start")
         self.ready_task()
         shutil.copytree(self.root / ".git", self.tmp / "new" / ".git")
-        shutil.rmtree(self.root)
+        tp.gone(self.root)
         new = self.tmp / "new"
         r = self.mp("start", cwd=new)
         self.assertEqual(r["copies_of_the_same_project"][0]["tasks"], 1)
@@ -122,7 +123,7 @@ class OnAndOff(tp.Case):
         """The old list does not come back into it, is not written over, and the owner's words are not lost while it is undecided."""
         self.mp("start")
         self.ready_task()
-        shutil.rmtree(self.root)
+        tp.gone(self.root)
         self.root.mkdir()
         self.git("init", "-q")
         self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "a different project")
@@ -226,7 +227,7 @@ class ExactWords(tp.Case):
         self.yes("the export works great, remove the red button from the page")
         self.no("approve", "T-001", "--request", "R-001", "--by", A, says="--words")
         self.no("approve", "T-001", "--request", "R-001", "--by", A, "--words", "it all works perfectly", says="does not stand in")
-        r = self.run_mp("approve", "T-001", "--request", "R-001", "--by", A, "--words", "the export works great")
+        r = self.run_mp("approve", "T-001", "--request", "R-001", "--by", A, "--words", "the export works great, remove the red button from the page", "--because", "the first half says that the export works")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("Tell the owner in one line", r.stderr)
         self.assertEqual(self.db("select state from requests"), [("new",)], "the wish in it is still open")
@@ -235,11 +236,12 @@ class ExactWords(tp.Case):
 
     def test_a_yes_that_is_not_plain_needs_a_reason(self):
         self.yes("I guess that will do for the client")
-        self.no("approve", "T-001", "--request", "R-001", "--by", A, "--words", "that will do", says="--because")
-        self.mp("approve", "T-001", "--request", "R-001", "--by", A, "--words", "that will do", "--because", "the owner accepts the export as it is")
+        self.no("approve", "T-001", "--request", "R-001", "--by", A, "--words", "that will do", says="Copy the whole sentence")
+        self.no("approve", "T-001", "--request", "R-001", "--by", A, "--words", "I guess that will do for the client", says="--because")
+        self.mp("approve", "T-001", "--request", "R-001", "--by", A, "--words", "I guess that will do for the client", "--because", "the owner accepts the export as it is")
 
     def test_plain_yeses_need_nothing_more(self):
-        for text in ("works", "עובד", "מעולה, עובד לי בספארי", "great, the export works in Safari", "👍", "ניסיתי, הכל עובד", "tested it on my phone, looks good"):
+        for text in ("works", "עובד", "מעולה, עובד לי", "great, it works now", "yes, everything works 👍", "הכל עובד, תודה", "approved"):
             with self.subTest(text):
                 shutil.rmtree(self.root / ".watchpost", ignore_errors=True)
                 shutil.rmtree(self.tmp / "home", ignore_errors=True)
@@ -254,8 +256,9 @@ class ExactWords(tp.Case):
         self.mp("settle", "R-001", "--by", A, "--task", "Export button :: the file downloads fine")
         time.sleep(1.1)
         self.hook("UserPromptSubmit", prompt="remove the old logo from the export page")
-        self.no("drop", "T-001", "--by", A, "--why", "the owner gave it up", "--request", "R-002", says="it says more")
-        self.hook("UserPromptSubmit", prompt="we will do without that one, fix the login instead")
+        self.no("drop", "T-001", "--by", A, "--why", "the owner gave it up", "--request", "R-002", says="--words")
+        self.no("drop", "T-001", "--by", A, "--why", "the owner gave it up", "--request", "R-002", "--words", "remove the old logo from the export page", says="it also says: old, logo, from")
+        self.hook("UserPromptSubmit", prompt="we will do without that one. fix the login instead")
         self.no("drop", "T-001", "--by", A, "--why", "the owner gave it up", "--request", "R-003", "--words", "we will do without that one", says="--because")
         r = self.run_mp("drop", "T-001", "--by", A, "--why", "the owner gave it up", "--request", "R-003", "--words", "we will do without that one", "--because", "that one is the export we just spoke of")
         self.assertEqual(r.returncode, 0, r.stderr)

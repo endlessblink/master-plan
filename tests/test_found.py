@@ -147,11 +147,11 @@ class Local1(tp.Case):
         r=self.run_mp("task","Export","--done-when","a b c","--by",A)
         self.assertTrue(r.returncode==0 or self.db("select count(*) from tasks")==[(0,)], "failed but the task was written: "+r.stderr[-200:])
     def test_f06_killed_between_the_two_plan_files(self):
-        old=self.plan(); self.ready_task("Export"); (self.root/"MASTER_PLAN.md").write_text(old,encoding="utf-8",newline="\n")
+        old=self.plan(); self.ready_task("Export"); (self.root/"MASTER_PLAN.md").write_bytes(old.encode())
         self.ready_task("Second"); self.assertEqual(self.rows(),[])
     def test_f07_message_while_the_list_is_locked(self):
-        import fcntl
-        f=(self.root/".watchpost"/"db.lock").open("a+"); fcntl.flock(f,fcntl.LOCK_EX)
+        import backup
+        f=(self.root/".watchpost"/"db.lock").open("a+"); backup.lock(f,None)
         p={"hook_event_name":"UserPromptSubmit","session_id":"session-aaaa","cwd":str(self.root),"prompt":"fix the login page"}
         try: subprocess.run([sys.executable,str(PLAN/"hook.py")],input=json.dumps(p),text=True,capture_output=True,env=self.env,timeout=20)
         except subprocess.TimeoutExpired: pass
@@ -232,7 +232,7 @@ class Far1(ts.Shared):
         # the computer's clock is ten minutes behind the server's
         behind=time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime(time.time()-600))
         self.hook("UserPromptSubmit",prompt="I tried it, the export works",env={"MASTER_PLAN_AT":behind})
-        rid=self.db("select id from requests")[0][0]; self.mp("approve",self.first,"--request",rid,"--by",A)
+        rid=self.db("select id from requests")[0][0]; self.mp("approve",self.first,"--request",rid,"--by",A,"--words","I tried it, the export works","--because","the owner tried exactly this")
     def test_n08_not_stored_there_is_not_forgotten_here(self):
         for k in ("MASTER_PLAN_HOME","MASTER_PLAN_TEST_ROOT"): os.environ[k]=self.env[k]
         import shared; self.cut(); self.hook("UserPromptSubmit",prompt="please add a print button")
@@ -386,7 +386,7 @@ class Move(ts.Shared):
     def killed(self, args, cwd, after):
         p=subprocess.Popen([sys.executable,str(PLAN/"mp.py"),*args],cwd=cwd,env=self.env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True); time.sleep(after)
         done=p.poll() is not None
-        if not done: os.killpg(p.pid,signal.SIGKILL)
+        if not done: os.killpg(p.pid,signal.SIGKILL) if os.name!="nt" else subprocess.run(["taskkill","/T","/F","/PID",str(p.pid)],capture_output=True)
         p.wait(); return done
     def test_h01_share_killed(self):
         bad=[]; n=0

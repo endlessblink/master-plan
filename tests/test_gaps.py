@@ -194,7 +194,7 @@ class Second(Case):
 
     def test_what_stays_open_goes_out_without_any_agent_and_once_a_day(self):
         out, home = self.tmp / "told.txt", self.tmp / "home"
-        (home / "config.json").write_text(json.dumps({"notify": [sys.executable, "-c", f"import sys; open({str(out)!r}, 'a', encoding='utf-8').write(sys.stdin.read())"]}))
+        (home / "config.json").write_text(json.dumps({"notify": [sys.executable, "-c", f"import sys; open({str(out)!r}, 'ab').write(sys.stdin.buffer.read())"]}))
         self.hook("UserPromptSubmit", prompt="לצבוע את הגדר בירוק")
         self.assertEqual(self.mp("sweep")["left_open"], [])
         self.later(7)
@@ -448,7 +448,7 @@ class Chat(test_plan.Elsewhere):
         rows = [(f"cmsg_AAAAx{i}", "2099-01-01T00:00:00Z", "user", f"thing {i} " + "ארוך " * 300) for i in range(60)]
         r = self.run_mp("compare", self.chat_file(*rows), env=self.far, cwd=self.away)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertGreater(len(r.stdout.splitlines()), 1)
+        self.assertEqual(json.loads(r.stdout)["owner_messages_read"], 60, "one answer, whatever number of portions")
         self.assertEqual(self.db("select count(*) from requests where source = 'reported'"), [(60,)])
 
     def test_a_long_message_shown_in_many_threads_is_still_the_owners(self):
@@ -476,6 +476,7 @@ class Chat(test_plan.Elsewhere):
         c.close()
         self.assertIn("R-002", self.mp("compare", one, "--whole", env=self.far, cwd=self.away)["warning"], "said to be whole, and what is recorded shows it is not")
         self.assertIn("were not compared", self.mp("today"))
+        self.mp("compare", one, "--whole", "--by", A)  # the very line the agent is told to run
         self.mp("compare", self.chat_file(*((f"cmsg_AAAAm{i}", "2099-01-01T00:00:00Z", "user", w) for i, w in ((1, "one"), (2, "two"), (3, "three")))), "--whole", env=self.far, cwd=self.away)
         self.assertNotIn("were not compared", self.mp("today"))
 

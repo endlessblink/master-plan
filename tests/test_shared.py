@@ -12,7 +12,7 @@ import time
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent / "plan")]
 from test_plan import A, B, CHAN, PLAN, Case, wake  # noqa: E402
 
 C = "claude:session-cccc"
@@ -158,7 +158,7 @@ class Shared(Case):
         import urllib.error
         import urllib.request
         key = self.mp("door", "--new-key", "talk", "--channel", "shop", env=self.server)["key"]
-        for k, body, want in ((key, {"project": "shop", "replica": "x" * 9, "ops": []}, 404), (self.key(), {"project": "other", "replica": "x" * 9, "ops": []}, 400)):
+        for k, body, want in ((key, {"project": "shop", "replica": "x" * 9, "ops": []}, 404), (self.key(), {"project": "other", "replica": "x" * 9, "ops": []}, 404)):
             r = urllib.request.Request(f"http://127.0.0.1:{self.port}/sync", json.dumps(body).encode(), {"Authorization": f"Bearer {k}"})
             with self.assertRaises(urllib.error.HTTPError) as e:
                 urllib.request.urlopen(r)
@@ -287,12 +287,13 @@ class Shared(Case):
         self.same()
 
     def test_a_message_saved_aside_while_the_list_was_busy_goes_out_with_the_next_exchange(self):
-        import fcntl
+        import backup
         self.mp("today")
         lock = next((self.tmp / "home" / "replicas").glob("*.lock"))
         with lock.open("a+") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
+            backup.lock(f, None)
             self.hook("UserPromptSubmit", prompt="said while the list was busy")
+            backup.unlock(f)
         self.assertEqual(self.there("select count(*) from requests"), [(0,)])
         self.back()
         self.assertEqual(self.there("select text, session from requests"), [("said while the list was busy", A)])

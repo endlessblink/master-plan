@@ -5,6 +5,7 @@ An agent can still skip it: a branch of Codex that says nothing about who asked 
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -57,7 +58,7 @@ print("written to " + str(f) + "; commit this file with your work")
 
 def run(root: Path, *cmd: str, timeout: int = 40) -> str:
     try:
-        r = subprocess.run(cmd, cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+        r = subprocess.run([shutil.which(cmd[0]) or cmd[0], *cmd[1:]], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return ""
     return r.stdout if r.returncode == 0 else ""

@@ -25,8 +25,9 @@ yourself inside the project; never ask the owner to run a command.
 
 ## Off
 
-`master-plan off --by <you> --why "..." --request R-...` with the owner's own message that asks for it. `MASTER_PLAN.md` becomes an ordinary
-file, the list and its copies stay, and `start` picks up from there. A project whose list is on the server: `unshare` first.
+`master-plan off --by <you> --why "..." --request R-...` with the owner's own message that asks for it (and `--words "..."`, the owner's sentence, when it is refused without). `MASTER_PLAN.md` becomes an ordinary
+file, the list and its copies stay, and `start` picks up from there. When the list is on a server, only this computer leaves
+it; the list stays there for the other computers. `unshare --remove-from-server` takes it off there for everyone: only when the owner asked for exactly that.
 
 ## A second computer
 
@@ -36,5 +37,7 @@ The list has to be on a server (`share`, see the README). Then on the other comp
 ## Something is wrong
 
 - `doctor` says what. `restore --list` shows every copy on this computer, `restore --from 2027-01-31` takes the copy of a day.
+- Messages go to a folder that is gone: this project was moved. Ask the owner, then `setup --moved-here` in the new folder.
+- "no longer on the task server": it was taken off there. Tell the owner; `unshare` makes the copy here a list of its own.
 - "NOT connected": this folder is a copy of a shared project. `join` connects it, `unshare` makes it a list of its own.
 - Tell the owner in one or two lines what was wrong and what you did.

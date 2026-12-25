@@ -10,7 +10,7 @@ becomes a conflict (C-1) that stays open until someone decides, with `conflict C
 same task waits with it. An id made without connection is temporary (T-9010001); it keeps working after the server gave the real one.
 
   share --name <n> --url https://... --admin "ssh <host> <admin command>"   connect this project (one step; undone if anything differs)
-  unshare        take the list back to this computer only
+  unshare        this computer goes on with a list of its own; --remove-from-server takes it off the server for everyone
   sync [--all]   send what waits and fetch what is new
   host <n>       (on the server) take in a project from standard input
 """
@@ -84,6 +84,10 @@ class Unreachable(Exception):
 
 class Refusing(Unreachable):
     """The server is there and answered this very request with an error."""
+
+
+class NotHere(Unreachable):
+    """The server is there and does not have this project any more. Trying again will not help."""
 
 
 class Moved(Exception):
@@ -191,6 +195,8 @@ def post(l: dict, body: dict, timeout: float) -> dict:
     except urllib.error.HTTPError as e:
         if e.code in (401, 403, 429):
             raise Unreachable("the key was refused" if e.code != 429 else "the task server asks to wait") from None
+        if e.code == 404 and b'"project"' in e.read(200):
+            raise NotHere("this project's list is no longer on the task server") from None
         raise Refusing(f"the task server answered {e.code}") from None
     except (OSError, ValueError, http.client.HTTPException) as e:  # the last one: cut off in the middle of the answer
         raise Unreachable(f"no answer from the task server ({type(e).__name__})") from None
@@ -289,6 +295,7 @@ def send(root: Path, l: dict, ops: list[dict], timeout: float, always: bool) -> 
         raise Unreachable(s.get("why") or "no answer from the task server")
     end, answers = time.monotonic() + timeout, []
     try:
+        again(root, l, s, end, always)
         for _ in range(3):  # a line changed by hand in MASTER_PLAN.md shows up while the new state is written, and goes right after
             line = waiting(root)
             todo, one = line + ops, False
@@ -337,19 +344,19 @@ def send(root: Path, l: dict, ops: list[dict], timeout: float, always: bool) -> 
                     take(root, base64.b64decode(got["db"]), got)
                 except (ValueError, OSError, EOFError, zlib.error, KeyError, TypeError) as e:
                     raise Unreachable(f"the answer of the task server was damaged on the way ({type(e).__name__})") from None
-            s = set_state(root, n=got["n"], quiet_until=0, why="")
+            s = set_state(root, n=got["n"], quiet_until=0, why="", gone=False)
             with plan_db.open_db(root) as conn:
                 if not conn.execute("select 1 from outbox").fetchone():
                     break
         return answers
     except Unreachable as e:
-        set_state(root, quiet_until=time.time() + QUIET, why=str(e))
+        set_state(root, quiet_until=time.time() + QUIET, why=str(e), **({"gone": True} if isinstance(e, NotHere) else {}))
         raise
 
 
 def not_stored(conn, root: Path, ids: list, tries: int = TRIES) -> bool:
-    """A message the server could not store stays in line. After many tries it steps aside, so that it does not hold everything behind it;
-    the file it is kept in is named to every conversation (`overview`). True when none is left in line."""
+    """A message the server could not store stays in line. After many tries it steps aside, so that it does not hold everything behind it:
+    it is kept in a file, stays in the list here, is sent again by itself (`again`), and the owner hears of it (`trouble`). True when none is left in line."""
     left = False
     for i in ids:
         op = json.loads(conn.execute("select op from outbox where op_id = ?", (i,)).fetchone()[0])
@@ -360,11 +367,59 @@ def not_stored(conn, root: Path, ids: list, tries: int = TRIES) -> bool:
             continue
         f = backup.home() / "not-stored" / f"{backup.folder(root).name}-{i}.json"
         f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(json.dumps(op, ensure_ascii=False), encoding="utf-8")
+        op["rows"] = [dict(r) for r in conn.execute("select q.* from op_made m join requests q on q.id = m.id where m.op_id = ?", (i,))]
+        f.write_text(json.dumps({**op, "since": op.get("since") or op.get("at"), "next": time.time() + 60}, ensure_ascii=False), encoding="utf-8")
         gone = [r[0] for r in conn.execute("select q.text_hash from op_made m join requests q on q.id = m.id where m.op_id = ?", (i,))]
         set_state(root, let_go=[*(state(root).get("let_go") or []), *gone][-200:])  # `take` does not send it once more
         conn.execute("delete from outbox where op_id = ?", (i,))
     return not left
+
+
+def aside(root: Path) -> list:
+    """[(file, operation)] of the messages the server could not store, oldest first."""
+    out = []
+    for f in sorted((backup.home() / "not-stored").glob(f"{backup.folder(root).name}-*.json"), key=lambda f: f.stat().st_mtime):
+        try:
+            op = json.loads(f.read_text(encoding="utf-8"))
+            out.append((f, op)) if isinstance(op, dict) and op.get("id") else None
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def again(root: Path, l: dict, s: dict, end: float, always: bool) -> None:
+    """Send what stepped aside once more: each after a longer wait, up to six hours, and all of it with `sync`. What the server takes comes back with its list."""
+    import rules
+    for f, op in aside(root):
+        if not always and (op.get("next", 0) > time.time() or time.monotonic() > end - 3):
+            continue
+        ask = {"project": l["project"], "replica": l["replica"], "now": rules.now_iso(), "more": True}
+        send_it = {k: v for k, v in op.items() if k not in ("rows", "since", "next", "tries")}
+        try:
+            took = sound(post(l, {**ask, "ops": [send_it]}, 40 if always else max(2.0, end - time.monotonic())), [send_it])["results"]
+        except (Refusing, ValueError):
+            took = []
+        if took and not took[0]["code"]:
+            f.unlink(missing_ok=True)
+            continue
+        op["tries"] = op.get("tries", 0) + 1
+        op["next"] = time.time() + min(6 * 3600, 60 * 2 ** max(0, op["tries"] - REFUSED))
+        f.write_text(json.dumps(op, ensure_ascii=False), encoding="utf-8")
+
+
+def trouble(root: Path) -> str:
+    """What does not reach the server of this project and will not by simply waiting; for the owner. Empty when all is well."""
+    if not link(root):
+        return ""
+    if state(root).get("gone"):
+        return ("the list of this project is no longer on the task server: it was taken off there. What is written stays only on this computer. "
+                "`unshare` makes the copy here a list of its own again, or `share` after that puts it back on the server")
+    held = aside(root)
+    if not held:
+        return ""
+    texts = [str(r.get("text") or "") for _, op in held for r in op.get("rows") or []]
+    return (f"{len(held)} message(s) could not be stored on the task server since {str(held[0][1].get('since') or '')[:16].replace('T', ' ')} UTC. Nothing is lost: they are in the list on this computer "
+            f"and are sent again by themselves" + (": " + "; ".join(f"\"{' '.join(t.split())[:120]}\"" for t in texts[:3]) if texts else ""))
 
 
 def take(root: Path, packed: bytes, got: dict) -> None:
@@ -381,12 +436,16 @@ def take(root: Path, packed: bytes, got: dict) -> None:
             if conn.execute("select 1 from outbox").fetchone():
                 return
             back = went_back(conn, new, root)
+            held = [r for _, op in aside(root) for r in op.get("rows") or []]
             if back:
                 kept = root / ".watchpost" / f"db.before-older-{time.strftime('%Y%m%dT%H%M%S')}.sqlite"
                 backup.copy(conn, kept)
             new.backup(conn)
             base = conn.execute("select coalesce(max(id), 0) from plan_events").fetchone()[0]
-            set_state(root, rev=got["rev"], base=base)
+            set_state(root, rev=got["rev"], base=base, first=0)
+            for r in held:  # the server does not have it yet; here it stays in sight
+                with conn:
+                    conn.execute(f"insert or ignore into requests ({', '.join(r)}) values ({', '.join('?' * len(r))})", tuple(r.values()))
         with plan_db.open_db(root) as conn:
             if back:
                 send_again(conn, root, back, kept)
@@ -395,14 +454,14 @@ def take(root: Path, packed: bytes, got: dict) -> None:
 
 def went_back(conn, new, root: Path) -> dict:
     """What is known here and is not in the server's list any more: that list was put back from an older copy. Empty when nothing is."""
-    let_go = set(state(root).get("let_go") or [])
+    let_go, first = set(state(root).get("let_go") or []), state(root).get("first") or 0  # joined just now: the messages up to this row were of another list
     have = {x for r in new.execute("select text_hash, text from requests") for x in r}
-    said = [dict(r) for r in conn.execute("select q.*, (select key from from_chat c where c.request_id = q.id limit 1) as chat_key from requests q order by rowid")
-            if r["text_hash"] not in have and r["text"] not in have and r["text_hash"] not in let_go and r["source"] in ("typed", "reported", "hand-edit")]
+    said = [dict(r) for r in conn.execute("select q.*, q.rowid as n, (select key from from_chat c where c.request_id = q.id limit 1) as chat_key from requests q order by rowid")
+            if r["text_hash"] not in have and r["text"] not in have and r["text_hash"] not in let_go and r["source"] in ("typed", "reported", "hand-edit") and r["n"] > first]
     base = state(root).get("base", 0)
     there = {tuple(r) for r in new.execute("select id, task_id, action, at from plan_events where id <= ?", (base,))}
     did = [dict(r) for r in conn.execute("select id, task_id, action, old_status, new_status, agent, reason, at from plan_events where id <= ? order by id", (base,))
-           if (r["id"], r["task_id"], r["action"], r["at"]) not in there]
+           if not first and (r["id"], r["task_id"], r["action"], r["at"]) not in there]
     return {"said": said, "did": did, "titles": dict(tuple(r) for r in conn.execute("select id, title from tasks"))} if said or did else {}
 
 
@@ -565,6 +624,20 @@ def command(argv: list, root: Path, l: dict, me: str) -> int:
         return 4
 
 
+def with_trouble(root: Path, event: str, out: str) -> str:
+    """The server's answer to a hook, with what only this computer knows. In a conversation that goes on, at most every six hours."""
+    note = trouble(root) if event in ("SessionStart", "UserPromptSubmit") else ""
+    if not note or event != "SessionStart" and state(root).get("told", 0) > time.time() - 6 * 3600:
+        return out
+    set_state(root, told=time.time())
+    try:
+        x = json.loads(out) if out.strip() else {"hookSpecificOutput": {"hookEventName": event, "additionalContext": ""}}
+        x["hookSpecificOutput"]["additionalContext"] = f"Tell the owner in one line: {note}.\n\n{x['hookSpecificOutput']['additionalContext']}".strip()
+    except (ValueError, KeyError, TypeError):
+        return out
+    return json.dumps(x, ensure_ascii=False) + "\n"
+
+
 def hook(p: dict, root: Path, l: dict, tool: str, first: bool, run) -> None:
     """One hook event for a shared project: answered by the server, or from the copy here (`run`), and then a message waits in line."""
     import hook as h
@@ -584,10 +657,12 @@ def hook(p: dict, root: Path, l: dict, tool: str, first: bool, run) -> None:
         try:
             r = exchange(root, l, [op], timeout=8)[0]
             if r["code"] == 0:
-                sys.stdout.write(r["out"])
+                sys.stdout.write(with_trouble(root, event, r["out"]))
             else:
                 raise Unreachable("the task server could not store the message")
-        except Unreachable:
+        except Unreachable as e:
+            if isinstance(e, NotHere) or state(root).get("gone"):
+                os.environ["MASTER_PLAN_GONE"] = "1"
             if event == "UserPromptSubmit":
                 with locally(root, op):
                     run()
@@ -1021,7 +1096,7 @@ def cmd_share(args, root: Path) -> int:
                     c["server"] = {"url": url, "admin": admin, "computer": computer, "key": key}
                     c.setdefault("shared", {})[str(root)] = {"url": url, "key": key, "project": args.name, "replica": f"{computer}-{secrets.token_hex(4)}"}
                     (c.get("moving") or {}).pop(str(root), None)
-                set_state(root, rev="", base=0, quiet_until=0, seq=0)
+                set_state(root, rev="", base=0, quiet_until=0, seq=0, gone=False)
             exchange(root, link(root), [], always=True)
             with plan_db.open_db(root) as conn:
                 if not whole <= rows(conn):  # a message may have come in meanwhile; nothing that was here may be missing
@@ -1066,7 +1141,13 @@ def cmd_join(args, root: Path) -> int:
     mine, project = backup.first_commit(root), root
     if got["first_commit"] and mine and got["first_commit"] != mine:
         raise Refused(f"refused: {args.name} on the server is another project than the one in this folder (their first commits differ). Nothing was changed here.")
+    before, first = None, 0
     if not was_on:
+        if (old := root / ".watchpost" / "db.sqlite").exists():  # a list that was turned off here: it is kept, and nothing of it goes to the server
+            before = old.with_name(f"db.before-join-{time.strftime('%Y%m%dT%H%M%S')}.sqlite")
+            with closing(sqlite3.connect(f"{old.as_uri()}?mode=ro", uri=True, timeout=15)) as c:
+                backup.copy(c, before)
+                first = (c.execute("select max(rowid) from requests").fetchone()[0] or 1) if c.execute("select 1 from sqlite_master where name = 'requests'").fetchone() else 1
         if got["messages_only"]:
             root = master_plan.start_messages(root)
         else:
@@ -1080,7 +1161,7 @@ def cmd_join(args, root: Path) -> int:
         key = got.get("key") or (c.get("server") or {}).get("key")
         c["server"] = {"url": url, "admin": admin, "computer": computer, "key": key}
         c.setdefault("shared", {})[str(root)] = {"url": url, "key": key, "project": args.name, "replica": f"{computer}-{secrets.token_hex(4)}"}
-    set_state(root, rev="", base=0, quiet_until=0, seq=0)
+    set_state(root, rev="", base=0, quiet_until=0, seq=0, gone=False, **({} if again else {"first": first}))
     try:
         exchange(root, link(root), [], always=True)
     except BaseException as e:
@@ -1088,7 +1169,8 @@ def cmd_join(args, root: Path) -> int:
         raise Refused(f"{e} This computer did not join; run it again when the server answers.") from None if isinstance(e, Unreachable) else e
     with plan_db.open_db(root) as conn:
         n = [conn.execute(f"select count(*) from {t}").fetchone()[0] for t in ("tasks", "requests")]
-    print(json.dumps({"ok": True, "project": args.name, "folder": str(project), "tasks": n[0], "messages": n[1]}, ensure_ascii=False))
+    print(json.dumps({"ok": True, "project": args.name, "folder": str(project), "tasks": n[0], "messages": n[1],
+                      **({"list_from_before": str(before), "note": "this folder had a list of its own from before. It is kept in that file and was not joined; tell the owner"} if before else {})}, ensure_ascii=False))
     return 0
 
 
@@ -1105,8 +1187,23 @@ def cut(root: Path) -> None:
         conn.execute("drop table if exists outbox")
 
 
+def leave(root: Path) -> dict:
+    """This computer goes on alone, with everything that was in the list. The list on the server stays for the others."""
+    l = link(root)
+    with one_at_a_time(root, 60):
+        try:
+            exchange(root, l, [], always=True)
+            note = f"the list stays on the server for the other computers and the cloud conversations; what is written here from now on does not go there. `join --name {l['project']}` connects again"
+        except NotHere:
+            note = "it was not on the server any more; the copy here is a list of its own now"
+        cut(root)
+    return {"note": note}
+
+
 def cmd_unshare(args, root: Path) -> int:
+    import master_plan
     import plan_db
+    import rules
     from rules import Refused
     l = link(root)
     os.environ.pop("MASTER_PLAN_LOCAL", None)
@@ -1118,25 +1215,36 @@ def cmd_unshare(args, root: Path) -> int:
             print(json.dumps({"ok": True, "note": "this copy was not connected any more; it is a list of its own now"}))
             return 0
         raise Refused("refused: this project's list is only here")
-    import master_plan
+    note, others = "", 0
+    if args.remove_from_server:
+        with plan_db.open_db(root) as conn:
+            others = conn.execute("select count(*) from replicas where name != ?", (l["replica"],)).fetchone()[0]
+            if not str(args.by or "").startswith("person:"):
+                r = rules.owner_words(conn, args.request, None, "taking the list off the server")
+                rules.exact_words(r, args.words, args.because, "ask to take the list off the server", lambda x: "" if rules.has(x, {"server", "השרת", "שרת", "מהשרת"}) and rules.has(x, rules.GIVE_UP | rules.SWITCH["off"]) else "it does not say so",
+                                  f"{others} other computer(s) were connected to it; for them it will be gone." if others else "")
     try:
-        with one_at_a_time(root, 60):
-            admin = (master_plan.config().get("server") or {}).get("admin") or "false"
-            try:
-                exchange(root, l, [], always=True)
-                set_state(root, leaving=True)  # everything is here; from now on the server may let go of it
-                ask_admin(admin, ["host", l["project"], "--remove"])
-            except Unreachable:
-                # Cut off the last time after the server let go of it: only then is what is here the newest.
-                if not state(root).get("leaving") or ask_admin(admin, ["host", l["project"], "--is-here"])["here"]:
-                    raise
-            cut(root)
-            set_state(root, leaving=False)
+        if not args.remove_from_server:
+            note = leave(root)["note"]
+        else:
+            with one_at_a_time(root, 60):
+                admin = (master_plan.config().get("server") or {}).get("admin") or "false"
+                try:
+                    exchange(root, l, [], always=True)
+                    set_state(root, leaving=True)  # everything is here; from now on the server may let go of it
+                    ask_admin(admin, ["host", l["project"], "--remove"])
+                except Unreachable:
+                    # Cut off the last time after the server let go of it: only then is what is here the newest.
+                    if not state(root).get("leaving") or ask_admin(admin, ["host", l["project"], "--is-here"])["here"]:
+                        raise
+                cut(root)
+                set_state(root, leaving=False)
+            note = "the list was taken off the server; it is kept aside there" + (f". {others} other computer(s) were connected and are told now" if others else "")
     except Unreachable as e:
         raise Refused(f"refused: {e}. The newest state is on the server, so this waits for the connection.") from None
     with plan_db.open_db(root) as conn:
         n = conn.execute("select count(*) from tasks").fetchone()[0]
-    print(json.dumps({"ok": True, "tasks": n}))
+    print(json.dumps({"ok": True, "tasks": n, "note": note}, ensure_ascii=False))
     return 0
 
 
@@ -1190,7 +1298,12 @@ def add_commands(sub) -> None:
     p.add_argument("--by", default="")
     p.set_defaults(fn=cmd_join)
 
-    p = sub.add_parser("unshare", help="Bring the list back to this computer only")
+    p = sub.add_parser("unshare", help="This computer leaves the list on the server and goes on with its own copy; the others are not touched")
+    p.add_argument("--remove-from-server", action="store_true", help="take the list off the server too, for everyone (the owner's own words)")
+    p.add_argument("--request", help="the owner's message that asks to take it off the server")
+    p.add_argument("--words", metavar="\"…\"", help="the owner's own sentence that says so, copied whole from that message")
+    p.add_argument("--because", help="when it was refused and is right: how the words say so")
+    p.add_argument("--by", default="")
     p.set_defaults(fn=cmd_unshare)
 
     p = sub.add_parser("sync", help="Send what waits here and fetch what is new")

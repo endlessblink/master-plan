@@ -22,12 +22,13 @@ session start message gives the whole command that works here). Below, `master-p
    `master-plan done T-012 --checked "what you ran or looked at" --result "what came out" --commit <sha> --not-visible "why the owner cannot see it"`
    - No code changed: `--no-code "why"` instead of `--commit`.
    - The owner can see the change: `--try "what to try"` instead of `--not-visible`. It then waits; tell the owner what to try.
-3. The owner wrote that it works: `master-plan approve T-012 --request R-020` (the number of that message). If it does not work:
+3. The owner wrote that it works: `master-plan approve T-012 --request R-020 --words "..."` (the number of that message, and the owner's whole sentence that says so). If it does not work:
    `master-plan status T-012 open --why "what the owner saw"`.
-   A message that says anything beside a plain yes to this task is refused. Copy the owner's exact words that approve it, `--words "..."`;
-   the rest of the message stays open and is settled by itself. In doubt, ask. The same goes for `drop`, `rule` and `off`.
+   Only a message that is nothing but "it works" needs no `--words`. The program refuses half a sentence, and asks for `--because` when the sentence
+   does not plainly say it. The rest of the message stays open. Never stretch the owner's words: in doubt leave it open and ask. The same goes for
+   `drop`, `rule` and `off`.
 4. A task with an open part, or one that waits for another task, does not close. Finish the part; do not drop it to get past this.
-5. Something the owner asked for is dropped only by the owner's own message: `master-plan drop T-012 --why "..." --request R-021`.
+5. Something the owner asked for is dropped only by the owner's own message: `master-plan drop T-012 --why "..." --request R-021 --words "..."`.
 6. Commit, push and merge only as the project's own rules allow.
 
 ---

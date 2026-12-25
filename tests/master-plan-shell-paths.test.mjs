@@ -24,7 +24,7 @@ test('literal dollars remain literal while unknown expansions have no filesystem
 
 test('unknown substitutions stay explicitly unresolved and never execute', () => {
   for (const input of ['L=$(printf /outside); touch "$L/x"', 'touch "${L:-/outside}/x"', 'touch "`printf /outside`/x"']) {
-    const [command] = shell.shellCommands(input, 0, {});
+    const command = shell.shellCommands(input, 0, {}).find(w => w[0] === 'touch'); // the commands inside a substitution are listed too
     assert.equal(typeof shell.writeTargetPaths, 'function');
     const targets = shell.writeTargetPaths(command, '/own');
     assert.equal(targets[0].path, null, input); assert.match(targets[0].reason, /unresolved|unsupported/i);
@@ -32,11 +32,12 @@ test('unknown substitutions stay explicitly unresolved and never execute', () =>
 });
 
 test('nested shell wrappers only inherit exported or command environment assignments', () => {
-  const [envCommand] = shell.shellCommands("env L=/outside bash -c 'touch \"$L/file\"'", 0, {});
+  const commands = text => shell.shellCommands(text, 0, {}).filter(w => !w.scope); // without the marks of where a subshell begins and ends
+  const [envCommand] = commands("env L=/outside bash -c 'touch \"$L/file\"'");
   assert.equal(envCommand[1], '/outside/file');
-  const [localCommand] = shell.shellCommands("L=/outside; bash -c 'touch \"$L/file\"'", 0, {});
+  const [localCommand] = commands("L=/outside; bash -c 'touch \"$L/file\"'");
   assert.equal(shell.resolveShellPath(localCommand, 1, '/own').path, null);
-  const [exportCommand] = shell.shellCommands("export L=/outside; lean-ctx -c 'touch \"$L/file\"'", 0, {});
+  const [exportCommand] = commands("export L=/outside; lean-ctx -c 'touch \"$L/file\"'");
   assert.equal(exportCommand[1], '/outside/file');
 });
 

@@ -179,7 +179,11 @@ def hook(p: dict, tool: str) -> None:
         print(f"master-plan: the message could not be written down first ({e})", file=sys.stderr)
         had, kept = had + add, False
     rows = [r for r in had if r["delivery"] != body["delivery"] and not busy(r)]
-    done, now = set(), []
+    later = [*rows, *([body] if owner else [])]
+    # Edited while the line was down: only the last wording goes. Sent one after the other, the older one would look like a change back.
+    old = {r["delivery"] for n, r in enumerate(rows) if len(r.get("ids") or []) == 1 and any(x.get("ids") == r["ids"] for x in later[n + 1:])}
+    rows = [r for r in rows if r["delivery"] not in old]
+    done, now = set(old), []
     out, failed, held, sent_one = "", "", [], False
 
     def send(row: dict) -> None:

@@ -12,6 +12,8 @@ from: `setup --channel chan_... --root <project>`. With MASTER_PLAN_URL set, all
 A failure never blocks the owner. A message that could not be stored goes to a spool file and is stored next time.
 MASTER_PLAN=off switches the hook off.
 """
+from __future__ import annotations
+
 import html
 import json
 import os
@@ -56,6 +58,12 @@ def owner_inside(text: str) -> list:
         out.append((m[1], m[2], text[at:ends[m[1]]]))
         at = ends[m[1]]
     return out
+
+
+def only_quotes(p: dict) -> bool:
+    """Another agent passes the owner's messages on: an older wording of one that was edited since is not a change back."""
+    tags = [t for t, _, _ in owner_inside(str(p.get("prompt") or p.get("user_prompt") or ""))]
+    return bool(tags) and set(tags) == {"cited"}
 
 
 def agent_of(p: dict) -> str:
@@ -363,7 +371,7 @@ def renew(conn, me: str) -> None:
 
 def context(event: str, text: str) -> None:
     TOLD["said"] = True
-    if os.environ.get("MASTER_PLAN_OFFLINE"):
+    if os.environ.get("MASTER_PLAN_OFFLINE") and not os.environ.get("MASTER_PLAN_GONE"):
         text += ("\n\nThe task server cannot be reached now. Work on as usual: this computer has the whole list, and what you do here goes to the server by itself. "
                  "Nothing to write to the owner about it. Taking a task is certain only when the connection is back.")
     print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}, ensure_ascii=False))
@@ -415,14 +423,14 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opene
                      "(repeat; write the task there first), --answered \"…\" or --nothing \"why\"." if own else
                 f"Stored as {ids}. Before you finish, settle it: {t} settle {new[0]['id']} --by {me} with one --task \"title :: how we know it is done\" "
                 "for each separate thing asked, or --link T-…, --answered \"…\", --nothing \"why\"."
-                + (f" Waiting for the owner's yes: {', '.join(waits)}. If this message says it works: approve T-… --request {new[0]['id']}." if waits else ""))
+                + (f" Waiting for the owner's yes: {', '.join(waits)}. If this message says it works: approve T-… --request {new[0]['id']} --words \"their sentence that says so, copied whole\"." if waits else ""))
     for r in also:
         said = rules.became(conn, r)
         lines.append(f"{r['id']} also reached another conversation" + (f", which wrote: {plan_db.one_line(said, 300)}" if said else "") + ". Say here too what became of it: "
                      f"{t} settle {r['id']} --by {me} with --task for what is asked and not covered yet, --link T-…, --answered \"…\" or --nothing \"why\".")
     if not new and typed and waits and rules.on(conn, "approval"):
         last = conn.execute("select id from requests where session = ? order by rowid desc limit 1", (me,)).fetchone()
-        lines.append(f"Waiting for the owner's yes: {', '.join(waits)}. If this message says it works: {t} approve T-… --by {me} --request {last[0] if last else 'R-…'}.")
+        lines.append(f"Waiting for the owner's yes: {', '.join(waits)}. If this message says it works: {t} approve T-… --by {me} --request {last[0] if last else 'R-…'} --words \"their sentence that says so, copied whole\".")
     import shared
     if not first and (cut_off := shared.loose(conn)):
         lines.append(cut_off)
@@ -514,9 +522,14 @@ def on_stop(conn, me: str, t: str) -> None:
         print(json.dumps({"systemMessage": f"Master Plan: still open, goes to the next conversation that is active: {what}"}, ensure_ascii=False))
         return
     n = len(mine) + len(held) + len(clashes) + len(links)  # the program shows this text to the owner too, so it starts with a line for them
-    lines = [f"Master Plan: {n} thing{'s' * (n != 1)} of this conversation {'are' if n != 1 else 'is'} not settled yet, so the agent goes on for a moment."] if n else ["Master Plan: one more look, then done."]
+    hebrew = re.search("[\u05d0-\u05ea]", " ".join(str(r[0]) for r in conn.execute("select text from requests where source = 'typed' order by rowid desc limit 5")))
+    if hebrew:
+        lines = [f"מאסטר פלן: {'נשאר דבר אחד' if n == 1 else f'נשארו {n} דברים'} לסגור בשיחה הזאת, אז הסוכן ממשיך לרגע. אין לך מה לעשות. ההמשך כאן מיועד לסוכן." if n else "מאסטר פלן: עוד מבט אחד וסיימנו. אין לך מה לעשות. ההמשך כאן מיועד לסוכן."]
+    else:
+        lines = [(f"Master Plan: {n} thing{'s' * (n != 1)} of this conversation {'are' if n != 1 else 'is'} not settled yet, so the agent goes on for a moment." if n else "Master Plan: one more look, then done.")
+                 + " Nothing for you to do; the rest is for the agent."]
     if mine:
-        lines.append("Messages of the owner that are not settled:")
+        lines.append("Not settled:")
         lines += [f"- {r['id']}: {plan_db.one_line(r['text'], 300)}" + (f" (another conversation wrote: {plan_db.one_line(said, 200)})" if (said := rules.became(conn, r)) else "")
                   for r in mine[:8]]
         lines.append(f"For each: {t} settle R-… --by {me} with " + ("--link <the id of its task in this project's own list>" if rules.meta(conn, "messages_only") == "on" else
@@ -540,7 +553,7 @@ def on_stop(conn, me: str, t: str) -> None:
         lines += [f"- {o[0]}: {plan_db.one_line(o[1], 120)}" for o in twice[:12]]
         lines.append(f"For each pair that is the same work, keep the one that is worked on: {t} drop T-(the other) --by {me} --duplicate-of T-(the one kept) --why \"the same work\". "
                      "The owner's message moves with it. If they are different, leave them. This is asked once.")
-    lines.append("Then finish. Do not repeat your answer to the owner.")
+    lines.append("Then finish, without repeating your answer.")
     print(json.dumps({"decision": "block", "reason": "\n".join(lines)}, ensure_ascii=False))
 
 
@@ -583,6 +596,14 @@ def handle(p: dict) -> None:
     # An operation from another computer already says which project it is (shared.py).
     routed, first = (Path(os.environ["MASTER_PLAN_ROOT"]), bool(p.get("first"))) if os.environ.get("MASTER_PLAN_ROOT") else route(p, me)
     root = routed or here
+    if routed and not routed.is_dir() and backup.home() not in routed.parents:  # moved, or on a disk that is not connected: never made anew from the copy
+        TOLD["on"] = True
+        typed = [m for m in messages(p) if m[1] == "typed"] if event == "UserPromptSubmit" else []
+        spool(routed, me, typed)
+        if typed or event == "SessionStart":
+            context(event, f"Master Plan: this project's folder ({routed}) is not on the computer now: it was moved, or its disk is not connected. "
+                           "What the owner writes is kept aside there and joins the list by itself when the folder is back. Tell the owner in one line. If the project has a new folder: an agent in it runs `doctor`, which says how to connect it.")
+        return
     if not routed:
         master_plan.find_moved(root)
     t = master_plan.tool(root if root != here else None)
@@ -709,7 +730,7 @@ def on_event(p: dict, event: str, me: str, root: Path, t: str, first: bool) -> N
         if event == "SessionStart" and rules.on(conn, "session_start"):
             context(event, start_text(conn, t, me))
         elif event == "UserPromptSubmit" and rules.on(conn, "capture"):
-            on_prompt(conn, root, me, found, t, first and rules.on(conn, "session_start"), opened, bool(me) and not is_automated_run(p), bool(p.get("quoted")))
+            on_prompt(conn, root, me, found, t, first and rules.on(conn, "session_start"), opened, bool(me) and not is_automated_run(p), bool(p.get("quoted")) or only_quotes(p))
         elif event == "Stop" and rules.on(conn, "stop_gate") and not is_automated_run(p):
             on_stop(conn, me, t)
 

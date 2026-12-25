@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """master-plan: the command agents and people run. Python standard library only (3.9 or newer)."""
+from __future__ import annotations
+
 import os
 import re
 import sys
@@ -12,7 +14,9 @@ for stream in (sys.stdout, sys.stderr):  # Hebrew on a Windows console
         stream.reconfigure(encoding="utf-8", errors="replace")
 
 NAMED = {"add", "task", "edit", "settle", "approve", "claim", "next", "touch", "release", "handoff", "status", "done", "start", "today",
-         "restore", "rule", "off", "join", "import", "drop", "report", "compare", "conflict", "share", "link"}
+         "restore", "rule", "off", "join", "import", "drop", "report", "compare", "conflict", "share", "unshare", "link"}
+
+NEEDS_IT = {"today", "requests", "task", "edit", "settle", "approve", "report", "link", "sweep", "compare", "rule", "backup"}
 
 
 def me() -> str:
@@ -38,7 +42,22 @@ def main() -> int:
         except OSError as e:
             print(f"refused: {e}", file=sys.stderr)
             return 2
-        return max(run([*argv[:at], *x]) for x in parts)
+        if len(parts) == 1:
+            return run([*argv[:at], *parts[0]])
+        import contextlib
+        import io
+        import json
+        said, codes = [], []
+        for x in parts:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                codes.append(run([*argv[:at], *x]))
+            try:
+                said.append(json.loads(out.getvalue()))
+            except ValueError:  # refused; the reason was said already
+                sys.stdout.write(out.getvalue())
+                return max(codes) or 2
+        return master_plan.say(master_plan.one_answer(said)) or max(codes)
     return run(argv)
 
 
@@ -84,6 +103,10 @@ def run(argv: list) -> int:
             if root != project:
                 argv = ["--cwd", str(root), *argv[at:]]
                 at = 2
+        if argv[at:at + 1] and argv[at] in NEEDS_IT and not master_plan.is_on(project) and "-h" not in argv and "--help" not in argv:  # nothing is created, and no old list looks alive
+            off = str(project) in (master_plan.config().get("off") or [])
+            print("refused: " + ("the owner turned master-plan off for this project" if off else "this project is not on master-plan yet") + " (`start` turns it on)", file=sys.stderr)
+            return 2
         if argv[at:at + 1] == ["settle"]:
             seen = master_plan.seen_tasks(argv[at:], project)
             if seen:
@@ -95,7 +118,7 @@ def run(argv: list) -> int:
             return 2
         far = shared.link(root)
         if far:
-            return shared.command(argv[at:], root, far, me())
+            return shared.command(argv[at:], root, far, me() or terminal_user())
         os.environ["MASTER_PLAN_LOCAL"] = "1"
     given = any(a == "--by" or a.startswith("--by=") for a in argv)
     who = me() or terminal_user()
