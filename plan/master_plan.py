@@ -46,7 +46,7 @@ def config() -> dict:
 
 # ---------- messages only: the project keeps its tasks where they are ----------
 
-MESSAGE_COMMANDS = {"settle", "requests", "today", "report", "compare", "conflict"}
+MESSAGE_COMMANDS = {"settle", "requests", "today", "report", "compare", "conflict", "link"}
 OWN_LIST = ("MASTER_PLAN.md", "docs/MASTER_PLAN.md")
 
 
@@ -112,7 +112,7 @@ def start_messages(root: Path) -> Path:
                 rules.set_meta(conn, k, v)
             conn.execute("insert or ignore into plan_meta (key, value) values ('rules_since', ?)", (rules.now_iso(),))
             for k in rules.RULES:
-                rules.set_meta(conn, f"rule.{k}", "on" if k in ("capture", "settle_fits", "stop_gate", "session_start", "backup") else "off")
+                rules.set_meta(conn, f"rule.{k}", "on" if k in ("capture", "settle_fits", "second_look", "stop_gate", "session_start", "backup") else "off")
         plan_db.render_markdown(conn, place)
     c = config()
     c.setdefault("messages", {})[str(root)] = str(place)
@@ -493,6 +493,10 @@ def compare_batches(argv: list, project: Path) -> list:
         else:
             files.append(argv[i])
             i += 1
+    import codex_cloud
+    cloud, silent = codex_cloud.look(project)
+    if silent is not None:
+        rest += ["--silent", json.dumps(silent, ensure_ascii=False)]
     if files:
         rows = [[k, *v] for k, v in owners_messages([Path(f).read_text(encoding="utf-8", errors="replace") for f in files]).items()]
         rest += ["--from-chat"]
@@ -504,7 +508,7 @@ def compare_batches(argv: list, project: Path) -> list:
                 since = rules.meta(c, "rules_since") or ""
         rows = [[k, *v] for k, v in on_this_computer(project, since).items()]
     out, part, size = [], [], 0
-    for r in rows:
+    for r in [*rows, *cloud]:
         n = len(json.dumps(r, ensure_ascii=False))
         if part and size + n > 20_000:
             out.append(part)
@@ -512,6 +516,42 @@ def compare_batches(argv: list, project: Path) -> list:
         part.append(r)
         size += n
     return [["compare", "--messages", json.dumps(x, ensure_ascii=False), *rest] for x in [*out, part]]
+
+
+def cmd_link(args, root: Path) -> int:
+    with plan_db.open_db(root) as conn:
+        need_rules(conn)
+        with conn:
+            out = rules.check_link(conn, args.id, args.task, args.by, args.right, args.why)
+        plan_db.render_markdown(conn, root)
+    return say({"ok": True, **out, **({"next": "nothing carries this message now: settle it with the right task"} if out["state"] == "new" else {})})
+
+
+def cmd_sweep(args, root: Path) -> int:
+    """No agent needed: what was left open too long goes out through the command in the config's `notify`, once a day for each message.
+    Without that command it is only printed."""
+    with plan_db.open_db(root) as conn:
+        need_rules(conn)
+        old = [r for r in rules.left_open(conn) if conn.execute("select ? < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)", (r["at"], f"-{args.hours} hours")).fetchone()[0]
+               and conn.execute("select ? < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day')", (rules.meta(conn, f"told.{r['id']}") or "",)).fetchone()[0]]
+        tell, sent = config().get("notify"), False
+        if old and tell:
+            text = "\n".join(f"{r['id']} ({r['at'][:10]}): {plan_db.one_line(r['text'], 200)}" for r in old)
+            try:
+                sent = subprocess.run(tell, input=text, text=True, encoding="utf-8", capture_output=True, timeout=60).returncode == 0
+            except (OSError, subprocess.SubprocessError, TypeError):
+                sent = False
+        if sent:
+            with conn:
+                for r in old:
+                    rules.set_meta(conn, f"told.{r['id']}", rules.now_iso())
+    say({"ok": sent or not old or not tell, "left_open": [{"id": r["id"], "text": plan_db.one_line(r["text"], 200)} for r in old], "sent": sent})
+    return 0 if sent or not old or not tell else 1
+
+
+def cmd_codex_cloud(args, root: Path) -> int:
+    import codex_cloud
+    return say(codex_cloud.write(root))
 
 
 def cmd_compare(args, root: Path) -> int:
@@ -524,7 +564,7 @@ def cmd_compare(args, root: Path) -> int:
         seen, missing = 0, []
         with conn:
             for mid, at, text in rows:
-                if (mine and not str(mid).startswith(mine)) or (at and at[:19] < since[:19]):
+                if (mine and not str(mid).startswith((*mine, "codex-"))) or (at and at[:19] < since[:19]):
                     continue
                 seen += 1
                 had = conn.execute("select source from requests where text_hash = ?", (hashlib.sha256(str(mid).encode()).hexdigest(),)).fetchone()
@@ -534,6 +574,8 @@ def cmd_compare(args, root: Path) -> int:
                 if r:
                     rules.event(conn, r["id"], "report", None, r["state"], args.by, f"missing until the chat was compared: {mid}")
                     missing.append({"id": r["id"], "at": at, "text": plan_db.one_line(r["text"], 200)})
+            if args.silent is not None:
+                rules.set_meta(conn, "codex_silent", args.silent)
             if args.from_chat and seen:
                 rules.set_meta(conn, "compared_at", rules.now_iso())
         plan_db.render_markdown(conn, root)
@@ -622,6 +664,10 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
     since = rules.meta(conn, "compared_at") or rules.meta(conn, "rules_since") or ""
     if rules.meta(conn, "compare_asked_at") and conn.execute("select ? < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 days')", (since,)).fetchone()[0]:
         out.append(f"The owner's messages were not compared with the project's chat since {since[:10]}, so one that never reached this list would not show here (`compare`).")
+    silent = json.loads(rules.meta(conn, "codex_silent") or "[]")
+    if silent:
+        out.append(f"Codex worked in the cloud without writing down what the owner asked ({len(silent)}). Ask the owner once what it was, and `report` their answer:")
+        out += [f"- {line(x, 160)}" for x in silent[:limit]]
     return out or ["Nothing is open."]
 
 
@@ -812,9 +858,27 @@ def add_commands(sub) -> None:
     by(p)
     p.set_defaults(fn=cmd_report)
 
+    p = sub.add_parser("link", help="A second look at a link another conversation made: does the task do what the message asks?")
+    p.add_argument("id")
+    p.add_argument("task")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--right", action="store_true")
+    g.add_argument("--wrong", action="store_true")
+    p.add_argument("--why", required=True)
+    by(p)
+    p.set_defaults(fn=cmd_link)
+
+    p = sub.add_parser("sweep", help="For a timer: send out what every conversation left open, through the `notify` command in the config")
+    p.add_argument("--hours", type=int, default=6)
+    p.set_defaults(fn=cmd_sweep)
+
+    p = sub.add_parser("codex-cloud", help="Put in this project what makes Codex cloud tasks, which run no hooks, record what was asked")
+    p.set_defaults(fn=cmd_codex_cloud)
+
     p = sub.add_parser("compare", help="Compare what the owner wrote in the project's chat with what is recorded here, and add what is missing")
     p.add_argument("file", nargs="*", help="what the chat tools returned, saved as it is; without a file, the conversations on this computer are read")
     p.add_argument("--messages", help=argparse.SUPPRESS)
+    p.add_argument("--silent", help=argparse.SUPPRESS)
     p.add_argument("--from-chat", action="store_true", help=argparse.SUPPRESS)
     by(p, required=False)
     p.set_defaults(fn=cmd_compare)

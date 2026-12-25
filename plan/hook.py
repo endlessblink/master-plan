@@ -22,7 +22,6 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-MAX_BLOCKS = 2
 AUTOMATED_START = re.compile(
     r"\s*(?:A message from this project.s coordinator session\b[^<]{0,600})?(<(wake|coordinator-relay|relay|project_claude_message|side-sessions-event|ci-monitor-event|task-notification|system-reminder|"
     r"local-command\w*|command-name|command-message|bash-input|bash-stdout|environment_context|user_instructions)\b"
@@ -283,7 +282,7 @@ def start_text(conn, t: str, me: str) -> str:
         "", *master_plan.overview(conn, me)])
 
 
-def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opened: dict | None = None) -> None:
+def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opened: dict | None = None, person: bool = True) -> None:
     lines = [start_text(conn, t, me)] if first else []
     import plan_db
     import rules
@@ -294,7 +293,7 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opene
                      f"in the conversation: {t} report --message {mid} --by {me} --text \"…\". Then settle {opened['id']} like any other. If someone else opened it: settle {opened['id']} --nothing \"who opened it\".")
     with conn:
         for text, source, key in found:
-            if source == "typed" and flood(conn, text, me):
+            if source == "typed" and not str(key or "").startswith("cmsg_") and flood(conn, text, me):  # one message shown in many threads is still the owner's
                 source = "automated"
             r = rules.record_request(conn, text, me, source, key)
             if r and r.get("also"):
@@ -325,8 +324,24 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opene
                   for c in shared.open_conflicts(conn, me)[:3]]
     if any(str(k or "").startswith("cmsg_") for _, _, k in found):
         lines += compare_now(conn, t, me)
+    with conn:
+        left = rules.take_over(conn, me) if person and rules.on(conn, "stop_gate") else []
+        links = rules.hand_out_links(conn, me) if person and rules.on(conn, "second_look") else []
+    if left:
+        lines.append("Another conversation ended and left these messages of the owner open. They are yours now, after what you were asked here:\n"
+                     + "\n".join(f"- {r['id']} ({r['at'][:10]}): {plan_db.one_line(r['text'], 300)}" for r in left)
+                     + "\nSettle each like any other, by a task when there is work in it. If you cannot tell what became of it, make it a task and tell the owner in one line that it was left.")
+    if links:
+        lines.append(f"A second look, asked of you because you did not make these links. Does each task really do what the message asks?\n{link_lines(links)}\n"
+                     f"For each: {t} link R-… T-… --by {me} --right or --wrong, with --why \"…\". Nothing to write to the owner.")
     if lines:
         context("UserPromptSubmit", "\n\n".join(lines))
+
+
+def link_lines(links: list) -> str:
+    import plan_db
+    return "\n".join(f"- {x['request']} \"{plan_db.one_line(x['text'], 260)}\" is tied to {x['task']} \"{plan_db.one_line(x['title'] or '', 140)}\""
+                     + (f" (done when: {plan_db.one_line(x['done_when'], 100)})" if x["done_when"] else "") for x in links)
 
 
 def compare_now(conn, t: str, me: str) -> list:
@@ -379,15 +394,17 @@ def on_stop(conn, me: str, t: str) -> None:
     import shared
     clashes = shared.open_conflicts(conn, me)
     from_me, twice = written_twice(conn, me)
-    if not mine and not held and not clashes and not twice:
+    links = conn.execute("select c.request_id, c.task_id from link_checks c join request_tasks q on q.request_id = c.request_id and q.task_id = c.task_id "
+                         "where c.session = ? and c.verdict = ''", (me,)).fetchall()
+    if not mine and not held and not clashes and not twice and not links:
         return
-    what = ",".join([r["id"] for r in mine] + [h[0] for h in held] + [c["id"] for c in clashes])
+    what = ",".join([r["id"] for r in mine] + [h[0] for h in held] + [c["id"] for c in clashes] + [f"{x[0]}>{x[1]}" for x in links])
     with conn:
         conn.execute("insert into gate_blocks (session, what, times) values (?, ?, 1) on conflict(session, what) do update set times = times + 1", (me, what))
         conn.executemany("insert or ignore into gate_blocks (session, what, times) values (?, ?, 1)", [(me, f"twice:{o[0]}") for o in twice])
     times = conn.execute("select times from gate_blocks where session = ? and what = ?", (me, what)).fetchone()[0]
-    if times > MAX_BLOCKS and not twice:
-        print(json.dumps({"systemMessage": f"Master Plan: still open and kept for the next conversation: {what}"}, ensure_ascii=False))
+    if times > rules.MAX_BLOCKS and not twice:
+        print(json.dumps({"systemMessage": f"Master Plan: still open, goes to the next conversation that is active: {what}"}, ensure_ascii=False))
         return
     lines = ["Not finished yet."]
     if mine:
@@ -396,6 +413,10 @@ def on_stop(conn, me: str, t: str) -> None:
                   for r in mine[:8]]
         lines.append(f"For each: {t} settle R-… --by {me} with " + ("--link <the id of its task in this project's own list>" if rules.meta(conn, "messages_only") == "on" else
                      "--task \"title :: how we know it is done\" (one for each separate thing), --link T-…") + ", --answered \"…\" or --nothing \"why\".")
+        if times == rules.MAX_BLOCKS:
+            lines.append("If one of them cannot be settled now, tell the owner in one line which one stays open; another conversation will be stopped for it.")
+    if links:
+        lines.append(f"Links you were asked to look at: {', '.join(f'{x[0]} to {x[1]}' for x in links[:8])}. For each: {t} link R-… T-… --by {me} --right or --wrong, with --why \"…\".")
     if held:
         lines.append("Tasks you hold with no word on where they stand since the owner's last message:")
         lines += [f"- {h[0]}: {plan_db.one_line(h[1], 120)}" for h in held[:8]]
@@ -495,6 +516,9 @@ def on_event(p: dict, event: str, me: str, root: Path, t: str, first: bool) -> N
                 plan_db.render_markdown(conn, root)
             if me and rules.on(conn, "held_note"):
                 renew(conn, me)
+            if me and rules.rules_on(conn):
+                with conn:
+                    rules.saw(conn, me)
             opening = OPENED.match(str(p.get("prompt") or "")) if event == "UserPromptSubmit" and me and rules.on(conn, "capture") else None
             opened = None
             if opening and not any(m[1] == "typed" for m in found) and opening.group(1) not in [k for _, _, k in earlier] \
@@ -504,7 +528,7 @@ def on_event(p: dict, event: str, me: str, root: Path, t: str, first: bool) -> N
             if event == "SessionStart" and rules.on(conn, "session_start"):
                 context(event, start_text(conn, t, me))
             elif event == "UserPromptSubmit" and rules.on(conn, "capture"):
-                on_prompt(conn, root, me, found, t, first and rules.on(conn, "session_start"), opened)
+                on_prompt(conn, root, me, found, t, first and rules.on(conn, "session_start"), opened, bool(me) and not is_automated_run(p))
             elif event == "Stop" and rules.on(conn, "stop_gate") and not is_automated_run(p):
                 on_stop(conn, me, t)
     except Exception as e:

@@ -150,6 +150,187 @@ class Fits(Case):
         self.assertEqual(self.db("select source from requests order by id desc limit 1"), [("typed",)])
 
 
+class Second(Case):
+    """Nothing rests on one agent's word, and nothing waits for a conversation that may never come."""
+
+    def setUp(self):
+        super().setUp()
+        self.mp("start")
+
+    def later(self, hours):
+        c = sqlite3.connect(self.root / ".watchpost" / "db.sqlite")
+        with c:
+            for t, col in (("session_seen", "at"), ("requests", "at"), ("requests", "closed_at"), ("request_also", "at"), ("link_checks", "at")):
+                c.execute(f"update {t} set {col} = strftime('%Y-%m-%dT%H:%M:%SZ', {col}, '-{hours} hours') where {col} is not null")
+            c.execute("update plan_meta set value = strftime('%Y-%m-%dT%H:%M:%SZ', value, ?) where key = 'links_asked_at' or key like 'told.%'", (f"-{hours} hours",))
+        c.close()
+
+    def test_what_an_agent_left_after_two_stops_goes_to_the_conversation_that_is_active_now(self):
+        self.hook("UserPromptSubmit", me=B, prompt="an older conversation, busy with another thing")
+        self.mp("settle", "R-001", "--by", B, "--answered", "it was explained here")
+        self.hook("UserPromptSubmit", prompt="paint the fence green")
+        self.assertEqual(self.hook("Stop")["decision"], "block")
+        self.hook("UserPromptSubmit", me=B, prompt="and what about the gate")
+        self.assertNotIn("R-002", self.hook("Stop", me=B)["reason"], "its own conversation still works on it")
+        self.assertIn("tell the owner in one line which one stays open", self.hook("Stop")["reason"])
+        self.assertIn("goes to the next conversation", self.hook("Stop")["systemMessage"])
+        self.mp("settle", "R-003", "--by", B, "--answered", "the gate is as it was")
+        self.assertIn("paint the fence green", said(self.hook("UserPromptSubmit", me=B, prompt="<task-notification>a check ended</task-notification>")))
+        self.assertIn("paint the fence green", self.hook("Stop", me=B)["reason"])
+        self.mp("settle", "R-002", "--by", B, "--task", "Paint the fence green :: a photo of the fence")
+        self.assertEqual(self.hook("Stop", me=B), {})
+
+    def test_a_conversation_that_was_cut_off_leaves_its_message_to_the_next_active_one(self):
+        self.hook("UserPromptSubmit", prompt="paint the fence green")
+        self.assertNotIn("paint the fence", said(self.hook("UserPromptSubmit", me=B, prompt="hello there, one question")))
+        self.later(3)
+        self.assertIn("paint the fence green", said(self.hook("UserPromptSubmit", me=B, prompt="and another question")))
+
+    def test_a_script_is_never_given_what_others_left(self):
+        self.hook("UserPromptSubmit", prompt="paint the fence green")
+        self.later(3)
+        self.assertNotIn("paint the fence", said(self.hook("UserPromptSubmit", me=B, prompt="run the nightly job", env={"CLAUDE_CODE_ENTRYPOINT": "sdk-py"})))
+
+    def test_what_stays_open_goes_out_without_any_agent_and_once_a_day(self):
+        out, home = self.tmp / "told.txt", self.tmp / "home"
+        (home / "config.json").write_text(json.dumps({"notify": [sys.executable, "-c", f"import sys; open({str(out)!r}, 'a', encoding='utf-8').write(sys.stdin.read())"]}))
+        self.hook("UserPromptSubmit", prompt="לצבוע את הגדר בירוק")
+        self.assertEqual(self.mp("sweep")["left_open"], [])
+        self.later(7)
+        self.assertTrue(self.mp("sweep")["sent"])
+        self.assertIn("לצבוע את הגדר", out.read_text(encoding="utf-8"))
+        self.assertEqual(self.mp("sweep")["left_open"], [])
+        self.later(25)
+        self.assertTrue(self.mp("sweep")["sent"])
+        (home / "config.json").write_text(json.dumps({"notify": ["no-such-program"]}))
+        self.later(25)
+        self.no("sweep", says='"sent": false')
+        self.assertEqual(len(self.db("select 1 from plan_meta where key like 'told.%'")), 1)
+
+    def wrong_link(self):
+        self.mp("task", "Fence repair after the storm", "--done-when", "the fence stands", "--by", B)
+        self.hook("UserPromptSubmit", prompt="write to the neighbour that the fence is noisy at night")
+        self.mp("settle", "R-001", "--by", A, "--link", "T-001")
+
+    def test_a_wrong_link_that_shares_a_word_is_read_again_by_another_conversation(self):
+        self.wrong_link()
+        self.assertNotIn("second look", said(self.hook("UserPromptSubmit", prompt="what is the time in Tokyo now")))
+        ask = said(self.hook("UserPromptSubmit", me=B, prompt="good morning to all of you here"))
+        self.assertIn("noisy at night", ask)
+        self.assertIn("Fence repair", ask)
+        self.mp("settle", "R-003", "--by", B, "--answered", "it was a greeting, I answered it")
+        self.assertIn("R-001 to T-001", self.hook("Stop", me=B)["reason"])
+        self.no("link", "R-001", "T-001", "--by", A, "--right", "--why", "it is about the fence", says="you tied R-001")
+        self.no("link", "R-001", "T-001", "--by", B, "--wrong", "--why", "no", says="real sentence")
+        self.assertEqual(self.mp("link", "R-001", "T-001", "--by", B, "--wrong", "--why", "it asks for a letter, not for a repair")["state"], "new")
+        self.assertIn("noisy at night", self.plan())
+        self.no("settle", "R-001", "--by", A, "--link", "T-001", says="does not fit: it asks for a letter")
+        self.mp("settle", "R-001", "--by", B, "--task", "Write to the neighbour about the noisy fence :: the letter was sent")
+        self.assertEqual(self.hook("Stop", me=B), {})
+
+    def test_a_right_link_is_confirmed_once_and_not_asked_again(self):
+        self.wrong_link()
+        self.hook("UserPromptSubmit", me=B, prompt="good morning to all of you here")
+        self.mp("link", "R-001", "T-001", "--by", B, "--right", "--why", "the repair makes the fence quiet")
+        self.later(5)
+        self.assertNotIn("second look", said(self.hook("UserPromptSubmit", me="claude:cccc3333", prompt="one more question for you")))
+
+    def test_a_link_nobody_else_read_is_shown_to_the_owner(self):
+        self.wrong_link()
+        self.assertNotIn("Links nobody else has read", self.plan())
+        self.later(26)
+        self.mp("task", "Another thing", "--done-when", "it is seen", "--by", A)
+        self.assertIn("Links nobody else has read yet (1)", self.plan())
+
+    def test_a_task_that_fits_better_is_shown_before_the_link_is_accepted(self):
+        self.mp("task", "Repair the garden fence", "--done-when", "the fence stands", "--by", B)
+        self.mp("task", "Letter to the neighbour about night noise", "--done-when", "the letter was sent", "--by", B)
+        self.hook("UserPromptSubmit", prompt="write the neighbour a letter about the noise of the fence at night")
+        r = self.no("settle", "R-001", "--by", A, "--link", "T-001", says="another task fits this message better")
+        self.assertIn("T-002", r.stdout + r.stderr)
+        self.mp("settle", "R-001", "--by", A, "--link", "T-002")
+
+
+class CodexCloud(test_plan.Elsewhere):
+    """Codex in the cloud runs no hooks; the project's own files make it record what was asked."""
+
+    def setUp(self):
+        super().setUp()
+        fake = self.tmp / "bin"
+        fake.mkdir()
+        for name, text in (("gh", "#!/bin/sh\necho $VISIBILITY\n"), ("gh.cmd", "@echo %VISIBILITY%\n")):
+            (fake / name).write_text(text)
+            (fake / name).chmod(0o755)
+        import os
+        self.env["PATH"] = f"{fake}{os.pathsep}{self.env['PATH']}"
+        self.origin = self.tmp / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(self.origin)], check=True, env=self.env)
+        self.git("remote", "add", "origin", str(self.origin))
+
+    def on(self, visibility):
+        out = self.mp("codex-cloud", env={"VISIBILITY": visibility})
+        self.git("add", "AGENTS.md", ".master-plan")
+        self.commit("codex")
+        self.git("push", "-q", "origin", "HEAD:main")
+        return out
+
+    def commit(self, what, where=None):
+        subprocess.run(["git", "-C", str(where or self.root), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", what], check=True, env=self.env)
+
+    def cloud(self, branch, text=None, **env):
+        """A cloud task: a clone, the agent runs the script or not, and pushes a branch."""
+        vm = self.tmp / branch.replace("/", "-")
+        subprocess.run(["git", "clone", "-q", "-b", "main", str(self.origin), str(vm)], check=True, env=self.env)
+        r = subprocess.run([sys.executable, str(vm / ".master-plan" / "say.py")], input=text, capture_output=True, text=True, encoding="utf-8", cwd=vm, env={**self.env, **env}) if text is not None else None
+        subprocess.run(["git", "-C", str(vm), "add", "-A"], check=True, env=self.env)
+        self.commit("work in the cloud", vm)
+        subprocess.run(["git", "-C", str(vm), "push", "-q", "origin", f"HEAD:refs/heads/{branch}"], check=True, env=self.env)
+        return r
+
+    def test_the_words_travel_in_the_branch_and_are_recorded_once(self):
+        self.assertTrue(self.on("PRIVATE")["words_in_files"])
+        text = "תוסיף כפתור \"ייצוא\" & <שמירה>\nוגם שיעבוד בטלפון"
+        self.assertIn("commit this file", self.cloud("codex/button", text).stdout)
+        self.assertEqual([x["text"] for x in self.mp("compare")["were_missing"]], [" ".join(text.split())])
+        self.assertEqual(self.mp("compare")["were_missing"], [])
+        self.assertEqual(self.db("select text, source, state from requests"), [(text, "reported", "new")])
+
+    def test_a_branch_that_says_nothing_about_who_asked_is_shown(self):
+        self.on("PRIVATE")
+        self.cloud("codex/quiet")
+        self.cloud("codex/tells", "do the export button")
+        self.mp("compare")
+        text = self.mp("today")
+        self.assertIn("codex/quiet", text)
+        self.assertNotIn("codex/tells", text)
+
+    def test_with_the_address_and_a_key_the_words_arrive_at_once_and_approve_nothing(self):
+        self.assertFalse(self.on("PUBLIC")["words_in_files"])
+        r = self.cloud("codex/direct", "do the export button", MASTER_PLAN_URL=self.url, MASTER_PLAN_KEY=self.key)
+        self.assertIn("recorded in the task list", r.stdout)
+        self.assertEqual(self.db("select text, source from requests"), [("do the export button", "reported")])
+        far = {"env": {"MASTER_PLAN_URL": self.url, "MASTER_PLAN_KEY": self.key, "MASTER_PLAN_HOME": str(self.tmp / "x")}, "cwd": self.away}
+        self.no("requests", says="not connected to a project", **far)
+        self.assertNotIn("asked", self.git("ls-tree", "-r", "--name-only", "HEAD"))
+
+    def test_a_repository_that_may_be_public_never_holds_the_words(self):
+        for v in ("PUBLIC", ""):
+            self.on(v)
+            for env in ({}, {"MASTER_PLAN_URL": self.url, "MASTER_PLAN_KEY": "mp_wrong"}):
+                r = self.cloud(f"codex/p{len(v)}{len(env)}", "a private thing", **env)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("NOT RECORDED", r.stderr)
+        self.assertEqual(self.git("log", "--all", "--format=%H", "--", ".master-plan/asked"), "")
+
+    def test_the_instruction_is_replaced_and_what_the_project_wrote_stays(self):
+        (self.root / "AGENTS.md").write_text("# Ours\nkeep this\n", encoding="utf-8")
+        self.on("PRIVATE")
+        self.mp("codex-cloud", env={"VISIBILITY": "PRIVATE"})
+        text = (self.root / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("# Ours\nkeep this\n"))
+        self.assertEqual(text.count("say.py"), 1)
+
+
 class Chat(test_plan.Elsewhere):
     """The project's chat: what a cloud conversation is told, and what it never hears of."""
 
@@ -269,6 +450,13 @@ class Chat(test_plan.Elsewhere):
         self.assertGreater(len(r.stdout.splitlines()), 1)
         self.assertEqual(self.db("select count(*) from requests where source = 'reported'"), [(60,)])
 
+    def test_a_long_message_shown_in_many_threads_is_still_the_owners(self):
+        text = "please go over everything we said this week and write down what is still open " * 4
+        for i in range(7):
+            self.there("UserPromptSubmit", me=f"claude:thread-{i}00", prompt=wake(text, "cmsg_AAAAm1"))
+        self.assertEqual(self.db("select count(*), max(source) from requests"), [(1, "typed")])
+        self.assertEqual(self.db("select count(*) from request_also"), [(6,)])
+
     def test_the_comparison_is_asked_for_once_a_day_and_its_absence_is_shown(self):
         self.assertNotIn("compared", said(self.there("UserPromptSubmit", prompt=wake("one", "cmsg_AAAAm1"))))
         c = sqlite3.connect(self.root / ".watchpost" / "db.sqlite")
@@ -293,6 +481,8 @@ class Chat(test_plan.Elsewhere):
 for name in dir(test_plan.Elsewhere):  # its helpers are used here, its tests run in their own file
     if name.startswith("test_"):
         setattr(Chat, name, None)
+        setattr(CodexCloud, name, None)
+
 
 if __name__ == "__main__":
     unittest.main()

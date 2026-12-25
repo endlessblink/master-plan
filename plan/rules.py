@@ -18,6 +18,7 @@ from pathlib import Path
 RULES = {
     "capture": "every message the owner types is recorded, word for word",
     "settle_fits": "a message is tied to a task that is about it, and is not closed while the work on it goes on",
+    "second_look": "every link between a message and a task is read again by another conversation",
     "stop_gate": "an agent is stopped before it finishes with something of this conversation left open",
     "held_note": "an agent that holds a task says where it stands before it finishes, and its hold is kept while it works",
     "session_start": "every conversation opens with what is still open",
@@ -46,6 +47,19 @@ create table if not exists request_also (
   at text not null,
   settled_at text,
   primary key (request_id, session)
+);
+create table if not exists session_seen (
+  session text primary key,
+  at text not null
+);
+create table if not exists link_checks (
+  request_id text not null,
+  task_id text not null,
+  session text not null,
+  verdict text not null default '',
+  why text not null default '',
+  at text not null,
+  primary key (request_id, task_id)
 );
 create table if not exists request_tasks (
   request_id text not null,
@@ -291,6 +305,95 @@ def open_requests(conn, session: str | None = None) -> list[dict]:
     return [dict(r) for r in conn.execute(q + " order by cast(substr(id, 3) as integer)", args)]
 
 
+# ---------- what a conversation left behind ----------
+
+MAX_BLOCKS = 2   # an agent is stopped this often for the same thing; then it goes to another conversation
+QUIET = "-2 hours"  # a conversation not heard of for so long is taken as ended
+
+
+def saw(conn, session: str) -> None:
+    conn.execute("insert into session_seen (session, at) values (?, ?) on conflict(session) do update set at = excluded.at", (session, now_iso()))
+
+
+def gone(conn, session: str, rid: str, since: str) -> bool:
+    """That conversation will not come back to this message: it was let go with it, or was not heard of for a while."""
+    if not session:
+        return True
+    let_go = conn.execute("select 1 from gate_blocks where session = ? and times > ? and instr(',' || what || ',', ',' || ? || ',')", (session, MAX_BLOCKS, rid)).fetchone()
+    last = conn.execute("select max(coalesce((select at from session_seen where session = ?), ''), ?)", (session, since)).fetchone()[0]
+    return bool(let_go) or bool(conn.execute("select ? < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)", (last, QUIET)).fetchone()[0])
+
+
+def left_open(conn) -> list[dict]:
+    """Messages nobody settled and no living conversation answers for."""
+    out = []
+    for r in open_requests(conn):
+        on_it = [(r["session"], r["at"])] + [(x[0], x[1]) for x in conn.execute("select session, at from request_also where request_id = ? and settled_at is null", (r["id"],))]
+        if all(gone(conn, s, r["id"], at) for s, at in on_it):
+            out.append(r)
+    return out
+
+
+def take_over(conn, session: str, limit: int = 3) -> list[dict]:
+    """The conversation that is active now answers for what others left, and is stopped for it like for its own."""
+    mine = [r for r in left_open(conn) if r["session"] != session
+            and not conn.execute("select 1 from request_also where request_id = ? and session = ?", (r["id"], session)).fetchone()][:limit]
+    for r in mine:
+        conn.execute("insert into request_also (request_id, session, at) values (?, ?, ?)", (r["id"], session, now_iso()))
+    return mine
+
+
+# ---------- a second look at every link ----------
+
+def linked_by(conn, rid: str) -> set[str]:
+    """Everyone who tied this message to a task: none of them is a second reader."""
+    return {x[0] for x in conn.execute("select agent from plan_events where task_id = ? and action = 'request' and new_status = 'linked'", (rid,))}
+
+
+def unchecked_links(conn) -> list[dict]:
+    """Links of the last week that no other conversation confirmed, oldest first. One that was handed out and not answered counts again."""
+    rows = conn.execute("select q.request_id, q.task_id, r.text, r.note, t.title, d.done_when, r.closed_at from request_tasks q join requests r on r.id = q.request_id "
+                        "left join tasks t on t.id = q.task_id left join task_details d on d.task_id = q.task_id "
+                        "left join link_checks c on c.request_id = q.request_id and c.task_id = q.task_id "
+                        "where r.source in ('typed', 'reported') and r.state != 'new' and r.closed_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-7 days') and coalesce(c.verdict, '') = '' "
+                        "and (c.at is null or c.at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)) order by r.closed_at", (QUIET,)).fetchall()
+    return [{"request": x[0], "task": x[1], "text": x[2], "title": x[4] or x[3], "done_when": x[5] or "", "closed_at": x[6]} for x in rows]
+
+
+def hand_out_links(conn, session: str, limit: int = 5) -> list[dict]:
+    """A few links for this conversation to look at; never its own, and not more often than every three hours in the whole project."""
+    if conn.execute("select ? > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-3 hours')", (meta(conn, "links_asked_at") or "",)).fetchone()[0]:
+        return []
+    out = [x for x in unchecked_links(conn) if session not in linked_by(conn, x["request"])
+           and not conn.execute("select 1 from request_also where request_id = ? and session = ? and settled_at is null", (x["request"], session)).fetchone()][:limit]
+    if out:
+        set_meta(conn, "links_asked_at", now_iso())
+        conn.executemany("insert into link_checks (request_id, task_id, session, at) values (?, ?, ?, ?) on conflict(request_id, task_id) do update set session = excluded.session, at = excluded.at",
+                         [(x["request"], x["task"], session, now_iso()) for x in out])
+    return out
+
+
+def check_link(conn, rid: str, tid: str, by: str, right: bool, why: str) -> dict:
+    r = request(conn, rid)
+    if not conn.execute("select 1 from request_tasks where request_id = ? and task_id = ?", (r["id"], tid)).fetchone():
+        raise Refused(f"refused: {r['id']} is not tied to {tid}")
+    if by in linked_by(conn, r["id"]):
+        raise Refused(f"refused: you tied {r['id']} to {tid} yourself; another conversation has to look at it")
+    if not says_something(why):
+        raise Refused("refused: --why needs a real sentence: what in the task does what the message asks, or what the message is really about")
+    conn.execute("insert into link_checks (request_id, task_id, session, verdict, why, at) values (?, ?, ?, ?, ?, ?) on conflict(request_id, task_id) do update set "
+                 "session = excluded.session, verdict = excluded.verdict, why = excluded.why, at = excluded.at", (r["id"], tid, by, "right" if right else "wrong", why, now_iso()))
+    state = r["state"]
+    if not right:
+        conn.execute("delete from request_tasks where request_id = ? and task_id = ?", (r["id"], tid))
+        if not conn.execute("select 1 from request_tasks where request_id = ?", (r["id"],)).fetchone():  # nothing carries it now, so it is open again, with whoever saw it
+            state = "new"
+            conn.execute("update requests set state = 'new', closed_at = null where id = ?", (r["id"],))
+            conn.execute("insert into request_also (request_id, session, at) values (?, ?, ?) on conflict(request_id, session) do update set settled_at = null", (r["id"], by, now_iso()))
+    event(conn, r["id"], "link", r["state"], state, by, f"{tid} {'fits' if right else 'does not fit'}: {why}")
+    return {"id": r["id"], "task": tid, "right": right, "state": state}
+
+
 def became(conn, r: dict) -> str:
     """What another conversation already said about this message; empty when nobody did."""
     if r["state"] == "new":
@@ -359,9 +462,13 @@ def check_fits(conn, r: dict, task_ids: list[str], own: str, closing: str) -> No
         if old:
             raise Refused(f"{r['id']}: {t} \"{old['title'][:120]}\" was closed ({old['status']}) before this message was written, so it cannot carry it. Write a task for what is asked now, "
                           "or `status` the old one open again with a reason. If it only asks about it, use --answered. If the link is right, add --because \"why nothing is left to do\".")
+        no = conn.execute("select why from link_checks where request_id = ? and task_id = ? and verdict = 'wrong'", (r["id"], t)).fetchone()
+        if no:
+            raise Refused(f"{r['id']}: another conversation read both and wrote that {t} does not fit: {no[0]}. Tie it to the right task, or add --because \"why it does fit\".")
     asked = subject(r["text"])
     if not task_ids or len(asked) < 3:
         return
+    better_task(conn, r, task_ids, asked)
     texts = []
     for t in task_ids:
         row = conn.execute("select title from tasks where id = ?", (t,)).fetchone()
@@ -373,6 +480,25 @@ def check_fits(conn, r: dict, task_ids: list[str], own: str, closing: str) -> No
     raise Refused(f"{r['id']} and the task have no word in common. Read both again:\n  the message: {' '.join(r['text'].split())[:400]}\n  "
                   + "\n  ".join(f"the task: {x[:200]}" for x, _ in texts)
                   + "\nIf the message is about something else, tie it to the right task or write that one. If it is right, add --because \"how this task does what the message asks\".")
+
+
+def better_task(conn, r: dict, task_ids: list[str], asked: set[str]) -> None:
+    """One word in common can be chance. When another open task shares clearly more of the message, both are shown."""
+    rows = conn.execute("select t.id, t.title, coalesce(d.done_when, '') || ' ' || coalesce(d.details, '') from tasks t left join task_details d on d.task_id = t.id "
+                        "where t.archived_at is null and (t.status in ('open', 'in_progress', 'blocked') or t.id in (%s))" % ",".join("?" * len(task_ids)), task_ids).fetchall()
+    about = {x[0]: subject(f"{x[1]} {x[2]}") for x in rows}
+    often = max(4, len(rows) // 8)
+    telling = {w for w in asked if sum(share_a_word({w}, a) for a in about.values()) < often}  # a word that half the tasks hold says nothing
+    score = {t: sum(share_a_word({w}, a) for w in telling) for t, a in about.items()}
+    linked = [t for t in task_ids if t in score]
+    # A task made for this very message was written with it in hand; only a link to one that was there already can be a mistake of this kind.
+    old = [t for t in linked if not conn.execute("select 1 from plan_events where task_id = ? and action = 'add' and reason = ?", (t, f"from {r['id']}")).fetchone()]
+    for t in old:
+        best = max((x for x in score if x not in linked), key=lambda x: score[x], default=None)
+        if best and score[best] >= score[t] + 2:
+            title = {x[0]: x[1] for x in rows}
+            raise Refused(f"{r['id']}: another task fits this message better. Read the three again:\n  the message: {' '.join(r['text'].split())[:400]}\n  you chose: {t} {title[t][:200]}\n  "
+                          f"closer: {best} {title[best][:200]}\nTie it to the right one (or to both). If your choice is right, add --because \"how this task does what the message asks\".")
 
 
 # ---------- closing ----------

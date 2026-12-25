@@ -12,7 +12,7 @@ for stream in (sys.stdout, sys.stderr):  # Hebrew on a Windows console
         stream.reconfigure(encoding="utf-8", errors="replace")
 
 NAMED = {"add", "task", "edit", "settle", "approve", "claim", "next", "touch", "release", "handoff", "status", "done", "start", "today",
-         "restore", "rule", "import", "drop", "report", "compare", "conflict", "share"}
+         "restore", "rule", "import", "drop", "report", "compare", "conflict", "share", "link"}
 
 
 def me() -> str:

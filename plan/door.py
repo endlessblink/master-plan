@@ -32,7 +32,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-COMMANDS = {"task", "edit", "settle", "approve", "claim", "next", "touch", "release", "handoff", "done", "drop", "today", "requests", "show", "list", "report", "compare", "conflict"}
+COMMANDS = {"task", "edit", "settle", "approve", "claim", "next", "touch", "release", "handoff", "done", "drop", "today", "requests", "show", "list", "report", "compare", "conflict", "link"}
 EVENTS = {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"}
 LIMIT = 1_000_000
 WRONG, WITHIN, SHUT_OUT = 20, 600, 900  # so many wrong keys in so many seconds, and the address waits this long
@@ -166,6 +166,9 @@ def do_run(p: dict, allowed: list) -> dict:
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv) or argv[0] not in COMMANDS:
         return {"code": 2, "err": f"refused: from here you can use: {', '.join(sorted(COMMANDS))}\n"}
     root = session_root(me, allowed)
+    if not root and argv[0] == "report" and len(allowed) == 1:  # a place without hooks; the key says which project, and a reported message approves nothing
+        import master_plan
+        root = (master_plan.config().get("channels") or {}).get(allowed[0])
     if not root:
         return {"code": 2, "err": "refused: this conversation is not connected to a project here\n"}
     rest, i = [argv[0]], 1

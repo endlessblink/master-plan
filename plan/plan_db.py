@@ -27,7 +27,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager, ExitStack
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import backup
@@ -762,6 +762,9 @@ def waiting_sections(conn: sqlite3.Connection) -> list[str]:
     reqs = rules.open_requests(conn)
     if reqs:
         out += [f"## Your messages that are not a task yet ({len(reqs)})", ""] + [f"- **{r['id']}** ({r['at'][:16]}) {one_line(r['text'], 300)}" for r in reqs] + [""]
+    links = [x for x in rules.unchecked_links(conn) if x["closed_at"] < (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")] if rules.on(conn, "second_look") else []
+    if links:
+        out += [f"## Links nobody else has read yet ({len(links)})", ""] + [f"- **{x['request']}** {one_line(x['text'], 160)} → **{x['task']}** {one_line(x['title'], 120)}" for x in links[:10]] + [""]
     return out
 
 

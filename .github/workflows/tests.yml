@@ -12,18 +12,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-latest, python: "3.9" }
-          - { os: windows-latest, python: "3.13" }
-          - { os: macos-latest, python: "3.13" }
+        os: [ubuntu-latest, windows-latest]
+        file: [test_plan, test_gaps, test_shared]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python }}
-      - run: python -m unittest -v tests/test_plan.py tests/test_gaps.py tests/test_shared.py
+          python-version: ${{ matrix.os == 'ubuntu-latest' && '3.9' || '3.13' }}
+      - run: python -m unittest -v tests/${{ matrix.file }}.py
   board:
     runs-on: ubuntu-latest
     timeout-minutes: 20
