@@ -748,6 +748,44 @@ class Chat(test_plan.Elsewhere):
         self.mp("undo", "R-002", "--why", "the owner says they wrote it", **far)
         self.no("rule", "stop_gate", "off", "--request", "R-002", "--by", A, says="turn off the stop check in")
 
+    def test_recorded_messages_are_looked_up_by_number_without_reading_the_chat(self):
+        far = {"env": self.far, "cwd": self.away}
+        for n in range(1, 11):
+            self.there("UserPromptSubmit", prompt=wake(f"word number {n}" if n != 10 else 'Chose "yes" on the decision card asking "shall I?"', f"cmsg_AAAAm{n}" if n != 3 else "cmsg_AAAAfake"))
+            self.mp("settle", f"R-{n:03}", "--answered", "it was only a word and nothing has to be done", **far)
+        self.assertIn("Nothing to look up", self.mp("compare", "--list=yes", **far)["next"], "the last ten minutes are left alone")
+        self.twenty_minutes_later()
+        with closing(sqlite3.connect(self.root / ".watchpost" / "db.sqlite")) as c, c:  # an old time does not hide it
+            c.execute("update requests set at = '2020-01-01T00:00:00Z' where id = 'R-003'")
+        said = self.mp("compare", "--list=yes", **far)["next"]
+        calls = [re.findall(r"cmsg_\w+", x) for x in re.findall(r"Call \d+: ([^.]*)\.", said)]
+        self.assertEqual([len(x) for x in calls], [8, 2])
+        self.assertIn("cmsg_AAAAfake", calls[0])
+        self.assertIn("R-010 = cmsg_AAAAm10", said, "an answer on a card is looked at by the agent")
+        now = "2099-01-01T00:00:00Z"
+        first = self.chat_file(*((x, now, "user", f"word number {x[10:]}") for x in calls[0] if x != "cmsg_AAAAfake"), name="first.json")
+        r = self.mp("compare", first, "--looked-up=yes", **far)
+        self.assertIn("7 of 10 stand", r["next"])
+        self.assertIn("Did not come back although others of the same call did: R-003 = cmsg_AAAAfake", r["next"])
+        self.assertIn("Call 1: cmsg_AAAAm9, cmsg_AAAAm10", r["next"], "what nobody looked up yet is asked for, not accused")
+        self.assertEqual(self.db("select count(*) from plan_events where action = 'not-theirs'"), [(0,)], "only an agent that looked twice says so")
+        self.assertEqual(self.db("select value from plan_meta where key = 'compared_at'"), [], "it does not count as a comparison of the whole chat")
+        second = self.chat_file(("cmsg_AAAAm9", now, "user", "word number 9"), name="second.json")
+        self.no("compare", second, "--looked-up=yes", "--not-there", "R-009", says="stands in what you read", **far)
+        r = self.mp("compare", second, "--looked-up=yes", "--is-there", "R-010", "--not-there", "R-003", **far)
+        self.assertEqual([x["id"] for x in r["not_the_owners"]], ["R-003"])
+        self.assertIn("Tell the owner now", r["next"])
+        self.assertIn("Nothing to look up", self.mp("compare", "--list=yes", **far)["next"])
+
+    def test_a_lookup_that_brought_nothing_accuses_nobody(self):
+        far = {"env": self.far, "cwd": self.away}
+        self.there("UserPromptSubmit", prompt=wake("one", "cmsg_AAAAm1"))
+        self.twenty_minutes_later()
+        r = self.mp("compare", self.chat_file(name="empty.json"), "--looked-up=yes", **far)
+        self.assertIn("0 of 1 stand", r["next"])
+        self.assertNotIn("Did not come back", r["next"])
+        self.no("compare", self.chat_file(name="empty.json"), "--looked-up=yes", "--not-there", "R-001", says="you can read it", **far)
+
     def test_the_first_settings_saved_in_between_are_not_taken_for_damaged(self):
         """Two programs connect the first chat at once: one looks for the settings just before the other saves them."""
         code = """if True:

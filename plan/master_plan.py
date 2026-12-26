@@ -835,12 +835,32 @@ def cmd_codex_cloud(args, root: Path) -> int:
 CARD_ANSWER = re.compile(r'\s*(?:Pressed the button|Chose) "')
 
 
+LOOK_UP = 8  # numbers in one call: what the chat's own tool takes
+
+
+def look_up(waiting: list, conn) -> str:
+    """What an agent does with the recorded numbers nobody has seen in the chat yet: a short task with an end, so a small model can do it."""
+    if not waiting:
+        return "Every recorded message with a number was seen in the chat already. Nothing to look up."
+    groups = [waiting[i:i + LOOK_UP] for i in range(0, len(waiting), LOOK_UP)]
+    cards = [w for w in waiting if w[2]]
+    bare = conn.execute("select count(*) from requests r where r.source = 'typed' and not exists (select 1 from from_chat f where f.request_id = r.id)").fetchone()[0]
+    return (f"{len(waiting)} recorded message(s) to look up, in {len(groups)} call(s) of the tool that reads the project's messages by id (whole bodies). "
+            + " ".join(f"Call {n}: {', '.join(w[1] for w in g)}." for n, g in enumerate(groups, 1))
+            + " Save what each call returns into a file of its own, exactly as it came, then run once: compare FILE [FILE…] --looked-up=yes. Read no chat for it and judge nothing yourself; the program says what is missing."
+            + (f" Answers on a card ({', '.join(f'{w[0]} = {w[1]}' for w in cards)}) come back as a record written by an agent: when it says the owner chose, add --is-there R-… for it." if cards else "")
+            + (f" {bare} more came without a number and cannot be looked up." if bare else ""))
+
+
 def cmd_compare(args, root: Path) -> int:
     """What the owner wrote, against what is recorded. A message that is missing is added now, and the agent that compared answers for it."""
     from hook import NO_WORDS
     rows = json.loads(args.messages or "[]")
     with plan_db.open_db(root) as conn:
         need_rules(conn)
+        waiting = rules.to_look_up(conn) if args.list or args.looked_up else []
+        if args.list:
+            return say({"ok": True, "owner_messages_read": 0, "were_recorded": 0, "were_missing": [], "next": look_up(waiting, conn)})
         since = rules.meta(conn, "rules_since") or ""
         mine = tuple("cmsg_" + c[5:] for c, r in (config().get("channels") or {}).items() if store(Path(r)) == root)
         seen, missing = 0, []
@@ -868,16 +888,23 @@ def cmd_compare(args, root: Path) -> int:
             if args.silent is not None:
                 rules.set_meta(conn, "codex_silent", args.silent)
             unread, theirs = [], []
+            if args.looked_up:
+                came = {str(r[0]) for r in rows}
+                for rid, key, _ in waiting:
+                    if key in came:
+                        rules.mark(conn, "chat", f"there:{rid}")
             if (args.not_there or args.is_there) and not (args.from_chat and (seen or args.also_read)):
                 raise Refused("refused: --not-there and --is-there go with the files of the chat you read, so that it is known that you can read it")
-            if args.from_chat and seen:
+            if args.from_chat and (seen or args.looked_up):
                 # What is recorded and does not stand in what was read: a part of the chat was not read, or somebody else stored it in the owner's name.
                 # The last two days are looked at again also when they were compared, since whoever can store a message can say that too.
                 last, ids = rules.meta(conn, "compared_at") or since, {short(str(r[0])) for r in rows} | set(filter(None, (args.also_read or "").split(",")))
                 unread = [(x[0], x[1].split("#")[0] + (" (an answer on a card)" if CARD_ANSWER.match(x[2]) else "")) for x in conn.execute(
                     "select f.request_id, f.key, r.text from from_chat f join requests r on r.id = f.request_id where r.at >= max(?, min(?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 days'))) "
                     "and r.at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes') and not exists (select 1 from plan_events e where e.task_id = r.id and e.action in ('not-theirs', 'theirs'))",
-                    (since, last)) if short(x[1].split("#")[0]) not in ids]
+                    (since, last)) if short(x[1].split("#")[0]) not in ids and not conn.execute("select 1 from gate_blocks where session = 'chat' and what = ?", (f"there:{x[0]}",)).fetchone()]
+                if args.looked_up:
+                    unread = [w[:2] for w in waiting if short(w[1]) not in ids]
                 for rid in args.is_there:
                     r = rules.request(conn, rid)
                     if r["id"] in [u[0] for u in unread]:
@@ -894,9 +921,20 @@ def cmd_compare(args, root: Path) -> int:
                                 + (f". Closed on its words: {', '.join(done)}" if done else ""))
                     theirs.append({"id": r["id"], "at": r["at"], "text": plan_db.one_line(r["text"], 200), "closed_on_its_words": done})
                 unread = [u for u in unread if u[0] not in [x["id"] for x in theirs]]
-                if args.whole and not unread:
+                if args.whole and not unread and not args.looked_up:  # looking numbers up finds nothing that was never recorded
                     rules.set_meta(conn, "compared_at", rules.now_iso())
         plan_db.render_markdown(conn, root)
+        if args.looked_up:
+            left = [w for w in waiting if w[0] in [u[0] for u in unread]]
+            groups = [waiting[i:i + LOOK_UP] for i in range(0, len(waiting), LOOK_UP)]
+            tried = [w for g in groups if any(short(w[1]) in ids for w in g) for w in g if w in left and not w[2]]
+            return say({"ok": True, "owner_messages_read": seen, "were_recorded": seen - len(missing), "were_missing": missing, **({"not_the_owners": theirs} if theirs else {}),
+                        "next": " ".join(filter(None, (
+                            f"{len(waiting) - len(left) - len(theirs)} of {len(waiting)} stand in the chat as the owner's.",
+                            f"Did not come back although others of the same call did: {', '.join(f'{w[0]} = {w[1]}' for w in tried)}. Look each up once more by itself; one that still does not come back was not written by the owner there: "
+                            "run this again with the same files and --not-there R-… for it." if tried else "",
+                            "Tell the owner now, one line each: a message is stored in their name and is not in the chat. If they wrote it: `undo R-…`. If not, somebody has the key." if theirs else "",
+                            look_up([w for w in left if w not in tried], conn) if len(left) > len(tried) else "" if tried else "Nothing is left to look up.")))})
     return say({"ok": True, "owner_messages_read": seen, "were_recorded": seen - len(missing), "were_missing": missing,
                 **({"next": "settle each of these like any other message"} if missing else {}),
                 **({"not_the_owners": theirs, "next": "Tell the owner now, one line each: this message is stored in their name and is not in the chat. If they wrote it: `undo R-…`. If not, somebody has the key: "
@@ -1519,6 +1557,8 @@ def add_commands(sub) -> None:
     p.add_argument("--also-read", help=argparse.SUPPRESS)
     p.add_argument("--whole", action="store_true", help="the project's chat and every thread active since the last time were read, whole")
     p.add_argument("--from-chat", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--list", metavar="yes", help="which recorded messages nobody has seen in the chat yet, by number, to look up")  # with a value, so that a plugin from before passes it on
+    p.add_argument("--looked-up", metavar="yes", help="the files hold what the tool that reads messages by id returned for those numbers")
     p.add_argument("--is-there", action="append", default=[], metavar="R-ID", help="this one was looked up in the chat and is there as the owner's, such as a choice on a card")
     p.add_argument("--not-there", action="append", default=[], metavar="R-ID", help="this recorded message was looked up in the chat by its number and is not there")
     by(p, required=False)

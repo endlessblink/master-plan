@@ -958,6 +958,15 @@ def not_theirs(conn, rid: str) -> bool:
     return bool(e) and e[0] == "not-theirs"
 
 
+def to_look_up(conn) -> list:
+    """(R-id, number in the chat, is it an answer on a card) of every recorded message of the chat that nobody has seen there yet.
+    In the order they were stored, not by the time they carry: whoever stores a false one can also give it an old time."""
+    return [(r[0], r[1].split("#")[0], bool(re.match(r'\s*(?:Pressed the button|Chose) "', r[2]))) for r in conn.execute(
+        "select f.request_id, f.key, r.text from from_chat f join requests r on r.id = f.request_id where r.at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes') "
+        "and not exists (select 1 from plan_events e where e.task_id = r.id and e.action in ('not-theirs', 'theirs')) "
+        "and not exists (select 1 from gate_blocks g where g.session = 'chat' and g.what = 'there:' || r.id) order by r.rowid")]
+
+
 def not_told(conn, e) -> bool:
     return not conn.execute("select 1 from gate_blocks where what = ?", (f"told:{e['id']}",)).fetchone()
 
