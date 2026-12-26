@@ -30,7 +30,10 @@ def run(name: str):
 
 
 def main(argv: list) -> int:
-    jobs = int(argv.pop(0)) if argv and argv[0].isdigit() else os.cpu_count() or 2
+    # Each test runs its own task server and many short programs against waits of a few seconds (8 for a hook); one test per core
+    # on a computer that is busy with other work too makes those waits run out, and the tests see the copy kept for when the server
+    # does not answer. Four at a time, like tests.yml.
+    jobs = int(argv.pop(0)) if argv and argv[0].isdigit() else min(4, os.cpu_count() or 2)
     part, parts = map(int, argv.pop(0).split("/")) if argv and argv[0].replace("/", "").isdigit() and "/" in argv[0] else (1, 1)
     names = sorted({i for m in argv or [f.stem for f in sorted(HERE.glob("test_*.py"))] for i in ids(unittest.defaultTestLoader.loadTestsFromName(m))})
     names = names[part - 1::parts]
