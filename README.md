@@ -14,7 +14,7 @@ Agents say "I'll remember" and then forget. From version 3 the plan does the rem
 
 - **Every message you type is recorded, word for word**, before the agent sees it. The agent has to say what became of it: a task, an answer, or nothing to do and why. Messages from scripts and other agents are kept apart, so they do not flood the list.
 - **Every conversation opens with what is open**: messages nobody settled, tasks waiting for you, work that stalled, due dates.
-- **The agent is stopped before it finishes** with one of your messages unsettled, or with a task in hand and no word on where it stands. At most twice, so it never gets stuck; what is left is shown to the next conversation.
+- **The agent is stopped before it finishes** with one of your messages unsettled, or with a task in hand and no word on where it stands. At most twice, so it never gets stuck; what is left is shown to the next conversation. A message that was simply answered costs no extra step: the agent goes on only for a task closed on your words, a message put away, or one you did not write.
 - **A message is tied to the right thing.** A task that shares no word with it is refused until the agent says why it fits, a task that was closed earlier cannot carry it, and "someone is still on it" does not settle it. When two tools wrote the same work as two tasks, the agent is asked about it once.
 - **What never reached the list is looked for.** `compare` holds what you wrote in the project's chat against what is recorded and adds what is missing. Once a day a conversation is asked to do it, and `today` says so when it was not done.
 - **Nothing closes without proof**: what was checked, what came out, and which commit. A change you can see waits until you write that it works.
@@ -119,7 +119,7 @@ A real claude.ai cloud thread has not been tried yet; the tests use the real com
 | Command | What it does |
 | --- | --- |
 | `today` | what is open, most urgent first |
-| `requests`, `settle R-012` | your messages, and what became of each |
+| `requests`, `settle R-012 R-013` | your messages, and what became of each (several with the same answer in one command) |
 | `report`, `compare` | bring in a message from the chat; find the ones that were never recorded |
 | `task`, `edit`, `drop` | add, change or give up a task |
 | `next`, `claim`, `touch`, `release`, `handoff` | take a task, say where it stands, give it back |

@@ -452,9 +452,12 @@ class Shared(Case):
         c.close()
         before = {str(f.relative_to(root)): f.read_bytes() for f in root.rglob("*") if f.is_file()}
 
+        self.told = False
+
         def talk(text, *settle):
             said = self.hook("UserPromptSubmit", cwd=root, prompt=text)["hookSpecificOutput"]["additionalContext"]
-            self.assertIn("own list", said)
+            self.assertEqual("own list" in said, not self.told, "the way to settle is said whole once")
+            self.told = True
             rid = re.search(r"R-\d+", said).group()
             self.assertIn("own list", self.hook("Stop", cwd=root)["reason"])
             self.no("settle", rid, "--task", "a :: it is seen in the list", "--by", A, cwd=root, says="its own list")

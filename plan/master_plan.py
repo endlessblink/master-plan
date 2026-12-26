@@ -800,7 +800,7 @@ def cmd_link(args, root: Path) -> int:
     with plan_db.open_db(root) as conn:
         need_rules(conn)
         with conn:
-            out = rules.check_link(conn, args.id, args.task, args.by, args.right, args.why)
+            out = rules.pass_link_on(conn, args.id, args.task, args.by, args.why or "no") if args.cannot else rules.check_link(conn, args.id, args.task, args.by, args.right, args.why)
         plan_db.render_markdown(conn, root)
     return say({"ok": True, **out, **({"next": "nothing carries this message now: settle it with the right task"} if out["state"] == "new" else {})})
 
@@ -913,7 +913,17 @@ def cmd_compare(args, root: Path) -> int:
 def cmd_settle(args, root: Path) -> int:
     with plan_db.open_db(root) as conn:
         need_rules(conn)
-        r = rules.request(conn, args.id)
+        asked = [rules.request(conn, x) for x in dict.fromkeys(x.upper() for x in args.id)]
+        r = asked[0]
+        if args.cannot is not None:
+            if len(asked) > 1:
+                raise Refused("refused: --cannot is said of one message at a time")
+            if args.task or args.link or args.answered or args.nothing:
+                raise Refused("refused: --cannot stands on its own: either this conversation settles the message, or another one gets it")
+            with conn:
+                out = rules.pass_message_on(conn, r["id"], args.by, args.cannot)
+            plan_db.render_markdown(conn, root)
+            return say({"ok": True, **out})
         with conn:
             ids = []
             own = rules.meta(conn, "messages_only") == "on"
@@ -936,8 +946,11 @@ def cmd_settle(args, root: Path) -> int:
                 if not done.strip():
                     raise Refused(f"refused: write the task as \"title :: how we know it is done\"; \"{title.strip()}\" has no done line")
                 ids.append(create_task(conn, title, args.by, f"from {r['id']}", done_when=done.strip(), priority=args.priority))
-            out = rules.settle_request(conn, r["id"], args.by, ids, args.answered, args.nothing, args.covers, "; ".join(lines), args.because)
+            outs = [rules.settle_request(conn, x["id"], args.by, ids, args.answered, args.nothing, args.covers, "; ".join(lines), args.because) for x in asked]
+            out = outs[0]
         plan_db.render_markdown(conn, root)
+    if len(asked) > 1:
+        return say({"ok": True, "settled": outs})
     if ids and len(r["text"]) > 40:
         out = {**out, "the_owner_wrote": plan_db.one_line(r["text"], 600), "check": "is each thing they asked covered by these tasks? If not, add it now: `task … --request " + r["id"] + "`"}
     return say({"ok": True, **out})
@@ -1000,10 +1013,10 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
     if news:
         out.append(f"Tell the owner, one line each: nobody told them yet that this was done on their words ({len(news)}):")
         out += [f"- {line(e['reason'], 300)}" for e in news[:limit]]
-    unsure = [(e["at"][:10], e["reason"]) for e in stands if e not in news]
+    unsure = [(e["at"][:10], e["reason"]) for e in stands if e not in news and not rules.only_answered(e)]
     if unsure:
         out.append(f"Closed, switched or put away on the owner's own words in the last days ({len(unsure)}). If the owner says one is wrong, `undo` takes it back:")
-        out += [f"- {u[0]}: {line(u[1], 300)}" for u in unsure[:limit]]
+        out += [f"- {u[0]}: {line(u[1], 200)}" for u in unsure[:3]]
     today = owners_day(conn)
     due = conn.execute("select t.id, t.title, d.due from task_details d join tasks t on t.id = d.task_id where d.due is not null and d.due <= ? "
                        "and t.status in ('open', 'in_progress', 'blocked') and t.archived_at is null order by d.due", (today,)).fetchall()
@@ -1052,6 +1065,9 @@ def cmd_today(args, root: Path) -> int:
     with plan_db.open_db(root) as conn:
         need_rules(conn)
         print("\n".join(overview(conn, args.by or "", limit=20)))
+        if seen := rules.unanswered_links(conn):
+            print(f"Links between a message and a task that were looked at, but no answer was saved ({len(seen)}). What was seen may stand only in that conversation; read each again:")
+            print("\n".join(f"- {x}" for x in seen[:20]))
     return 0
 
 
@@ -1484,6 +1500,7 @@ def add_commands(sub) -> None:
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--right", action="store_true")
     g.add_argument("--wrong", action="store_true")
+    g.add_argument("--cannot", action="store_true", help="you were asked and may not or cannot answer in this conversation: another one is asked, nothing changes")
     p.add_argument("--why", required=True)
     by(p)
     p.set_defaults(fn=cmd_link)
@@ -1512,12 +1529,13 @@ def add_commands(sub) -> None:
     door.add_command(sub)
     shared.add_commands(sub)
 
-    p = sub.add_parser("settle", help="Say what became of a message: tasks, an answer, or nothing to do and why")
-    p.add_argument("id")
+    p = sub.add_parser("settle", help="Say what became of a message, or of several with the same answer: tasks, an answer, or nothing to do and why")
+    p.add_argument("id", nargs="+")
     p.add_argument("--task", action="append", default=[], metavar="\"TITLE :: DONE LINE\"", help="a new task (repeat for each thing asked)")
     p.add_argument("--link", action="append", default=[], help="a task that already covers it (repeat)")
     p.add_argument("--answered", help="what you answered")
     p.add_argument("--nothing", help="why there is nothing to do")
+    p.add_argument("--cannot", metavar="WHY", help="another conversation left it and it cannot be settled in this one either: the next one gets it")
     p.add_argument("--covers", help="how several listed things were grouped")
     p.add_argument("--because", help="when it was refused and is right: how the task does what the message asks, or why nothing is left to do")
     p.add_argument("--priority", default="P2", choices=("P0", "P1", "P2", "P3"))

@@ -1,5 +1,6 @@
 """Every way a message of the owner was found to get lost, tied to the wrong thing, doubled or closed too early. Each has a test of its own."""
 import json
+import re
 import sqlite3
 import subprocess
 import sys
@@ -164,7 +165,7 @@ class Second(Case):
         with c:
             for t, col in (("session_seen", "at"), ("requests", "at"), ("requests", "closed_at"), ("request_also", "at"), ("link_checks", "at")):
                 c.execute(f"update {t} set {col} = strftime('%Y-%m-%dT%H:%M:%SZ', {col}, '-{hours} hours') where {col} is not null")
-            c.execute("update plan_meta set value = strftime('%Y-%m-%dT%H:%M:%SZ', value, ?) where key = 'links_asked_at' or key like 'told.%'", (f"-{hours} hours",))
+            c.execute("update plan_meta set value = strftime('%Y-%m-%dT%H:%M:%SZ', value, ?) where (key = 'links_asked_at' or key like 'told.%') and value != ''", (f"-{hours} hours",))
         c.close()
 
     def test_what_an_agent_left_after_two_stops_goes_to_the_conversation_that_is_active_now(self):
@@ -177,7 +178,9 @@ class Second(Case):
         self.assertIn("tell the owner in one line which one stays open", self.hook("Stop")["reason"])
         self.assertIn("goes to the next conversation", self.hook("Stop")["systemMessage"])
         self.mp("settle", "R-003", "--by", B, "--answered", "the gate is as it was")
-        self.assertIn("paint the fence green", said(self.hook("UserPromptSubmit", me=B, prompt="<task-notification>a check ended</task-notification>")))
+        self.assertNotIn("paint the fence green", said(self.hook("UserPromptSubmit", me=B, prompt="<task-notification>a check ended</task-notification>")))
+        self.assertIn("paint the fence green", said(self.hook("UserPromptSubmit", me=B, prompt="thanks, and is the gate locked")))
+        self.mp("settle", "R-005", "--by", B, "--answered", "the gate is locked, I looked")
         self.assertIn("paint the fence green", self.hook("Stop", me=B)["reason"])
         self.mp("settle", "R-002", "--by", B, "--task", "Paint the fence green :: a photo of the fence")
         self.assertEqual(self.hook("Stop", me=B), {})
@@ -221,21 +224,126 @@ class Second(Case):
         self.assertIn("noisy at night", ask)
         self.assertIn("Fence repair", ask)
         self.mp("settle", "R-003", "--by", B, "--answered", "it was a greeting, I answered it")
-        self.assertIn("R-001 to T-001", self.hook("Stop", me=B)["reason"])
         self.no("link", "R-001", "T-001", "--by", A, "--right", "--why", "it is about the fence", says="you tied R-001")
         self.no("link", "R-001", "T-001", "--by", B, "--wrong", "--why", "no", says="real sentence")
         self.assertEqual(self.mp("link", "R-001", "T-001", "--by", B, "--wrong", "--why", "it asks for a letter, not for a repair")["state"], "new")
         self.assertIn("noisy at night", self.plan())
         self.no("settle", "R-001", "--by", A, "--link", "T-001", says="does not fit: it asks for a letter")
         self.mp("settle", "R-001", "--by", B, "--task", "Write to the neighbour about the noisy fence :: the letter was sent")
-        self.assertEqual(self.hook("Stop", me=B), {})
+        self.assertNotIn("decision", self.hook("Stop", me=B))
 
-    def test_links_alone_stop_a_conversation_once(self):
+    def test_links_alone_do_not_stop_a_conversation(self):
         self.wrong_link()
         self.hook("UserPromptSubmit", me=B, prompt="good morning to all of you here")
         self.mp("settle", "R-002", "--by", B, "--answered", "it was a greeting, I answered it")
-        self.assertIn("R-001 to T-001", self.hook("Stop", me=B)["reason"])
         self.assertIsNone(self.hook("Stop", me=B).get("decision"))
+        self.assertEqual(self.db("select count(*) from link_checks"), [(0,)], "somebody else is asked")
+
+    def links(self, n):
+        """The owner asks for `n` things in conversation A, and each is tied to its task there."""
+        for i, x in enumerate(("fence", "roof", "cellar", "chimney", "stairs")[:n], 1):
+            self.hook("UserPromptSubmit", prompt=f"please repair the {x} before winter")
+            self.mp("settle", f"R-{i:03}", "--by", A, "--task", f"Repair the {x} :: the {x} is whole again")
+
+    def asked(self, me, prompt="good morning to all of you here"):
+        """The links this conversation is asked about when that arrives."""
+        out = said(self.hook("UserPromptSubmit", me=me, prompt=prompt))
+        return re.findall(r"^- (R-\d+) .* is tied to", out.partition("second look")[2], re.M)
+
+    def test_links_and_left_messages_come_only_with_a_message_of_the_owner(self):
+        self.links(1)
+        self.hook("UserPromptSubmit", prompt="paint the gate green")
+        self.later(3)
+        for x in ("<task-notification>a check ended</task-notification>", "<system-reminder>the hour changed</system-reminder>"):
+            out = said(self.hook("UserPromptSubmit", me=B, prompt=x))
+            self.assertNotIn("second look", out)
+            self.assertNotIn("paint the gate", out)
+        out = said(self.hook("UserPromptSubmit", me=B, prompt="good morning to all of you here"))
+        self.assertIn("second look", out)
+        self.assertIn("paint the gate", out)
+
+    def test_two_links_at_a_time_and_none_twice_to_one_conversation(self):
+        self.links(5)
+        seen = []
+        for i in range(4):
+            seen.append(self.asked(B, f"good morning number {i} to all of you"))
+            self.later(4)
+        self.assertEqual([len(x) for x in seen], [2, 2, 1, 0])
+        self.assertEqual(len({x for s in seen for x in s}), 5)
+
+    def test_a_link_nobody_was_asked_about_goes_before_one_that_was_left_unanswered(self):
+        self.links(4)
+        first = self.asked(B)
+        self.later(4)
+        second = self.asked("claude:cccc3333")
+        self.assertEqual(set(first) & set(second), set())
+        self.later(4)
+        self.assertEqual(self.asked("claude:dddd4444"), first)
+
+    def test_a_conversation_that_cannot_answer_passes_the_link_on_at_once(self):
+        self.links(1)
+        self.assertEqual(self.asked(B), ["R-001"])
+        self.no("link", "R-001", "T-001", "--by", "claude:cccc3333", "--cannot", "--why", "I may only read in this conversation", says="not asked")
+        self.no("link", "R-001", "T-001", "--by", B, "--cannot", "--why", "no", says="real sentence")
+        self.mp("link", "R-001", "T-001", "--by", B, "--cannot", "--why", "I may only read in this conversation")
+        self.assertEqual(self.db("select state from requests where id = 'R-001'"), [("linked",)])
+        self.assertNotIn("R-001", str(self.hook("Stop", me=B)))
+        self.assertEqual(self.asked("claude:cccc3333"), ["R-001"])
+
+    def test_a_link_left_unanswered_is_free_at_the_end_without_waiting_two_hours(self):
+        self.links(1)
+        self.asked(B)
+        self.mp("settle", "R-002", "--by", B, "--answered", "it was a greeting, I answered it")
+        self.assertNotIn("decision", self.hook("Stop", me=B))
+        self.assertEqual(self.db("select count(*) from link_checks"), [(0,)])
+        self.assertEqual(self.hook("Stop", me=B), {})
+
+    def test_a_link_that_is_left_does_not_add_a_stop_for_an_open_message(self):
+        self.links(1)
+        self.asked(B)
+        self.assertIn("R-001 to T-001", self.hook("Stop", me=B)["reason"])
+        again = self.hook("Stop", me=B)["reason"]
+        self.assertNotIn("R-001 to T-001", again)
+        self.assertIn("tell the owner in one line which one stays open", again)
+        self.assertIsNone(self.hook("Stop", me=B).get("decision"))
+
+    def test_a_left_message_can_be_passed_on_but_never_ones_own(self):
+        self.hook("UserPromptSubmit", prompt="paint the fence green")
+        self.later(3)
+        self.hook("UserPromptSubmit", me=B, prompt="good morning to all of you here")
+        self.no("settle", "R-002", "--by", B, "--cannot", "I may only read in this conversation", says="written to this conversation")
+        self.no("settle", "R-001", "--by", B, "--cannot", "no", says="real sentence")
+        self.no("settle", "R-001", "--by", B, "--cannot", "I may only read here", "--answered", "the fence is green now", says="on its own")
+        self.mp("settle", "R-001", "--by", B, "--cannot", "I may only read in this conversation")
+        self.assertEqual(self.db("select state from requests where id = 'R-001'"), [("new",)])
+        self.mp("settle", "R-002", "--by", B, "--answered", "it was a greeting, I answered it")
+        self.assertIsNone(self.hook("Stop", me=B).get("decision"))
+        self.assertNotIn("paint the fence", said(self.hook("UserPromptSubmit", me=B, prompt="and what about the gate")))
+        self.assertIn("paint the fence green", said(self.hook("UserPromptSubmit", me="claude:cccc3333", prompt="one more question for you")))
+
+    def test_each_is_asked_for_as_a_plain_command_of_its_own(self):
+        self.links(1)
+        out = said(self.hook("UserPromptSubmit", me=B, prompt="good morning to all of you here"))
+        self.assertIn("one plain command", out)
+        self.assertIn("--cannot", out)
+        self.assertIn("one plain command", self.hook("Stop", me=B)["reason"])
+
+    def test_a_link_that_was_looked_at_without_a_saved_answer_is_shown_every_day(self):
+        self.links(2)
+        self.assertNotIn("no answer was saved", self.run_mp("today", "--by", A).stdout)
+        self.asked(B)
+        self.mp("link", "R-002", "T-002", "--by", B, "--right", "--why", "the task repairs exactly that")
+        self.mp("link", "R-001", "T-001", "--by", B, "--cannot", "--why", "it looks wrong to me but I may only read")
+        for hours in (0, 24 * 9):  # links are read again for a week; one like this stays until somebody answers
+            self.later(hours)
+            self.mp("task", f"Another thing {hours}", "--done-when", "it is seen", "--by", A)
+            for text in (self.run_mp("today", "--by", A).stdout, self.plan()):
+                part = text.partition("no answer was saved")[2]
+                self.assertIn("R-001", part)
+                self.assertIn("it looks wrong to me", part)
+                self.assertNotIn("R-002", part.partition("\n\n")[0])
+        self.mp("link", "R-001", "T-001", "--by", "claude:cccc3333", "--right", "--why", "the task repairs exactly that")
+        self.assertNotIn("no answer was saved", self.run_mp("today", "--by", A).stdout)
 
     def test_a_right_link_is_confirmed_once_and_not_asked_again(self):
         self.wrong_link()
@@ -658,6 +766,56 @@ class Chat(test_plan.Elsewhere):
         home = self.tmp / "new-home"
         r = subprocess.run([sys.executable, "-c", code, str(test_plan.PLAN)], env={**self.env, "MASTER_PLAN_HOME": str(home)}, capture_output=True, text=True)
         self.assertEqual(r.stdout.strip(), "{'channels': {'chan_A': '/a'}}", r.stderr[-600:])
+
+    def test_an_answered_message_makes_no_round_more_and_a_closed_or_put_away_one_does(self):
+        """Seen in one evening of a real project: 34 of 37 extra rounds were only there to say that a message had been answered."""
+        self.there("UserPromptSubmit", prompt=wake("please paint the fence blue", "cmsg_AAAAm1"))
+        self.mp("settle", "R-001", "--by", A, "--answered", "the thread about the fence took it and paints it", env=self.far, cwd=self.away)
+        r = self.there("Stop")
+        self.assertIsNone(r.get("decision"), r)
+        self.there("UserPromptSubmit", prompt=wake("please paint the roof red", "cmsg_AAAAm2"))
+        self.mp("settle", "R-002", "--by", A, "--nothing", "the roof is red already since last year", env=self.far, cwd=self.away)
+        r = self.there("Stop")
+        self.assertEqual(r.get("decision"), "block")
+        self.assertIn("paint the roof red", r["reason"])
+        self.assertNotIn("fence", r["reason"])
+
+    def test_one_command_settles_several_messages(self):
+        for x in ("the fence needs paint", "and the paint has to be blue", "and paint it before Friday"):
+            self.hook("UserPromptSubmit", prompt=x)
+        r = self.mp("settle", "R-001", "r-002", "R-003", "R-001", "--by", A, "--task", "Paint the fence blue :: the fence is blue on Friday")
+        self.assertEqual([x["id"] for x in r["settled"]], ["R-001", "R-002", "R-003"])
+        self.assertEqual(self.db("select count(*) from tasks"), [(1,)])
+        self.assertEqual(self.db("select count(*) from request_tasks where task_id = 'T-001'"), [(3,)])
+        self.assertIsNone(self.hook("Stop").get("decision"))
+
+    def test_one_refused_among_several_changes_none(self):
+        self.hook("UserPromptSubmit", prompt="the fence needs paint")
+        self.no("settle", "R-001", "R-009", "--by", A, "--answered", "it is painted since yesterday", says="R-009")
+        self.no("settle", "R-001", "R-002", "--by", A, "--cannot", "not from this place", says="R-002")
+        self.assertEqual(self.db("select state from requests"), [("new",)])
+
+    def test_the_way_to_settle_is_said_whole_once(self):
+        first = said(self.hook("UserPromptSubmit", prompt="the fence needs paint"))
+        self.assertIn("--answered", first)
+        self.assertIn(f"--by {A}", first)
+        second = said(self.hook("UserPromptSubmit", prompt="and the roof needs a repair"))
+        self.assertIn("Stored as R-002", second)
+        self.assertLess(len(second), 120, second)
+        self.hook("SessionStart", me=B, source="startup")
+        self.assertNotIn("--answered", said(self.hook("UserPromptSubmit", me=B, prompt="and the cellar needs a lamp")))
+
+    def test_the_opening_shows_three_closings_and_none_that_was_only_answered(self):
+        for i in range(1, 6):
+            self.hook("UserPromptSubmit", prompt=f"please paint wall number {i} in blue")
+            self.mp("settle", f"R-{i:03}", "--by", A, "--nothing", f"wall number {i} is blue already")
+        self.hook("UserPromptSubmit", prompt="please paint the door in green")
+        self.mp("settle", "R-006", "--by", A, "--answered", "the door is green now, painted this morning")
+        self.hook("Stop")
+        out = said(self.hook("SessionStart", me=B, source="startup")).partition("Closed, switched")[2]
+        self.assertIn("(5)", out)
+        self.assertEqual(out.count("was put away"), 3)
+        self.assertNotIn("door", out)
 
     def test_an_answer_on_a_card_is_not_taken_for_a_strangers(self):
         """In the chat it is an agent's record of the choice, without words, so reading the chat never shows it as the owner's."""

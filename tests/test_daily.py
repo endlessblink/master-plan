@@ -363,7 +363,7 @@ class ExactWords(tp.Case):
     def test_in_a_project_thread_the_agent_has_to_post_it(self):
         self.mp("start")
         self.hook("UserPromptSubmit", prompt=tp.wake("please add an export button to the page"))
-        self.mp("settle", "R-001", "--by", A, "--answered", "the button is there on the page since yesterday")
+        self.mp("settle", "R-001", "--by", A, "--nothing", "the button is there on the page since yesterday")
         said = self.hook("Stop", last_assistant_message="R-001 was closed")  # the owner does not see the agent's last words there
         self.assertIn("only what you post", said["reason"])
         self.assertIn("export button", said["reason"])
