@@ -431,7 +431,7 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opene
     lines = [start_text(conn, t, me)] if first else []
     import plan_db
     import rules
-    new, also = [], [opened] if opened and opened.get("also") else []
+    new, also, from_owner = [], [opened] if opened and opened.get("also") else [], False
     if opened and not opened.get("also"):
         mid = opened["text"].rsplit(" ", 1)[-1].rstrip(")")
         lines.append(f"The message that opened this conversation did not come with its words, so it is kept as {opened['id']} until they are here. Copy the owner's words exactly as they stand "
@@ -440,6 +440,7 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opene
         for text, source, key in found:
             if source == "typed" and not str(key or "").startswith("cmsg_") and flood(conn, text, me):  # one message shown in many threads is still the owner's
                 source = "automated"
+            from_owner = from_owner or source == "typed"
             r = rules.record_request(conn, text, me, source, key, quoted=quoted)
             if r and r.get("also"):
                 also.append(r)
@@ -471,18 +472,23 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opene
                   for c in shared.open_conflicts(conn, me)[:3]]
     if any(str(k or "").startswith("cmsg_") for _, _, k in found):
         lines += compare_now(conn, t, me)
-    with conn:
-        left = rules.take_over(conn, me) if person and rules.on(conn, "stop_gate") else []
-        links = rules.hand_out_links(conn, me) if person and rules.on(conn, "second_look") else []
+    with conn:  # only next to a message of the owner: a conversation that is woken by its own timers and notices may be there for one narrow thing
+        left = rules.take_over(conn, me) if person and from_owner and rules.on(conn, "stop_gate") else []
+        links = rules.hand_out_links(conn, me) if person and from_owner and rules.on(conn, "second_look") else []
     if left:
         lines.append("Another conversation ended and left these messages of the owner open. They are yours now, after what you were asked here:\n"
                      + "\n".join(f"- {r['id']} ({r['at'][:10]}): {plan_db.one_line(r['text'], 300)}" for r in left)
-                     + "\nSettle each like any other, by a task when there is work in it. If you cannot tell what became of it, make it a task and tell the owner in one line that it was left.")
+                     + "\nSettle each like any other, by a task when there is work in it. If you cannot tell what became of it, make it a task and tell the owner in one line that it was left. "
+                     f"If you may not or cannot do that in this conversation: {t} settle R-… --by {me} --cannot \"why not here\", and another one gets it. {ONE_BY_ONE}")
     if links:
         lines.append(f"A second look, asked of you because you did not make these links. Does each task really do what the message asks?\n{link_lines(links)}\n"
-                     f"For each: {t} link R-… T-… --by {me} --right or --wrong, with --why \"…\". Nothing to write to the owner.")
+                     f"For each: {t} link R-… T-… --by {me} --right or --wrong, with --why \"…\". "
+                     f"If you may not or cannot answer here: --cannot, with what you saw in --why, and another conversation is asked. {ONE_BY_ONE} Nothing to write to the owner.")
     if lines:
         context("UserPromptSubmit", "\n\n".join(lines))
+
+
+ONE_BY_ONE = "Run each as one plain command, with nothing joined to it."  # a guard on the owner's computer may refuse a bundle, and then no answer is saved
 
 
 def link_lines(links: list) -> str:
@@ -580,6 +586,11 @@ def on_stop(conn, me: str, t: str, answer: str = "") -> None:
     from_me, twice = written_twice(conn, me) if gate else ([], [])
     links = conn.execute("select c.request_id, c.task_id from link_checks c join request_tasks q on q.request_id = c.request_id and q.task_id = c.task_id "
                          "where c.session = ? and c.verdict = ''", (me,)).fetchall() if gate else []
+    with conn:  # asked for at one stop only; without an answer by the next one, another conversation is asked
+        passed = [x for x in links if rules.mark(conn, me, f"stop:{x[0]}>{x[1]}") > 1]
+        for x in passed:
+            rules.pass_link_on(conn, x[0], x[1], me)
+    links = [x for x in links if x not in passed]
     # What was closed, switched or put away has to reach the owner, also with the stop check off. The program shows `systemMessage` to them itself;
     # the agent is asked once too, unless its answer says it already. What nobody told within half an hour, the next conversation tells.
     half_an_hour = conn.execute("select strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-30 minutes')").fetchone()[0]
@@ -598,14 +609,12 @@ def on_stop(conn, me: str, t: str, answer: str = "") -> None:
         if show:
             print(json.dumps(show, ensure_ascii=False))
         return
-    what = ",".join([r["id"] for r in mine] + [h[0] for h in held] + [c["id"] for c in clashes] + [f"{x[0]}>{x[1]}" for x in links])
+    what = ",".join([r["id"] for r in mine] + [h[0] for h in held] + [c["id"] for c in clashes])
     with conn:
         conn.execute("insert into gate_blocks (session, what, times) values (?, ?, 1) on conflict(session, what) do update set times = times + 1", (me, what))
         conn.executemany("insert or ignore into gate_blocks (session, what, times) values (?, ?, 1)", [(me, f"twice:{o[0]}") for o in twice])
     times = conn.execute("select times from gate_blocks where session = ? and what = ?", (me, what)).fetchone()[0]
-    if links and times > 1 and not mine and not held and not clashes and not twice and not done_on:  # a second look at links is asked for once
-        return
-    if times > rules.MAX_BLOCKS and not twice and not done_on:
+    if what and times > rules.MAX_BLOCKS and not twice and not done_on and not links:
         print(json.dumps({"systemMessage": f"Master Plan: still open, goes to the next conversation that is active: {what}"}, ensure_ascii=False))
         return
     n = len(mine) + len(held) + len(clashes) + len(links)  # the program shows this text to the owner too, so it starts with a line for them
@@ -628,7 +637,7 @@ def on_stop(conn, me: str, t: str, answer: str = "") -> None:
         if times == rules.MAX_BLOCKS:
             lines.append("If one of them cannot be settled now, tell the owner in one line which one stays open; another conversation will be stopped for it.")
     if links:
-        lines.append(f"Links you were asked to look at: {', '.join(f'{x[0]} to {x[1]}' for x in links[:8])}. For each: {t} link R-… T-… --by {me} --right or --wrong, with --why \"…\".")
+        lines.append(f"Links you were asked to look at: {', '.join(f'{x[0]} to {x[1]}' for x in links[:8])}. For each: {t} link R-… T-… --by {me} --right or --wrong, with --why \"…\", or --cannot with --why if you may not or cannot answer here. {ONE_BY_ONE}")
     if held:
         lines.append("Tasks you hold with no word on where they stand since the owner's last message:")
         lines += [f"- {h[0]}: {plan_db.one_line(h[1], 120)}" for h in held[:8]]
