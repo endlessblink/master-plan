@@ -633,6 +633,31 @@ def details(conn, tid: str) -> dict:
     return dict(r) if r else {"task_id": tid, "parent": None, "details": "", "done_when": "", "due": None, "priority_raw": None}
 
 
+def pack(conn, root: Path, tid: str) -> dict:
+    """All a conversation needs to begin with this task and nothing else: what the owner wrote, whole, when it counts as done, what it
+    waits for, and the files its earlier commits touched. Without it a new conversation has to look for the owner's words, or ask again."""
+    d = details(conn, tid)
+    said = conn.execute("select r.id, r.at, r.text from request_tasks q join requests r on r.id = q.request_id where q.task_id = ? "
+                        "and r.source in ('typed', 'reported') order by r.at", (tid,)).fetchall()
+    out = {"done_when": d["done_when"], "details": d["details"], "due": d["due"],
+           "the_owner_wrote": [{"id": r[0], "at": r[1], "text": r[2] if len(r[2]) <= 4000 else r[2][:4000] + f"… (cut; whole: requests {r[0]})"} for r in said[-6:]],
+           "earlier_messages": ", ".join(r[0] for r in said[:-6]),
+           "part_of": f"{d['parent']} {title_of(conn, d['parent'])}" if d["parent"] else "",
+           "waits_for": [f"{x[0]} {x[1]}" for x in conn.execute("select t.id, t.title from deps p join tasks t on t.id = p.depends_on where p.task_id = ? and t.status not in ('done', 'dropped')", (tid,))],
+           "files": files_of(root, tid)}
+    return {k: v for k, v in out.items() if v}
+
+
+def files_of(root: Path, tid: str) -> list:
+    """The files of the last commits that name this task."""
+    try:
+        r = subprocess.run(["git", "-C", str(root), "log", "--all", "-n", "5", "-E", f"--grep=(^|[^A-Za-z0-9-]){re.escape(tid)}($|[^0-9])", "--name-only", "--format="],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return list(dict.fromkeys(filter(None, r.stdout.splitlines())))[:15] if r.returncode == 0 else []
+
+
 def set_details(conn, tid: str, **changes) -> None:
     conn.execute("insert or ignore into task_details (task_id) values (?)", (tid,))
     for k, v in changes.items():

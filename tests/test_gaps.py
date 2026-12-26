@@ -862,6 +862,37 @@ class Chat(test_plan.Elsewhere):
         self.assertIn("paint the roof red", r["reason"])
         self.assertNotIn("fence", r["reason"])
 
+    def test_a_task_that_is_taken_comes_whole(self):
+        """A new conversation has nothing but this: it must not have to ask the owner again."""
+        words = "please paint the fence blue, the side to the street first, and keep the old brush"
+        self.hook("UserPromptSubmit", prompt=words)
+        self.mp("settle", "R-001", "--by", A, "--task", "Paint the fence blue :: the street side is blue")
+        self.mp("task", "Buy blue paint", "--done-when", "two cans stand in the shed", "--by", A)
+        self.mp("edit", "T-001", "--details", "the shed key hangs in the hall", "--by", A, "--why", "it was asked for")
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        (self.root / "fence.txt").write_text("blue", encoding="utf-8")
+        (self.root / "other.txt").write_text("x", encoding="utf-8")
+        for name, text in (("fence.txt", "T-001: first coat"), ("other.txt", "T-0010 and NOT-T-001 are something else")):
+            subprocess.run(["git", "add", name], cwd=self.root, check=True)
+            subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "-qm", text], cwd=self.root, check=True)
+        for got in (self.mp("show", "T-001"), self.mp("claim", "T-001", "--by", B)):
+            self.assertEqual([x["text"] for x in got["the_owner_wrote"]], [words])
+            self.assertEqual(got["done_when"], "the street side is blue")
+            self.assertEqual(got["details"], "the shed key hangs in the hall")
+            self.assertEqual(got["files"], ["fence.txt"])
+        self.assertNotIn("the_owner_wrote", self.mp("claim", "T-001", "--by", B), "a second time it is only renewed")
+        self.mp("release", "T-001", "--by", B, "--note", "one coat is on, the gate is left")
+        got = self.mp("next", "--by", "claude:cccc3333")
+        self.assertEqual(got["last_note"], "one coat is on, the gate is left")
+        self.assertEqual([x["text"] for x in got["the_owner_wrote"]], [words])
+
+    def test_a_task_nobody_asked_for_says_nothing_empty(self):
+        self.mp("task", "Buy blue paint", "--done-when", "two cans stand in the shed", "--by", A)
+        got = self.mp("show", "T-001")
+        self.assertEqual(got["done_when"], "two cans stand in the shed")
+        for k in ("the_owner_wrote", "files", "waits_for", "part_of", "due"):
+            self.assertNotIn(k, got)
+
     def test_one_command_settles_several_messages(self):
         for x in ("the fence needs paint", "and the paint has to be blue", "and paint it before Friday"):
             self.hook("UserPromptSubmit", prompt=x)

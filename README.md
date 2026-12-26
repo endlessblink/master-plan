@@ -120,6 +120,7 @@ A real claude.ai cloud thread has not been tried yet; the tests use the real com
 | Command | What it does |
 | --- | --- |
 | `today` | what is open, most urgent first |
+| `show T-012` | the whole task: your words, when it counts as done, the notes, its files. `claim` and `next` return the same |
 | `requests`, `settle R-012 R-013` | your messages, and what became of each (several with the same answer in one command) |
 | `report`, `compare` | bring in a message from the chat; find the ones that were never recorded |
 | `task`, `edit`, `drop` | add, change or give up a task |
