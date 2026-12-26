@@ -240,9 +240,9 @@ def is_ack(text: str) -> bool:
 
 
 def plain(text: str) -> str:
-    """The words alone: the same message names its files differently in each conversation, or not at all."""
+    """The words alone: the same message names its files, and the message it answers, differently in each conversation or not at all."""
     from hook import NO_WORDS
-    return " ".join(re.sub(r"<attachment\b[^>]*>|</attachment>|@\"[^\"\n]+\"", " ", (text or "").replace(NO_WORDS, " ")).split())
+    return " ".join(re.sub(r"</?(?:attachment|reply-to)\b[^>]*>|@\"[^\"\n]+\"", " ", (text or "").replace(NO_WORDS, " ")).split())
 
 
 def expect(conn, message: str, session: str) -> dict | None:
