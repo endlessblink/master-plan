@@ -352,10 +352,9 @@ class Local3(tp.Case):
     def test_g03_due_by_the_owners_date(self):
         far=datetime.now(timezone(timedelta(hours=14))).date().isoformat()
         self.mp("task","Pay the bill","--done-when","the bill is paid","--due",far,"--by",A)
-        env={"TZ":"Etc/GMT+12"}
-        self.assertNotIn("Due today",self.mp("today",env=env))
-        c=sqlite3.connect(self.root/".watchpost"/"db.sqlite"); c.execute("insert into plan_meta(key,value) values('utc_offset','840')"); c.commit(); c.close()
-        self.assertIn("Due today",self.mp("today",env=env),"the owner's computer said where they are, and it stands on a server elsewhere")
+        for minutes,due in (("-720",False),("840",True)):  # the two ends of the world never have the same date, whatever this computer's clock and zone are
+            c=sqlite3.connect(self.root/".watchpost"/"db.sqlite"); c.execute("insert or replace into plan_meta(key,value) values('utc_offset',?)",(minutes,)); c.commit(); c.close()
+            for tz in ("UTC","XXX12","XXX-12"): self.assertEqual("Due today" in self.mp("today",env={"TZ":tz}),due,"the owner's computer said where they are, and it stands on a server elsewhere")
     def test_g04_order_after_999(self):
         c=sqlite3.connect(self.root/".watchpost"/"db.sqlite"); c.execute("insert into tasks(id,title,created_at,updated_at) select 'T-999','a','2026-12-25T00:00:00Z','2026-12-25T00:00:00Z'"); c.commit(); c.close()
         self.ready_task("newer"); o=self.mp("today"); self.assertLess(o.index("T-999"),o.index("T-1000"))
