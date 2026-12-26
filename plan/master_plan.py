@@ -793,7 +793,7 @@ def cmd_link(args, root: Path) -> int:
     with plan_db.open_db(root) as conn:
         need_rules(conn)
         with conn:
-            out = rules.check_link(conn, args.id, args.task, args.by, args.right, args.why)
+            out = rules.pass_link_on(conn, args.id, args.task, args.by, args.why or "no") if args.cannot else rules.check_link(conn, args.id, args.task, args.by, args.right, args.why)
         plan_db.render_markdown(conn, root)
     return say({"ok": True, **out, **({"next": "nothing carries this message now: settle it with the right task"} if out["state"] == "new" else {})})
 
@@ -878,6 +878,13 @@ def cmd_settle(args, root: Path) -> int:
     with plan_db.open_db(root) as conn:
         need_rules(conn)
         r = rules.request(conn, args.id)
+        if args.cannot is not None:
+            if args.task or args.link or args.answered or args.nothing:
+                raise Refused("refused: --cannot stands on its own: either this conversation settles the message, or another one gets it")
+            with conn:
+                out = rules.pass_message_on(conn, r["id"], args.by, args.cannot)
+            plan_db.render_markdown(conn, root)
+            return say({"ok": True, **out})
         with conn:
             ids = []
             own = rules.meta(conn, "messages_only") == "on"
@@ -1016,6 +1023,9 @@ def cmd_today(args, root: Path) -> int:
     with plan_db.open_db(root) as conn:
         need_rules(conn)
         print("\n".join(overview(conn, args.by or "", limit=20)))
+        if seen := rules.unanswered_links(conn):
+            print(f"Links between a message and a task that were looked at, but no answer was saved ({len(seen)}). What was seen may stand only in that conversation; read each again:")
+            print("\n".join(f"- {x}" for x in seen[:20]))
     return 0
 
 
@@ -1448,6 +1458,7 @@ def add_commands(sub) -> None:
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--right", action="store_true")
     g.add_argument("--wrong", action="store_true")
+    g.add_argument("--cannot", action="store_true", help="you were asked and may not or cannot answer in this conversation: another one is asked, nothing changes")
     p.add_argument("--why", required=True)
     by(p)
     p.set_defaults(fn=cmd_link)
@@ -1480,6 +1491,7 @@ def add_commands(sub) -> None:
     p.add_argument("--link", action="append", default=[], help="a task that already covers it (repeat)")
     p.add_argument("--answered", help="what you answered")
     p.add_argument("--nothing", help="why there is nothing to do")
+    p.add_argument("--cannot", metavar="WHY", help="another conversation left it and it cannot be settled in this one either: the next one gets it")
     p.add_argument("--covers", help="how several listed things were grouped")
     p.add_argument("--because", help="when it was refused and is right: how the task does what the message asks, or why nothing is left to do")
     p.add_argument("--priority", default="P2", choices=("P0", "P1", "P2", "P3"))

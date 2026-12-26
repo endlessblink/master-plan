@@ -391,7 +391,28 @@ def take_over(conn, session: str, limit: int = 3) -> list[dict]:
             and not conn.execute("select 1 from request_also where request_id = ? and session = ?", (r["id"], session)).fetchone()][:limit]
     for r in mine:
         conn.execute("insert into request_also (request_id, session, at) values (?, ?, ?)", (r["id"], session, now_iso()))
+        mark(conn, session, f"took:{r['id']}")
     return mine
+
+
+def mark(conn, session: str, what: str) -> int:
+    """How often this conversation was asked for that, this time included."""
+    conn.execute("insert into gate_blocks (session, what, times) values (?, ?, 1) on conflict(session, what) do update set times = times + 1", (session, what))
+    return conn.execute("select times from gate_blocks where session = ? and what = ?", (session, what)).fetchone()[0]
+
+
+def pass_message_on(conn, rid: str, by: str, why: str) -> dict:
+    """What another conversation left, and this one cannot settle here either. What the owner wrote to this conversation itself stays with it."""
+    r = request(conn, rid)
+    if not conn.execute("select 1 from request_also a join gate_blocks g on g.session = a.session and g.what = 'took:' || a.request_id "
+                        "where a.request_id = ? and a.session = ? and a.settled_at is null", (r["id"], by)).fetchone():
+        raise Refused(f"refused: {r['id']} was written to this conversation, or is not with it. --cannot is only for what another conversation left open. "
+                      "Settle it, or tell the owner in one line why it stays open")
+    if not says_something(why):
+        raise Refused("refused: --cannot needs a real sentence: why it cannot be settled here")
+    conn.execute("update request_also set settled_at = ? where request_id = ? and session = ?", (now_iso(), r["id"], by))
+    event(conn, r["id"], "passed", None, None, by, why)
+    return {"id": r["id"], "state": r["state"], "passed_on": True}
 
 
 # ---------- a second look at every link ----------
@@ -402,21 +423,51 @@ def linked_by(conn, rid: str) -> set[str]:
 
 
 def unchecked_links(conn) -> list[dict]:
-    """Links of the last week that no other conversation confirmed, oldest first. One that was handed out and not answered counts again."""
-    rows = conn.execute("select q.request_id, q.task_id, r.text, r.note, t.title, d.done_when, r.closed_at from request_tasks q join requests r on r.id = q.request_id "
+    """Links of the last week that no other conversation confirmed: first those nobody was asked about, then the oldest.
+    One that was handed out and not answered counts again, and stays past that week."""
+    asked = "(select count(*) from gate_blocks g where g.what = 'link:' || q.request_id || '>' || q.task_id)"
+    rows = conn.execute(f"select q.request_id, q.task_id, r.text, r.note, t.title, d.done_when, r.closed_at, {asked} + (c.at is not null) as asked from request_tasks q join requests r on r.id = q.request_id "
                         "left join tasks t on t.id = q.task_id left join task_details d on d.task_id = q.task_id "
                         "left join link_checks c on c.request_id = q.request_id and c.task_id = q.task_id "
-                        "where r.source in ('typed', 'reported') and r.state != 'new' and r.closed_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-7 days') and coalesce(c.verdict, '') = '' "
-                        "and (c.at is null or c.at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)) order by r.closed_at", (QUIET,)).fetchall()
-    return [{"request": x[0], "task": x[1], "text": x[2], "title": x[4] or x[3], "done_when": x[5] or "", "closed_at": x[6]} for x in rows]
+                        "where r.source in ('typed', 'reported') and r.state != 'new' and (r.closed_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-7 days') or asked) and coalesce(c.verdict, '') = '' "
+                        "and (c.at is null or c.at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)) order by asked, r.closed_at", (QUIET,)).fetchall()
+    return [{"request": x[0], "task": x[1], "text": x[2], "title": x[4] or x[3], "done_when": x[5] or "", "closed_at": x[6], "asked": x[7]} for x in rows]
 
 
-def hand_out_links(conn, session: str, limit: int = 5) -> list[dict]:
-    """A few links for this conversation to look at; never its own, and not more often than every three hours in the whole project."""
+def unanswered_links(conn) -> list[str]:
+    """A conversation looked at these and its answer was not saved, so what it saw may stand only there: a line for each."""
+    out = []
+    for x in unchecked_links(conn) if on(conn, "second_look") else []:
+        if x["asked"]:
+            why = conn.execute("select reason from plan_events where task_id = ? and action = 'passed' and new_status = ? order by id desc limit 1", (x["request"], x["task"])).fetchone()
+            out.append(f"{x['request']} \"{' '.join(x['text'].split())[:160]}\" → {x['task']} {' '.join((x['title'] or '').split())[:120]}" + (f". It was passed on: {why[0][:200]}" if why else ""))
+    return out
+
+
+def pass_link_on(conn, rid: str, tid: str, session: str, why: str = "") -> dict:
+    """This conversation gives no answer about the link, so the next one is asked; nothing about the link changes."""
+    r = request(conn, rid)
+    if not conn.execute("select 1 from link_checks where request_id = ? and task_id = ? and session = ? and verdict = ''", (r["id"], tid, session)).fetchone():
+        raise Refused(f"refused: you were not asked about {r['id']} and {tid}")
+    if why:
+        if not says_something(why):
+            raise Refused("refused: --why needs a real sentence: why it cannot be answered here, and what you saw")
+        set_meta(conn, "links_asked_at", "")
+        event(conn, r["id"], "passed", None, tid, session, why)
+    conn.execute("delete from link_checks where request_id = ? and task_id = ?", (r["id"], tid))
+    return {"id": r["id"], "task": tid, "state": r["state"], "passed_on": True}
+
+
+def hand_out_links(conn, session: str, limit: int = 2) -> list[dict]:
+    """A few links for this conversation to look at; never its own, never the same one twice, and not more often than every three hours in the whole project."""
     if conn.execute("select ? > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-3 hours')", (meta(conn, "links_asked_at") or "",)).fetchone()[0]:
         return []
     out = [x for x in unchecked_links(conn) if session not in linked_by(conn, x["request"])
-           and not conn.execute("select 1 from request_also where request_id = ? and session = ? and settled_at is null", (x["request"], session)).fetchone()][:limit]
+           and not conn.execute("select 1 from request_also where request_id = ? and session = ? and settled_at is null", (x["request"], session)).fetchone()
+           and not conn.execute("select 1 from gate_blocks where session = ? and what = ? union select 1 from link_checks where session = ? and request_id = ? and task_id = ?",
+                                (session, f"link:{x['request']}>{x['task']}", session, x["request"], x["task"])).fetchone()][:limit]
+    for x in out:
+        mark(conn, session, f"link:{x['request']}>{x['task']}")
     if out:
         set_meta(conn, "links_asked_at", now_iso())
         conn.executemany("insert into link_checks (request_id, task_id, session, at) values (?, ?, ?, ?) on conflict(request_id, task_id) do update set session = excluded.session, at = excluded.at",
