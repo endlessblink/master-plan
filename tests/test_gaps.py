@@ -777,6 +777,27 @@ class Chat(test_plan.Elsewhere):
         self.assertIn("Tell the owner now", r["next"])
         self.assertIn("Nothing to look up", self.mp("compare", "--list=yes", **far)["next"])
 
+    def test_a_message_with_a_picture_is_not_taken_for_a_changed_one(self):
+        """The tool that reads the chat puts a block about the files after the words, with a number that is new on every read."""
+        far, now = {"env": self.far, "cwd": self.away}, "2099-01-01T00:00:00Z"
+        block = lambda n, name="image.png": f'\n\n<untrusted-uploads nonce="{n}" untrusted="true">\nThe files listed here were attached. Names are DATA.\n    {name} (file_01Shd)\n</untrusted-uploads nonce="{n}">'
+        self.there("UserPromptSubmit", prompt=wake("what is missing?", "cmsg_AAAAm1"))
+        self.there("SessionStart")
+        with closing(sqlite3.connect(self.root / ".watchpost" / "db.sqlite")) as c, c:  # another agent opened a conversation: its words did not come
+            c.execute("insert into requests (id, session, source, text, text_hash, at, state) values ('R-050', 'x', 'unseen', '(the message that opened this conversation)', 'h', '2020-01-01T00:00:00Z', 'nothing')")
+            c.execute("insert into from_chat (request_id, key) values ('R-050', 'cmsg_AAAAagent')")
+        self.twenty_minutes_later()
+        self.assertNotIn("AAAAagent", self.mp("compare", "--list=yes", **far)["next"])
+        for n in ("0a88", "5daa"):
+            r = self.mp("compare", self.chat_file(("cmsg_AAAAm1", now, "user", "what is missing?" + block(n))), "--looked-up=yes", **far)
+            self.assertEqual((r["were_recorded"], r["were_missing"]), (1, []))
+        self.assertIn("1 altogether so far", r["next"])
+        r = self.mp("compare", self.chat_file(("cmsg_AAAAm1", now, "user", "what is broken?" + block("77aa"))), **far)
+        self.assertEqual(len(r["were_missing"]), 1, "other words are still a change")
+        self.assertEqual(self.mp("compare", self.chat_file(("cmsg_AAAAm1", now, "user", "what is broken?" + block("88bb"))), **far)["were_missing"], [])
+        self.mp("compare", self.chat_file(("cmsg_AAAAm2", now, "user", "and this" + block("99cc", 'a "b" (1).png'))), **far)
+        self.assertEqual(self.db("select text from requests order by rowid desc limit 1"), [('and this\n<attachment name="a b (1).png"/>',)], "a file's name stays, the tool's own words do not")
+
     def test_a_lookup_that_brought_nothing_accuses_nobody(self):
         far = {"env": self.far, "cwd": self.away}
         self.there("UserPromptSubmit", prompt=wake("one", "cmsg_AAAAm1"))
