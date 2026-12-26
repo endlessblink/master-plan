@@ -42,7 +42,7 @@ def tool(root: Path | None = None) -> str:
 
 def config() -> dict:
     """This computer's settings. A damaged file is never read as "nothing is set": the last good copy is used, and without one it is an error."""
-    f = backup.home() / "config.json"
+    f, bad = backup.home() / "config.json", False
     for x in (f, f, f.with_name("config.before.json")):
         try:
             c = json.loads(x.read_text(encoding="utf-8"))
@@ -53,8 +53,11 @@ def config() -> dict:
         except FileNotFoundError:
             continue
         except (OSError, ValueError):
+            bad = True
             time.sleep(0.05)
     if f.exists():
+        if not bad:  # another program saved the first settings since they were looked for
+            return config()
         raise Refused(f"refused: the settings of master-plan on this computer cannot be read ({f}), and there is no copy of them. Nothing was changed.")
     return {}
 

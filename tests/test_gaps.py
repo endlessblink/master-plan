@@ -640,6 +640,25 @@ class Chat(test_plan.Elsewhere):
         self.mp("undo", "R-002", "--why", "the owner says they wrote it", **far)
         self.no("rule", "stop_gate", "off", "--request", "R-002", "--by", A, says="turn off the stop check in")
 
+    def test_the_first_settings_saved_in_between_are_not_taken_for_damaged(self):
+        """Two programs connect the first chat at once: one looks for the settings just before the other saves them."""
+        code = """if True:
+            import pathlib, sys
+            sys.path.insert(0, sys.argv[1])
+            import backup, door, master_plan
+            real = pathlib.Path.read_text
+            def late(self, *a, **k):
+                if self.name == 'config.before.json' and not self.exists():
+                    door.save({'channels': {'chan_A': '/a'}})
+                    raise FileNotFoundError(self)
+                return real(self, *a, **k)
+            pathlib.Path.read_text = late
+            print(master_plan.config())
+            """
+        home = self.tmp / "new-home"
+        r = subprocess.run([sys.executable, "-c", code, str(test_plan.PLAN)], env={**self.env, "MASTER_PLAN_HOME": str(home)}, capture_output=True, text=True)
+        self.assertEqual(r.stdout.strip(), "{'channels': {'chan_A': '/a'}}", r.stderr[-600:])
+
     def test_an_answer_on_a_card_is_not_taken_for_a_strangers(self):
         """In the chat it is an agent's record of the choice, without words, so reading the chat never shows it as the owner's."""
         far, now = {"env": self.far, "cwd": self.away}, "2099-01-01T00:00:00Z"
