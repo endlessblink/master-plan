@@ -596,6 +596,13 @@ class Chat(test_plan.Elsewhere):
         self.assertIn("nothing was compared", self.mp("compare", self.chat_file(name="none.json"), **far)["warning"])
         self.no("compare", str(self.tmp / "no-such-file"), says="refused", **far)
 
+    def test_an_answer_to_a_message_is_not_taken_for_a_changed_one(self):
+        """The hook sees which message was answered, the chat tools give the words alone."""
+        self.there("UserPromptSubmit", prompt=wake('yes to both\n      <reply-to id="cmsg_AAAAm0" author-id="cse_1" to-you="true"></reply-to>', "cmsg_AAAAm1"))
+        r = self.mp("compare", self.chat_file(("cmsg_AAAAm1", "2099-01-01T00:00:00Z", "user", "yes to both")), env=self.far, cwd=self.away)
+        self.assertEqual((r["were_recorded"], r["were_missing"]), (1, []))
+        self.assertEqual(len(self.mp("compare", self.chat_file(("cmsg_AAAAm1", "2099-01-01T00:00:00Z", "user", "yes to one only")), env=self.far, cwd=self.away)["were_missing"]), 1)
+
     def twenty_minutes_later(self):
         with closing(sqlite3.connect(self.root / ".watchpost" / "db.sqlite")) as c, c:
             c.execute("update requests set at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-20 minutes')")
