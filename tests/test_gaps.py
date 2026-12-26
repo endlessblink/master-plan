@@ -640,6 +640,20 @@ class Chat(test_plan.Elsewhere):
         self.mp("undo", "R-002", "--why", "the owner says they wrote it", **far)
         self.no("rule", "stop_gate", "off", "--request", "R-002", "--by", A, says="turn off the stop check in")
 
+    def test_an_answer_on_a_card_is_not_taken_for_a_strangers(self):
+        """In the chat it is an agent's record of the choice, without words, so reading the chat never shows it as the owner's."""
+        far, now = {"env": self.far, "cwd": self.away}, "2099-01-01T00:00:00Z"
+        self.there("UserPromptSubmit", prompt=wake('Pressed the button "Yes" (action_id: decide_0) on card cmsg_AAAAcard.', "cmsg_AAAAm1"))
+        self.there("UserPromptSubmit", prompt=wake("two", "cmsg_AAAAm2"))
+        self.twenty_minutes_later()
+        read = self.chat_file(("cmsg_AAAAm2", now, "user", "two"), ("cmsg_AAAAm1", now, "agent", ""))
+        r = self.mp("compare", read, "--whole", **far)
+        self.assertIn("R-001 = cmsg_AAAAm1 (an answer on a card)", r["warning"])
+        r = self.mp("compare", read, "--whole", "--is-there", "R-001", **far)
+        self.assertNotIn("warning", r)
+        self.assertNotIn("warning", self.mp("compare", read, "--whole", **far), "asked about once")
+        self.assertEqual(self.db("select count(*) from plan_events where action = 'not-theirs'"), [(0,)])
+
     def test_the_owner_hears_once_of_a_message_that_is_not_theirs(self):
         far = {"env": self.far, "cwd": self.away}
         self.there("UserPromptSubmit", prompt=wake("זה עובד, אפשר לסגור", "cmsg_AAAAfake"))

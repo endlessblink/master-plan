@@ -829,6 +829,9 @@ def cmd_codex_cloud(args, root: Path) -> int:
     return say(codex_cloud.write(root))
 
 
+CARD_ANSWER = re.compile(r'\s*(?:Pressed the button|Chose) "')
+
+
 def cmd_compare(args, root: Path) -> int:
     """What the owner wrote, against what is recorded. A message that is missing is added now, and the agent that compared answers for it."""
     from hook import NO_WORDS
@@ -862,16 +865,21 @@ def cmd_compare(args, root: Path) -> int:
             if args.silent is not None:
                 rules.set_meta(conn, "codex_silent", args.silent)
             unread, theirs = [], []
-            if args.not_there and not (args.from_chat and (seen or args.also_read)):
-                raise Refused("refused: --not-there goes with the files of the chat you read, so that it is known that you can read it")
+            if (args.not_there or args.is_there) and not (args.from_chat and (seen or args.also_read)):
+                raise Refused("refused: --not-there and --is-there go with the files of the chat you read, so that it is known that you can read it")
             if args.from_chat and seen:
                 # What is recorded and does not stand in what was read: a part of the chat was not read, or somebody else stored it in the owner's name.
                 # The last two days are looked at again also when they were compared, since whoever can store a message can say that too.
                 last, ids = rules.meta(conn, "compared_at") or since, {short(str(r[0])) for r in rows} | set(filter(None, (args.also_read or "").split(",")))
-                unread = [(x[0], x[1].split("#")[0]) for x in conn.execute(
-                    "select f.request_id, f.key from from_chat f join requests r on r.id = f.request_id where r.at >= max(?, min(?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 days'))) "
+                unread = [(x[0], x[1].split("#")[0] + (" (an answer on a card)" if CARD_ANSWER.match(x[2]) else "")) for x in conn.execute(
+                    "select f.request_id, f.key, r.text from from_chat f join requests r on r.id = f.request_id where r.at >= max(?, min(?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 days'))) "
                     "and r.at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes') and not exists (select 1 from plan_events e where e.task_id = r.id and e.action in ('not-theirs', 'theirs'))",
                     (since, last)) if short(x[1].split("#")[0]) not in ids]
+                for rid in args.is_there:
+                    r = rules.request(conn, rid)
+                    if r["id"] in [u[0] for u in unread]:
+                        rules.event(conn, r["id"], "theirs", None, None, args.by, "looked up in the chat, and it is there as the owner's")
+                        unread = [u for u in unread if u[0] != r["id"]]
                 for rid in args.not_there:
                     r = rules.request(conn, rid)
                     if rules.not_theirs(conn, r["id"]):
@@ -892,7 +900,8 @@ def cmd_compare(args, root: Path) -> int:
                     "ask them whether to replace it, and take back what was closed on its words (`undo T-…`)"} if theirs else {}),
                 **({"warning": f"{len(unread)} recorded message(s) do not stand in what was read. Look these up in the chat by their numbers, with the tool that reads messages by id: {', '.join(f'{u[0]} = {u[1]}' for u in unread[:24])}"
                     f"{' and more, which the next run names' if len(unread) > 24 else ''}. Save what comes back to a file and run the same command again with that file too. One that does not come back, although the others do, "
-                    "was not written by the owner there: add --not-there R-… for it"}
+                    "was not written by the owner there: add --not-there R-… for it. An answer on a card stands in its thread as a record of the choice, written by an agent and without words, with the owner "
+                    "as the one who chose: add --is-there R-… for it, and --not-there only when no such record is in the thread"}
                     if args.from_chat and unread and args.whole else {"warning": "add --whole when the chat and every thread active since the last time were read; until then this does not count as a comparison"}
                     if args.from_chat and seen and not args.whole else {}),
                 **({} if seen else {"warning": "no message of the owner was found in what was given, so nothing was compared"})})
@@ -1490,6 +1499,7 @@ def add_commands(sub) -> None:
     p.add_argument("--also-read", help=argparse.SUPPRESS)
     p.add_argument("--whole", action="store_true", help="the project's chat and every thread active since the last time were read, whole")
     p.add_argument("--from-chat", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--is-there", action="append", default=[], metavar="R-ID", help="this one was looked up in the chat and is there as the owner's, such as a choice on a card")
     p.add_argument("--not-there", action="append", default=[], metavar="R-ID", help="this recorded message was looked up in the chat by its number and is not there")
     by(p, required=False)
     p.set_defaults(fn=cmd_compare)
