@@ -575,6 +575,10 @@ def cmd_undo(args, root: Path) -> int:
         tid = args.id.upper()
         if tid.startswith("R"):
             r = rules.request(conn, tid)
+            if rules.not_theirs(conn, tid):
+                with conn:
+                    rules.event(conn, tid, "theirs", None, None, args.by, args.why)
+                return say({"ok": True, "id": tid, "status": r["state"], "next": f"{tid} counts as the owner's again"})
             if r["state"] not in ("nothing", "answered"):
                 raise Refused(f"refused: {tid} was not put away without a task (it is {r['state']})")
             with conn:
@@ -857,18 +861,38 @@ def cmd_compare(args, root: Path) -> int:
                     missing.append({"id": r["id"], "at": at, "text": plan_db.one_line(r["text"], 200)})
             if args.silent is not None:
                 rules.set_meta(conn, "codex_silent", args.silent)
-            unread = []
+            unread, theirs = [], []
+            if args.not_there and not (args.from_chat and (seen or args.also_read)):
+                raise Refused("refused: --not-there goes with the files of the chat you read, so that it is known that you can read it")
             if args.from_chat and seen:
-                # What is recorded since the last time and does not stand in what was read shows that something was not read.
+                # What is recorded and does not stand in what was read: a part of the chat was not read, or somebody else stored it in the owner's name.
+                # The last two days are looked at again also when they were compared, since whoever can store a message can say that too.
                 last, ids = rules.meta(conn, "compared_at") or since, {short(str(r[0])) for r in rows} | set(filter(None, (args.also_read or "").split(",")))
-                unread = [x[0] for x in conn.execute("select f.request_id, f.key from from_chat f join requests r on r.id = f.request_id where r.at >= ? and r.at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes')",
-                                                     (last,)) if short(x[1].split("#")[0]) not in ids]
+                unread = [(x[0], x[1].split("#")[0]) for x in conn.execute(
+                    "select f.request_id, f.key from from_chat f join requests r on r.id = f.request_id where r.at >= max(?, min(?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 days'))) "
+                    "and r.at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes') and not exists (select 1 from plan_events e where e.task_id = r.id and e.action in ('not-theirs', 'theirs'))",
+                    (since, last)) if short(x[1].split("#")[0]) not in ids]
+                for rid in args.not_there:
+                    r = rules.request(conn, rid)
+                    if rules.not_theirs(conn, r["id"]):
+                        continue
+                    if r["id"] not in [u[0] for u in unread]:
+                        raise Refused(f"refused: {r['id']} stands in what you read, is not from the chat, or was looked up before")
+                    done = [e[0] for e in conn.execute("select distinct task_id from plan_events where action in ('doubt', 'approve', 'drop') and task_id like 'T-%' and reason like ?", (f"%in {r['id']}",))]
+                    rules.event(conn, r["id"], "not-theirs", None, None, args.by, f"{r['id']} is stored in the owner's name but does not stand in the chat: \"{plan_db.one_line(r['text'], 160)}\""
+                                + (f". Closed on its words: {', '.join(done)}" if done else ""))
+                    theirs.append({"id": r["id"], "at": r["at"], "text": plan_db.one_line(r["text"], 200), "closed_on_its_words": done})
+                unread = [u for u in unread if u[0] not in [x["id"] for x in theirs]]
                 if args.whole and not unread:
                     rules.set_meta(conn, "compared_at", rules.now_iso())
         plan_db.render_markdown(conn, root)
     return say({"ok": True, "owner_messages_read": seen, "were_recorded": seen - len(missing), "were_missing": missing,
                 **({"next": "settle each of these like any other message"} if missing else {}),
-                **({"warning": f"{len(unread)} recorded message(s) do not stand in what was read ({', '.join(unread[:8])}), so a part of the chat was not read. Read the other threads and run it again"}
+                **({"not_the_owners": theirs, "next": "Tell the owner now, one line each: this message is stored in their name and is not in the chat. If they wrote it: `undo R-…`. If not, somebody has the key: "
+                    "ask them whether to replace it, and take back what was closed on its words (`undo T-…`)"} if theirs else {}),
+                **({"warning": f"{len(unread)} recorded message(s) do not stand in what was read. Look these up in the chat by their numbers, with the tool that reads messages by id: {', '.join(f'{u[0]} = {u[1]}' for u in unread[:24])}"
+                    f"{' and more, which the next run names' if len(unread) > 24 else ''}. Save what comes back to a file and run the same command again with that file too. One that does not come back, although the others do, "
+                    "was not written by the owner there: add --not-there R-… for it"}
                     if args.from_chat and unread and args.whole else {"warning": "add --whole when the chat and every thread active since the last time were read; until then this does not count as a comparison"}
                     if args.from_chat and seen and not args.whole else {}),
                 **({} if seen else {"warning": "no message of the owner was found in what was given, so nothing was compared"})})
@@ -960,7 +984,7 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
         out.append("Tell the owner in one line: " + " and ".join({"capture": "their messages are NOT recorded in this project", "stop_gate": "agents are not stopped when something is left open"}[k] for k in off)
                    + f", since the rule {' and '.join(off)} is off. If they want it back: `undo {off[0]}`.")
     stands = rules.in_force(conn)
-    news = [e for e in stands if e["action"] == "doubt" and rules.not_told(conn, e)]
+    news = [e for e in stands if e["action"] in ("doubt", "not-theirs") and rules.not_told(conn, e)]
     if news:
         out.append(f"Tell the owner, one line each: nobody told them yet that this was done on their words ({len(news)}):")
         out += [f"- {line(e['reason'], 300)}" for e in news[:limit]]
@@ -1466,6 +1490,7 @@ def add_commands(sub) -> None:
     p.add_argument("--also-read", help=argparse.SUPPRESS)
     p.add_argument("--whole", action="store_true", help="the project's chat and every thread active since the last time were read, whole")
     p.add_argument("--from-chat", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--not-there", action="append", default=[], metavar="R-ID", help="this recorded message was looked up in the chat by its number and is not there")
     by(p, required=False)
     p.set_defaults(fn=cmd_compare)
 

@@ -243,6 +243,19 @@ def seen(kind: str, event: str) -> None:
     f.write_text(json.dumps({"event": event, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}), encoding="utf-8")
 
 
+def channel_of(text: str, known) -> str | None:
+    """The claude.ai project a message came from, if it is one of the known ones."""
+    if not AUTOMATED_START.match(text[len(UPLOADS.match(text).group(0)):]):
+        return None
+    m = CHANNEL.search(text)
+    # A relay names no project; the messages it quotes do: their ids start with the project's.
+    quoted = [attr(a, "id") for _, a, _ in owner_inside(text)]
+    sent_to = THREAD.match(text)
+    ids = [sent_to.group(1)] if sent_to else [q[5:] for q in quoted if q.startswith("cmsg_")]
+    chan = m.group(1) if m else next((c for c in known if ids and len(ids) == (1 if sent_to else len(quoted)) and all(i.startswith(c[5:]) for i in ids)), None)
+    return chan if chan in known else None
+
+
 def route(p: dict, me: str) -> tuple:
     """(project folder, is this its first message here) for a session whose messages come from a known claude.ai project."""
     import backup
@@ -259,16 +272,8 @@ def route(p: dict, me: str) -> tuple:
         return (Path(kept), False) if not only or kept in known.values() else (None, False)
     except OSError:
         pass
-    text = str(p.get("prompt") or p.get("user_prompt") or "")
-    if not AUTOMATED_START.match(text[len(UPLOADS.match(text).group(0)):]):
-        return None, False
-    m = CHANNEL.search(text)
-    # A relay names no project; the messages it quotes do: their ids start with the project's.
-    quoted = [attr(a, "id") for _, a, _ in owner_inside(text)]
-    sent_to = THREAD.match(text)
-    ids = [sent_to.group(1)] if sent_to else [q[5:] for q in quoted if q.startswith("cmsg_")]
-    chan = m.group(1) if m else next((c for c in known if ids and len(ids) == (1 if sent_to else len(quoted)) and all(i.startswith(c[5:]) for i in ids)), None)
-    if chan not in known:
+    chan = channel_of(str(p.get("prompt") or p.get("user_prompt") or ""), known)
+    if not chan:
         return None, False
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_text(known[chan], encoding="utf-8")
@@ -552,6 +557,8 @@ def for_owner(what: str, hebrew: bool) -> str:
         return f"{m[1]} {m[2]} ירדה מהרשימה כי היא אותה עבודה כמו {m[3]} {m[4]}"
     if m := re.match(r"What you asked for in (T-\d+) was reworded: (.*)$", what):
         return f"הניסוח של {m[1]} שביקשת השתנה: {m[2]}"
+    if m := re.match(r"R-\d+ is stored in the owner's name but does not stand in the chat: (\".*\")(?:\. Closed on its words: (.*))?$", what):
+        return f"ברשימה שמורה הודעה בשמך שלא נמצאה בצ'אט: {m[1]}" + (f". נסגר לפיה: {m[2]}" if m[2] else "")
     if m := re.match(r"R-\d+ was put away without a task: (\".*\") \(", what):
         return f"ההודעה שלך {m[1]} נסגרה בלי משימה"
     if m := re.match(r"R-\d+ was answered without a task: (\".*\") \(", what):
@@ -590,7 +597,7 @@ def on_stop(conn, me: str, t: str, answer: str = "") -> None:
     # In a claude.ai project the owner sees only what the agent posts there: neither this program's line nor the agent's last words.
     unseen = bool(conn.execute("select 1 from from_chat f join requests r on r.id = f.request_id where r.session = ? union select 1 from from_chat f join request_also a on a.request_id = f.request_id where a.session = ? limit 1", (me, me)).fetchone())
     news = [e for e in news if unseen or not says_so(answer, rule(e), e["reason"] or "")]
-    done_on = [e for e in news if gate and (unseen or e["action"] == "doubt")]
+    done_on = [e for e in news if gate and (unseen or e["action"] in ("doubt", "not-theirs"))]
     hebrew = bool(re.search("[\u05d0-\u05ea]", " ".join(str(r[0]) for r in conn.execute("select text from requests where source = 'typed' order by rowid desc limit 5"))))
     show = {"systemMessage": ("מאסטר פלן, לידיעתך: " if hebrew else "Master Plan, so you know: ") + "; ".join(for_owner(plan_db.one_line(e["reason"], 400), hebrew) for e in news[:5])
             + (". אם זה לא נכון, אפשר לכתוב את זה והסוכן יבטל." if hebrew else ". If that is wrong, say so and the agent takes it back.")} if news else {}

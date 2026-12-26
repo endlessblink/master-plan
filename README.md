@@ -98,7 +98,14 @@ One message can reach both the main chat and the thread that was opened for it. 
 became of it, and sees what the other wrote. Settling it in one place does not hide it from the other.
 
 The door answers nothing without a key. Twenty wrong keys from one address within ten minutes shut that address out for a quarter of an
-hour. Every request is written to `door.log` beside the settings, without the words. `door --remove-key` closes a key at once.
+hour. Every request is written to `door.log` beside the settings, without the words: which key, which list, and whether it was opened.
+`door --remove-key` closes a key at once; its name stays known, so the log can say that somebody still tries it. `door --decoy <name>`
+makes a key that opens nothing. Leave it where nobody has a reason to look: whoever tries it gets the answer of a wrong key, and the log
+names the decoy.
+
+Whoever holds a real key can store a message in the owner's name. `compare`, which a conversation is asked for once a day, finds those:
+it names the recorded messages that do not stand in what was read, the agent looks each up in the chat by its number, and one that is not
+there is marked with `--not-there`. The owner is told once, and it counts as nobody's yes until they say that they wrote it (`undo R-…`).
 `door --key-link <name>` prints the address of a page that makes a new key and shows it once, so a key can be replaced from a phone
 without passing through a chat; the old key stops when the new one is shown.
 

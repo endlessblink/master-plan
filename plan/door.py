@@ -4,7 +4,9 @@
   master-plan door --new-key <name> --channel chan_...   make a key for the listed projects (printed once, stored as a hash)
   master-plan door --key-link <name> [--channel chan_...]  a page address that makes the key and shows it once, to whoever presses its
                                                          button within a day; an older key of that name stops at that moment
-  master-plan door --remove-key <name>
+  master-plan door --remove-key <name>                   the key opens nothing from now on; its name stays known, for the log
+  master-plan door --decoy <name>                        a key that opens nothing, to leave where nobody has a reason to look: whoever
+                                                         tries it gets the answer of a wrong key, and door.log says which decoy it was
   master-plan door --port <n>                            listen on this computer only; put https (a tunnel or a proxy) in front
 
   POST /hook   one hook event; the same hook.py runs here, against the project the conversation belongs to
@@ -12,7 +14,12 @@
 
 A conversation belongs to the project its first message came from (`setup --channel`). It cannot name a folder.
 Nothing is answered without a key. An address that keeps trying wrong keys is shut out for a while, and every request is written to
-door.log beside the settings: when, from where, which key, which event or command, the answer; never the words.
+door.log beside the settings, one line each, never the words:
+  at, from   when, and the address
+  key, kind  the key's name, and "active", "cancelled" or "decoy"; null for something that was never a key here
+  do, what   which event or command; session: the end of the conversation's id
+  list       the list it was for, also one this key does not open; null when it named none that is here
+  accepted   whether the key opened what was asked; answer: the number that was sent back
 """
 from __future__ import annotations
 
@@ -102,20 +109,28 @@ def save(c: dict) -> None:
 
 def new_key(c: dict, name: str, channels: list) -> str:
     key, was = "mp_" + secrets.token_urlsafe(32), c.setdefault("keys", {}).get(name) or {}
-    if was.get("sha256"):  # conversations that still hold it are no attack
-        c["replaced"] = [*(c.get("replaced") or []), was["sha256"]][-20:]
+    if was.get("sha256"):
+        cancel(c, name, was)
     c["keys"][name] = {**was, "sha256": digest(key), "channels": channels}
     return key
 
 
-def key_for(auth: str) -> tuple | None:
-    """The key's name and the projects it opens; None for no key or a wrong one."""
+def cancel(c: dict, name: str, was: dict) -> None:
+    """A key that stopped is still known by its print: conversations that hold it are no attack, and the log can say which key it was."""
+    c["replaced"] = [*(c.get("replaced") or []), {"name": name, "sha256": was["sha256"], "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}][-50:]
+
+
+def key_for(auth: str) -> tuple:
+    """(the key's name, its kind, the projects it opens, is it a computer's). The kind is None for no key and for one that was never made here."""
     import master_plan
-    got = digest(auth[7:].strip()) if auth.startswith("Bearer ") else ""
-    found = None
-    for name, k in (master_plan.config().get("keys") or {}).items():
+    c, got, found = master_plan.config(), digest(auth[7:].strip()) if auth.startswith("Bearer ") else "", (None, None, [], False)
+    for k in c.get("replaced") or []:
+        k = k if isinstance(k, dict) else {"sha256": k}  # until 3.0.2 only the print was kept
         if hmac.compare_digest(got, k["sha256"]):
-            found = (name, k["channels"], bool(k.get("computer")))
+            found = (k.get("name"), "cancelled", [], False)
+    for name, k in (c.get("keys") or {}).items():
+        if hmac.compare_digest(got, k["sha256"]):
+            found = (name, "decoy", [], False) if k.get("decoy") else (name, "active", k["channels"], bool(k.get("computer")))
     return found
 
 
@@ -142,14 +157,39 @@ def session_root(me: str, allowed: list) -> Path | None:
     return Path(root) if root in [known.get(c) for c in allowed] else None
 
 
+def meant(do: str, p: dict, allowed: list) -> tuple:
+    """(the name of the list a request is for, may the key open it), for the log only. A name always comes from the settings here, never from the request."""
+    import backup
+    import hook
+    import master_plan
+    known, argv, root = master_plan.config().get("channels") or {}, p.get("argv"), None
+    if do == "sync":
+        root = known.get(str(p.get("project")))
+    else:
+        me = str(p.get("session") or "") if do == "run" else hook.agent_of(cleaned(p)) or ""
+        with contextlib.suppress(OSError, ValueError):
+            root = (backup.home() / "sessions" / re.sub(r"[^A-Za-z0-9._-]", "_", me)).read_text(encoding="utf-8") if me else None
+        if not root and do == "hook":
+            c = cleaned(p)
+            root = known.get(hook.channel_of(c.get("prompt") or c.get("user_prompt") or "", known))
+        elif not root and isinstance(argv, list) and argv[:1] == ["report"] and len(allowed) == 1:
+            root = known.get(allowed[0])
+    return (Path(root).name, root in [known.get(x) for x in allowed]) if root else (None, do == "hook")
+
+
+def cleaned(p: dict) -> dict:
+    """What the hook here is given of an event: the known fields, and only text."""
+    clean = {k: p[k] for k in ("hook_event_name", "session_id", "prompt", "user_prompt", "agent_id", "delivery", "source", "quoted") if isinstance(p.get(k), str)}
+    if p.get("kind") == "codex":
+        clean["turn_id"] = "remote"
+    return clean
+
+
 def do_hook(p: dict, allowed: list) -> dict:
     import backup
     if p.get("hook_event_name") not in EVENTS:
         return {"out": ""}
-    clean = {k: p[k] for k in ("hook_event_name", "session_id", "prompt", "user_prompt", "agent_id", "delivery", "source", "quoted") if isinstance(p.get(k), str)}
-    if p.get("kind") == "codex":
-        clean["turn_id"] = "remote"
-    clean["cwd"] = str(backup.home() / "door")
+    clean = {**cleaned(p), "cwd": str(backup.home() / "door")}
     tool = str(p.get("tool") or "")[:400]
     r = child("hook.py", [], json.dumps(clean, ensure_ascii=False), {"MASTER_PLAN_TOOL_LINE": tool, "MASTER_PLAN_ONLY_CHANNELS": ",".join(allowed) or "-"})
     if r.stderr.strip():
@@ -209,9 +249,12 @@ class Door(BaseHTTPRequestHandler):
         pass
 
     body_read = False
+    key = kind = None
+    opened = True
 
     def answer(self, code: int, body: dict) -> None:
-        log(**{"from": self.who(), "key": self.key, "do": f"{self.command} {'/key/' if self.path.startswith('/key/') else self.path[:40]}", **self.what, "answer": code})
+        log(**{"from": self.who(), "key": self.key, "kind": self.kind, "do": f"{self.command} {'/key/' if self.path.startswith('/key/') else self.path[:40]}", "list": None, **self.what,
+               "accepted": code == 200 and self.opened, "answer": code})
         if self.command == "POST" and not self.body_read:  # refused before it was read: Windows would cut the line, and the caller would never see why
             with contextlib.suppress(OSError, ValueError):
                 self.connection.settimeout(2)
@@ -270,22 +313,20 @@ class Door(BaseHTTPRequestHandler):
 
     def allowed(self) -> list | None:
         """The projects this request may touch; None when it was already refused."""
-        self.key, self.what, auth = None, {}, self.headers.get("Authorization", "")
+        auth = self.headers.get("Authorization", "")
+        self.what, (self.key, self.kind, opens, self.computer) = {}, key_for(auth)
         if self.headers.get("X-Forwarded-Proto", "https").split(",")[-1].strip().lower() != "https":
             self.answer(403, {"error": "https only"})  # the key would travel in the open
             return None
-        found = key_for(auth)
-        if not found and GUARD.shut(self.who()):
+        if self.kind == "active":
+            return opens
+        if GUARD.shut(self.who()):
             self.answer(429, {"error": "wait"})
             return None
-        if not found:
-            import master_plan
-            if auth.strip() not in ("", "Bearer") and digest(auth[7:].strip()) not in (master_plan.config().get("replaced") or []):
-                GUARD.miss(self.who())
-            self.answer(401, {"error": "no"})
-            return None
-        self.key, self.computer = found[0], found[2]
-        return found[1]
+        if auth.strip() not in ("", "Bearer") and self.kind != "cancelled":  # a decoy counts like any wrong key, or it could be told from one
+            GUARD.miss(self.who())
+        self.answer(401, {"error": "no"})
+        return None
 
     def refuse(self):
         if self.allowed() is not None:
@@ -324,6 +365,7 @@ class Door(BaseHTTPRequestHandler):
                 self.what = {"what": f"sync {len(p['ops'])}", "session": str(p.get("replica"))[-12:]}
             else:
                 self.what = {"what": first if known else "refused command" if argv else str(p.get("hook_event_name"))[:30], "session": me[-12:]}
+            self.what["list"], self.opened = meant(self.path.rsplit("/", 1)[-1], p, allowed)
             self.answer(200, do(p, allowed))
         except NotHere:
             self.answer(404, {"error": "project"})
@@ -338,12 +380,21 @@ class Door(BaseHTTPRequestHandler):
 def cmd_door(args, root: Path) -> int:
     import master_plan
     from rules import Refused
-    if args.new_key or args.remove_key or args.key_link:
+    if args.new_key or args.remove_key or args.key_link or args.decoy:
         with master_plan.change_config() as c:
             keys = c.setdefault("keys", {})
-            if args.remove_key and not keys.pop(args.remove_key, None):
-                raise Refused(f"refused: there is no key named {args.remove_key}")
+            if args.remove_key:
+                if args.remove_key not in keys:
+                    raise Refused(f"refused: there is no key named {args.remove_key}")
+                cancel(c, args.remove_key, keys.pop(args.remove_key))
+            if (keys.get(args.new_key or args.key_link) or {}).get("decoy"):
+                raise Refused(f"refused: {args.new_key or args.key_link} is a decoy. A key that opens something needs another name")
             out = {"ok": True}
+            if args.decoy:
+                if args.decoy in keys:
+                    raise Refused(f"refused: there is already a key named {args.decoy}, and it stays as it is. A decoy needs a name of its own")
+                out["key"] = new_key(c, args.decoy, [])
+                keys[args.decoy]["decoy"] = True
             if args.new_key or args.key_link:
                 channels = args.channel or (keys.get(args.key_link) or {}).get("channels") or []
                 if not channels or [x for x in channels if x not in (c.get("channels") or {})]:
@@ -372,5 +423,6 @@ def add_command(sub) -> None:
     p.add_argument("--new-key", metavar="NAME")
     p.add_argument("--key-link", metavar="NAME", help="a page that makes this key and shows it once, for pasting from a phone")
     p.add_argument("--remove-key", metavar="NAME")
+    p.add_argument("--decoy", metavar="NAME", help="a key that opens nothing: door.log tells when somebody tries it")
     p.add_argument("--channel", action="append", default=[], help="a claude.ai project the key opens (repeat)")
     p.set_defaults(fn=cmd_door)
