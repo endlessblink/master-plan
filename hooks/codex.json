@@ -1,0 +1,53 @@
+{
+  "description": "Master Plan: what is open at the start, every message stored, nothing left unsettled at the end. Does nothing in a project that did not turn it on.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": ". \"${CLAUDE_PLUGIN_ROOT}/plan/run.cmd\"",
+            "timeout": 20,
+            "commandWindows": "call \"%PLUGIN_ROOT%\\plan\\run.cmd\""
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": ". \"${CLAUDE_PLUGIN_ROOT}/plan/run.cmd\"",
+            "timeout": 20,
+            "commandWindows": "call \"%PLUGIN_ROOT%\\plan\\run.cmd\""
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": ". \"${CLAUDE_PLUGIN_ROOT}/plan/run.cmd\"",
+            "timeout": 10,
+            "commandWindows": "call \"%PLUGIN_ROOT%\\plan\\run.cmd\""
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": ". \"${CLAUDE_PLUGIN_ROOT}/plan/run.cmd\"",
+            "timeout": 20,
+            "commandWindows": "call \"%PLUGIN_ROOT%\\plan\\run.cmd\""
+          }
+        ]
+      }
+    ]
+  }
+}

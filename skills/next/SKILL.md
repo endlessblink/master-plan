@@ -7,6 +7,25 @@ description: Analyze and pick the next task to work on. Reads MASTER_PLAN.md, sc
 
 Analyze MASTER_PLAN.md tasks, score by priority/status, and offer either an AI-picked recommendation or an interactive picker.
 
+## First: does this project keep its tasks in the database?
+
+Run `python3 "${CLAUDE_PLUGIN_ROOT}/plan/mp.py" today` inside the project (on Windows without `python3`: `python` or `py -3`; the
+session start message gives the whole command that works here). Below, `master-plan` stands for that command.
+
+- It lists what is open: **follow this section only and skip the rest of this page.** Never edit `MASTER_PLAN.md` by
+  hand there; it is written from the database after every change.
+- It says the project is not on master-plan: use the file workflow below, and offer the owner once to turn it on
+  (`/master-plan:start`).
+
+1. The owner named a task: `master-plan claim T-012`. Otherwise `master-plan next` takes the most important free one (nobody
+   holds it, nothing it waits for is open). Exit 3: another agent holds it. Exit 5: nothing is free.
+2. Read `master-plan show T-012` and the last note before you start.
+3. Tell the owner in one line what you took and why it is first. Do not ask for a choice the list already answers.
+
+---
+
+# The file workflow (projects without the database)
+
 ## Triggers
 
 - `/master-plan:next` - Main command

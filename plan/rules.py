@@ -1,0 +1,943 @@
+"""The rules master-plan adds on top of the task store (plan_db.py): requests, closing with proof, approval, hand edits.
+
+Every table here is additional, so an older plan-db still reads the same database. Each rule is a switch stored in
+plan_meta (`rule.<name>` = on/off). A database that was never told to use the rules (`rules` not set) behaves exactly
+like plain plan-db.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+RULES = {
+    "capture": "every message the owner types is recorded, word for word",
+    "settle_fits": "a message is tied to a task that is about it, and is not closed while the work on it goes on",
+    "second_look": "every link between a message and a task is read again by another conversation",
+    "stop_gate": "an agent is stopped before it finishes with something of this conversation left open",
+    "held_note": "an agent that holds a task says where it stands before it finishes, and its hold is kept while it works",
+    "session_start": "every conversation opens with what is still open",
+    "proof": "a task closes only with what was checked and what came out",
+    "approval": "a change the owner can see waits for the owner's own words",
+    "hand_edits": "a line written by hand in MASTER_PLAN.md is kept and shown, never overwritten silently",
+    "backup": "a copy after every write and a checked copy every day, outside the project",
+}
+
+SCHEMA = """
+create table if not exists requests (
+  id text primary key,
+  session text not null default '',
+  source text not null,
+  text text not null,
+  text_hash text not null,
+  at text not null,
+  state text not null,
+  note text not null default '',
+  closed_at text
+);
+create index if not exists requests_state on requests(state, session);
+create table if not exists request_also (
+  request_id text not null,
+  session text not null,
+  at text not null,
+  settled_at text,
+  primary key (request_id, session)
+);
+create table if not exists this_place (path text primary key);
+create table if not exists from_chat (request_id text primary key, key text not null);
+create table if not exists session_seen (
+  session text primary key,
+  at text not null
+);
+create table if not exists link_checks (
+  request_id text not null,
+  task_id text not null,
+  session text not null,
+  verdict text not null default '',
+  why text not null default '',
+  at text not null,
+  primary key (request_id, task_id)
+);
+create table if not exists request_tasks (
+  request_id text not null,
+  task_id text not null,
+  primary key (request_id, task_id)
+);
+create table if not exists task_details (
+  task_id text primary key,
+  parent text,
+  details text not null default '',
+  done_when text not null default '',
+  due text,
+  priority_raw text
+);
+create table if not exists receipts (
+  id integer primary key autoincrement,
+  task_id text not null,
+  scope_sha256 text not null,
+  checked text not null,
+  result text not null,
+  commit_sha text,
+  no_code_why text,
+  visible text,
+  actor text not null,
+  at text not null,
+  void_at text,
+  void_reason text
+);
+create table if not exists approvals (
+  task_id text primary key,
+  receipt_id integer not null,
+  what_to_try text not null,
+  asked_at text not null,
+  asked_by text not null
+);
+create table if not exists gate_blocks (
+  session text not null,
+  what text not null,
+  times integer not null,
+  primary key (session, what)
+);
+create trigger if not exists tasks_are_never_deleted before delete on tasks
+when (select value from plan_meta where key = 'rules') = 'on'
+begin select raise(abort, 'tasks are never deleted; drop the task with a reason'); end;
+create trigger if not exists done_needs_proof before update of status on tasks
+when new.status = 'done' and old.status != 'done' and (select value from plan_meta where key = 'rules') = 'on'
+  and coalesce((select value from plan_meta where key = 'rule.proof'), 'on') != 'off'
+  and not exists (select 1 from receipts where task_id = new.id and void_at is null)
+begin select raise(abort, 'a task closes only with what was checked and what came out: use done'); end;
+"""
+
+OPEN_STATES = ("open", "in_progress", "blocked")
+# A proof made of only these words says nothing. Hebrew and English, compared without punctuation.
+EMPTY_WORDS = set("""ok okay done fixed works working yes good fine complete completed finished all tested checked passed
+pass verified it is was the and now everything task closed ready great success successful status via
+בוצע הושלם נבדק תוקן עובד סיימתי גמור מוכן כן הכל הכול טוב תקין עבר זה אוקיי""".split())
+ACKS = set("""ok okay yes no thanks thank you great good cool nice go continue proceed approved approve
+כן לא תודה מעולה סבבה אוקיי אוקי מאשר מאושר תמשיך תמשיכי המשך יופי טוב""".split())
+# Words that say nothing about the subject. Hebrew and English.
+COMMON_WORDS = set("""the and for with that this from not are was has have its into when then only also all any one can will you your
+של על את זה זו לא כן גם אם או כי אני אתה הוא היא יש אין כל עם רק מה איך שלי שלו שלך כמו יותר אבל אז עוד צריך רוצה דבר משהו למה עכשיו לפי אחרי לפני בלי""".split())
+# A reason for closing a message that itself says the work goes on.
+GOES_ON = re.compile(
+    r"\b(?:owned|handled|taken|covered|tracked|continued|continues|worked on)\b.{0,40}\b(?:thread|session|conversation|chat|agent|elsewhere)\b"
+    r"|\bnot (?:yet )?(?:live|merged|released|done|finished|fixed)\b|\bstill (?:open|waits?|waiting|in progress|running|being|working)\b"
+    r"|\b(?:holds?|has|have) the fix|\bkeeps? (?:the )?(?:PR|pull request)|\bin progress\b"
+    r"|בטיפול|עדיין (?:פתוח|בעבודה|מחכה|לא)|עוד לא (?:תוקן|עלה|באוויר|הסתיים|נגמר)|ממשיכ(?:ה|ים) ב?(?:שרשור|שיחה)", re.I | re.S)
+# A short yes or no decides something, so work follows from it. Thanks alone does not.
+DECIDES = set("""yes no go continue proceed approved approve כן לא מאשר מאושר תמשיך תמשיכי המשך""".split())
+UNSEEN = "(the message that opened this conversation; its words did not come with it: %s)"
+WHOLE = 1000  # a text cut on the way is long; two shorter texts that differ are two texts
+SECRETS = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{16,}|mp_[A-Za-z0-9_-]{30,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}"
+    r"|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----)", re.S)
+
+
+class Refused(Exception):
+    """A rule said no. The message tells the agent what to do instead."""
+
+
+def now_iso() -> str:
+    if os.environ.get("MASTER_PLAN_AT"):  # an operation that waited for the connection keeps the time it was really done
+        return os.environ["MASTER_PLAN_AT"]
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def began() -> str:
+    """When this event reached us. Waiting for the lock or for the server is not part of it."""
+    return os.environ.get("MASTER_PLAN_AT") or os.environ.get("MASTER_PLAN_BEGAN") or now_iso()
+
+
+def meta(conn: sqlite3.Connection, key: str) -> str | None:
+    try:
+        row = conn.execute("select value from plan_meta where key = ?", (key,)).fetchone()
+    except sqlite3.OperationalError as e:
+        if "no such table" not in str(e):  # busy, or a full disk: that is not "nothing is set", or the project would look as if it was off
+            raise
+        return None
+    return row[0] if row else None
+
+
+def set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute("insert into plan_meta (key, value) values (?, ?) on conflict(key) do update set value = excluded.value",
+                 (key, value))
+
+
+def rules_on(conn: sqlite3.Connection) -> bool:
+    return meta(conn, "rules") == "on"
+
+
+def on(conn: sqlite3.Connection, rule: str) -> bool:
+    return rules_on(conn) and meta(conn, f"rule.{rule}") != "off"
+
+
+def ensure(conn: sqlite3.Connection) -> None:
+    import shared
+    conn.executescript(SCHEMA + shared.SCHEMA)
+
+
+def event(conn, tid: str, action: str, old, new, agent: str, reason: str) -> None:
+    conn.execute("insert into plan_events (task_id, action, old_status, new_status, agent, reason, at) values (?, ?, ?, ?, ?, ?, ?)",
+                 (tid, action, old, new, agent or "(none)", reason or "", now_iso()))
+
+
+def words(text: str) -> list[str]:
+    return re.findall(r"[^\W_]+", (text or "").casefold())
+
+
+def says_something(text: str | None) -> bool:
+    """At least three words, one of them outside the empty list, and not one word repeated."""
+    w = words(text or "")
+    return len(w) >= 3 and len(set(w)) >= 3 and any(x not in EMPTY_WORDS for x in w)
+
+
+def subject(text: str) -> set[str]:
+    """The words that say what a text is about, without the small letters Hebrew puts before a word."""
+    text = re.sub(r"<attachment\b[^>]*>|</attachment>|@\"[^\"\n]+\"", " ", text or "")
+    out = set()
+    for w in words(re.sub(r"(?<=\w)['’׳\"״](?=\w)", "", text)):
+        while len(w) > 4 and w[0] in "והבלכמש":
+            w = w[1:]
+        if len(w) > 2 and w not in COMMON_WORDS and not w.isdigit():
+            out.add(w)
+    return out
+
+
+def share_a_word(a: set[str], b: set[str]) -> bool:
+    """One word in common, or two that differ only in their ending."""
+    def same(x: str, y: str) -> bool:
+        n = min(len(x), len(y))
+        return x == y or (n >= 4 and x[:max(4, n - 2)] == y[:max(4, n - 2)])
+    return any(same(x, y) for x in a for y in b)
+
+
+def two_languages(a: set[str], b: set[str]) -> bool:
+    def hebrew(ws):
+        return sum(bool(re.match("[א-ת]", w)) for w in ws) * 2 > len(ws)
+    return hebrew(a) != hebrew(b)
+
+
+# ---------- requests: the owner's own words ----------
+
+def next_request_id(conn) -> str:
+    if os.environ.get("MASTER_PLAN_OFFLINE"):
+        import shared
+        return shared.temp_id("R")
+    row = conn.execute("select max(cast(substr(id, 3) as integer)) from requests").fetchone()
+    return f"R-{max(row[0] or 0, int(meta(conn, 'floor.R') or 0)) + 1:03d}"
+
+
+def is_ack(text: str) -> bool:
+    w = words(text)
+    return 0 < len(w) <= 4 and all(x in ACKS and x not in DECIDES for x in w)
+
+
+def plain(text: str) -> str:
+    """The words alone: the same message names its files differently in each conversation, or not at all."""
+    from hook import NO_WORDS
+    return " ".join(re.sub(r"<attachment\b[^>]*>|</attachment>|@\"[^\"\n]+\"", " ", (text or "").replace(NO_WORDS, " ")).split())
+
+
+def expect(conn, message: str, session: str) -> dict | None:
+    """A conversation began with a message whose words it was not given. Known: this conversation answers for it too. Not known: it is
+    missing, and that is written down, so that nobody finishes before the words are here."""
+    digest = hashlib.sha256(message.encode()).hexdigest()
+    r = conn.execute("select * from requests where text_hash = ?", (digest,)).fetchone()
+    if not r:
+        return record_request(conn, UNSEEN % message, session, "unseen", message)
+    if r["source"] == "typed" and r["session"] != session and conn.execute(
+            "insert or ignore into request_also (request_id, session, at) values (?, ?, ?)", (r["id"], session, now_iso())).rowcount:
+        return {**dict(r), "also": True}
+    return None
+
+
+def flat(text: str) -> str:
+    """The words without the marks that only change how they look, which one tool returns and another does not."""
+    import html
+    return " ".join(re.sub(r"[*_`~\\]", "", html.unescape(plain(text))).split())
+
+
+def changed(conn, r, text: str, session: str, key: str, quoted: bool = False, source: str = "typed") -> dict | None:
+    """The same message came again with other words: the rest of a text that was cut on the way, or the owner changed it.
+
+    `source` is where the new words come from: only a hook saw the owner type them. What an agent brings from the chat stays "reported"."""
+    head = f"(the owner changed {r['id']}, it now says) "
+    said = [x[0][len(head):] for x in conn.execute("select text from requests where substr(text, 1, ?) = ? order by rowid", (len(head), head))]
+    old, new = flat(said[-1] if said else r["text"]), flat(text)
+    if said and old == new and source == "typed":  # an agent had brought this change; now the message itself is here
+        conn.execute("update requests set source = 'typed', text = ? where source = 'reported' and text = ?", (head + text, head + said[-1]))  # its words, not the copy's
+    if not new or old == new or r["source"] not in ("typed", "reported"):
+        return None
+    if r["source"] == "reported" and r["state"] == "new" and not said:  # nobody acted on the agent's copy yet: the right words take its place
+        if source == "reported":
+            conn.execute("update requests set text = ? where id = ?", (text, r["id"]))
+            return request(conn, r["id"])
+        return None
+    if quoted and new in [flat(x) for x in (r["text"], *said)]:  # an earlier wording that still stands in a conversation, not a change back
+        return None
+    a, b = old.rstrip(". …"), new.rstrip(". …")
+    if len(a) >= WHOLE and b.startswith(a):
+        conn.execute("update requests set text = ? where id = ?", (text, r["id"]))
+        return None
+    if len(b) >= WHOLE and a.startswith(b):
+        return None
+    out = record_request(conn, f"{head}{text}", session, source, f"{key}#{len(said)}-{hashlib.sha256(new.encode()).hexdigest()[:16]}")
+    return out and {**out, "said": text}  # the server is sent what was written, and says itself which message it changes
+
+
+def clean(text: str) -> str:
+    """The text as it is stored: without keys, and without halves of an emoji."""
+    import hook
+    return SECRETS.sub("[a key or token was removed here]", hook.whole(str(text or ""))).strip()
+
+
+def record_request(conn, text: str, session: str, source: str = "typed", key: str | None = None, quoted: bool = False, at: str = "") -> dict | None:
+    """Store one message. None: the same message was already stored (a `key` seen before) and there is nothing new to say about it.
+
+    One message can reach two conversations, such as a project's main chat and the thread it opened for the work. It stays one
+    message, but each of them has to say what it did with it: settling it in one place must not hide it from the other."""
+    text = clean(text)
+    if not text:
+        return None
+    at = at if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", at) else began()
+    digest = hashlib.sha256((key or text).encode()).hexdigest()
+    was = conn.execute("select * from requests where text_hash = ?", (digest,)).fetchone() if key else None
+    if not was and source == "typed" and session and not str(key or "").startswith("cmsg_") and conn.execute(
+            "select 1 from requests where session = ? and text = ? and source = 'typed' and at between strftime('%Y-%m-%dT%H:%M:%SZ', ?, '-5 seconds') and strftime('%Y-%m-%dT%H:%M:%SZ', ?, '+5 seconds')", (session, text, at, at)).fetchone():
+        return None  # two hooks of one event (the tool is installed twice), or Enter pressed twice
+    if was:
+        if was["source"] == "unseen" and was["state"] == "nothing" and source in ("reported", "typed"):  # put away as somebody else's before anyone read it, and it is the owner's
+            conn.execute("update requests set state = 'new', closed_at = null where id = ?", (was["id"],))
+        if source == "reported" and was["source"] == "unseen":
+            conn.execute("update requests set source = 'reported', text = ? where id = ?", (text, was["id"]))
+            return dict(request(conn, was["id"]))
+        if source == "typed":  # an agent had copied it from the chat, or only its id was known; now the message itself is here
+            if "#" not in key and (new := changed(conn, was, text, session, key, quoted)):
+                return new
+            if not conn.execute("select 1 from requests where substr(text, 1, ?) = ?", (len(h := f"(the owner changed {was['id']}, it now says) "), h)).fetchone():
+                conn.execute("update requests set source = 'typed', text = ?, session = case when source = 'unseen' then session else ? end "
+                             "where text_hash = ? and source in ('reported', 'unseen')", (text, session or "", digest))
+            r = conn.execute("select * from requests where text_hash = ?", (digest,)).fetchone()
+            # Settled over an hour ago means it is only quoted here, as background.
+            fresh = r["state"] == "new" or (r["state"] in ("linked", "answered", "nothing") and conn.execute(
+                "select ? > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour')", (r["closed_at"] or "",)).fetchone()[0])
+            if session and r["session"] and r["session"] != session and fresh and conn.execute(
+                    "insert or ignore into request_also (request_id, session, at) values (?, ?, ?)", (r["id"], session, now_iso())).rowcount:
+                return {**dict(r), "also": True}
+        return None
+    state = "new"
+    if source == "automated":
+        state = "automated"
+        text = text[:4000]
+    elif source == "typed" and is_ack(text):
+        state = "ack"
+    rid = next_request_id(conn)
+    conn.execute("insert into requests (id, session, source, text, text_hash, at, state) values (?, ?, ?, ?, ?, ?, ?)",
+                 (rid, session or "", source, text, digest, at, state))
+    if str(key or "").startswith("cmsg_"):
+        conn.execute("insert or ignore into from_chat (request_id, key) values (?, ?)", (rid, key))
+    return {"id": rid, "state": state, "text": text, "at": at}
+
+
+def open_requests(conn, session: str | None = None) -> list[dict]:
+    q = "select * from requests where state = 'new'"
+    args: tuple = ()
+    if session is not None:
+        q = ("select * from requests where (state = 'new' and session = ?) or id in "
+             "(select request_id from request_also where session = ? and settled_at is null)")
+        args = (session, session)
+    return [dict(r) for r in conn.execute(q + " order by cast(substr(id, 3) as integer)", args)]
+
+
+# ---------- what a conversation left behind ----------
+
+MAX_BLOCKS = 2   # an agent is stopped this often for the same thing; then it goes to another conversation
+QUIET = "-2 hours"  # a conversation not heard of for so long is taken as ended
+
+
+def saw(conn, session: str) -> None:
+    conn.execute("insert into session_seen (session, at) values (?, ?) on conflict(session) do update set at = excluded.at", (session, now_iso()))
+
+
+def gone(conn, session: str, rid: str, since: str) -> bool:
+    """That conversation will not come back to this message: it was let go with it, or was not heard of for a while."""
+    if not session:
+        return True
+    let_go = conn.execute("select 1 from gate_blocks where session = ? and times > ? and instr(',' || what || ',', ',' || ? || ',')", (session, MAX_BLOCKS, rid)).fetchone()
+    last = conn.execute("select max(coalesce((select at from session_seen where session = ?), ''), ?)", (session, since)).fetchone()[0]
+    return bool(let_go) or bool(conn.execute("select ? < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)", (last, QUIET)).fetchone()[0])
+
+
+def left_open(conn) -> list[dict]:
+    """Messages nobody settled and no living conversation answers for."""
+    out = []
+    for r in open_requests(conn):
+        on_it = [(r["session"], r["at"])] + [(x[0], x[1]) for x in conn.execute("select session, at from request_also where request_id = ? and settled_at is null", (r["id"],))]
+        if all(gone(conn, s, r["id"], at) for s, at in on_it):
+            out.append(r)
+    return out
+
+
+def take_over(conn, session: str, limit: int = 3) -> list[dict]:
+    """The conversation that is active now answers for what others left, and is stopped for it like for its own."""
+    mine = [r for r in left_open(conn) if r["session"] != session
+            and not conn.execute("select 1 from request_also where request_id = ? and session = ?", (r["id"], session)).fetchone()][:limit]
+    for r in mine:
+        conn.execute("insert into request_also (request_id, session, at) values (?, ?, ?)", (r["id"], session, now_iso()))
+    return mine
+
+
+# ---------- a second look at every link ----------
+
+def linked_by(conn, rid: str) -> set[str]:
+    """Everyone who tied this message to a task: none of them is a second reader."""
+    return {x[0] for x in conn.execute("select agent from plan_events where task_id = ? and action = 'request' and new_status = 'linked'", (rid,))}
+
+
+def unchecked_links(conn) -> list[dict]:
+    """Links of the last week that no other conversation confirmed, oldest first. One that was handed out and not answered counts again."""
+    rows = conn.execute("select q.request_id, q.task_id, r.text, r.note, t.title, d.done_when, r.closed_at from request_tasks q join requests r on r.id = q.request_id "
+                        "left join tasks t on t.id = q.task_id left join task_details d on d.task_id = q.task_id "
+                        "left join link_checks c on c.request_id = q.request_id and c.task_id = q.task_id "
+                        "where r.source in ('typed', 'reported') and r.state != 'new' and r.closed_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-7 days') and coalesce(c.verdict, '') = '' "
+                        "and (c.at is null or c.at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)) order by r.closed_at", (QUIET,)).fetchall()
+    return [{"request": x[0], "task": x[1], "text": x[2], "title": x[4] or x[3], "done_when": x[5] or "", "closed_at": x[6]} for x in rows]
+
+
+def hand_out_links(conn, session: str, limit: int = 5) -> list[dict]:
+    """A few links for this conversation to look at; never its own, and not more often than every three hours in the whole project."""
+    if conn.execute("select ? > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-3 hours')", (meta(conn, "links_asked_at") or "",)).fetchone()[0]:
+        return []
+    out = [x for x in unchecked_links(conn) if session not in linked_by(conn, x["request"])
+           and not conn.execute("select 1 from request_also where request_id = ? and session = ? and settled_at is null", (x["request"], session)).fetchone()][:limit]
+    if out:
+        set_meta(conn, "links_asked_at", now_iso())
+        conn.executemany("insert into link_checks (request_id, task_id, session, at) values (?, ?, ?, ?) on conflict(request_id, task_id) do update set session = excluded.session, at = excluded.at",
+                         [(x["request"], x["task"], session, now_iso()) for x in out])
+    return out
+
+
+def check_link(conn, rid: str, tid: str, by: str, right: bool, why: str) -> dict:
+    r = request(conn, rid)
+    if not conn.execute("select 1 from request_tasks where request_id = ? and task_id = ?", (r["id"], tid)).fetchone():
+        raise Refused(f"refused: {r['id']} is not tied to {tid}")
+    if by in linked_by(conn, r["id"]):
+        raise Refused(f"refused: you tied {r['id']} to {tid} yourself; another conversation has to look at it")
+    if not says_something(why):
+        raise Refused("refused: --why needs a real sentence: what in the task does what the message asks, or what the message is really about")
+    conn.execute("insert into link_checks (request_id, task_id, session, verdict, why, at) values (?, ?, ?, ?, ?, ?) on conflict(request_id, task_id) do update set "
+                 "session = excluded.session, verdict = excluded.verdict, why = excluded.why, at = excluded.at", (r["id"], tid, by, "right" if right else "wrong", why, now_iso()))
+    state = r["state"]
+    if not right:
+        conn.execute("delete from request_tasks where request_id = ? and task_id = ?", (r["id"], tid))
+        if not conn.execute("select 1 from request_tasks where request_id = ?", (r["id"],)).fetchone():  # nothing carries it now, so it is open again, with whoever saw it
+            state = "new"
+            conn.execute("update requests set state = 'new', closed_at = null where id = ?", (r["id"],))
+            conn.execute("insert into request_also (request_id, session, at) values (?, ?, ?) on conflict(request_id, session) do update set settled_at = null", (r["id"], by, now_iso()))
+    event(conn, r["id"], "link", r["state"], state, by, f"{tid} {'fits' if right else 'does not fit'}: {why}")
+    return {"id": r["id"], "task": tid, "right": right, "state": state}
+
+
+def became(conn, r: dict) -> str:
+    """What another conversation already said about this message; empty when nobody did."""
+    if r["state"] == "new":
+        return ""
+    tasks = [f"{t[0]} {t[1]}" for t in conn.execute("select t.id, t.title from request_tasks q join tasks t on t.id = q.task_id where q.request_id = ?", (r["id"],))]
+    return "; ".join(tasks) or f"{r['state']}: {r['note']}"
+
+
+def listed_items(text: str) -> int:
+    """How many numbered or bulleted lines the message has."""
+    return len(re.findall(r"(?m)^\s*(?:[-*•]|(?:\d{1,2}|[א-ת]['׳]?|[a-h])[.)])\s+\S", text or ""))
+
+
+def request(conn, rid: str) -> dict:
+    r = conn.execute("select * from requests where id = ?", (rid.upper(),)).fetchone()
+    if not r:
+        raise Refused(f"request not found: {rid}")
+    return dict(r)
+
+
+def settle_request(conn, rid: str, by: str, task_ids: list[str], answered: str | None, nothing: str | None,
+                   covers: str | None, own: str = "", because: str | None = None) -> dict:
+    """Say what became of a message: tasks, an answer, or nothing to do and why."""
+    r = request(conn, rid)
+    if r["source"] == "unseen" and not nothing:
+        raise Refused(f"{r['id']}: nobody has read this message yet. Copy its words exactly as they stand in the conversation: "
+                      f"report --message {r['text'].rsplit(' ', 1)[-1].rstrip(')')} --text \"…\". If someone else opened the conversation, settle it with --nothing \"who opened it\".")
+    if not task_ids and not answered and not nothing:
+        raise Refused(f"{r['id']}: say what became of it: --task \"title :: how we know it is done\", --link T-001, "
+                      "--answered \"what you answered\" or --nothing \"why there is nothing to do\"")
+    for label, val in (("--answered", answered), ("--nothing", nothing), ("--because", because)):
+        if val is not None and not says_something(val):
+            raise Refused(f"{r['id']}: {label} needs a real sentence, not \"{val}\"")
+    if nothing and task_ids:
+        raise Refused(f"{r['id']}: it cannot have tasks and also be nothing to do")
+    linked = {x[0] for x in conn.execute("select task_id from request_tasks where request_id = ?", (r["id"],))} | set(task_ids)
+    items = listed_items(r["text"])
+    if items > 1 and len(linked) + (1 if answered else 0) < items and not says_something(covers):
+        raise Refused(f"{r['id']} lists {items} things and you covered {len(linked) + (1 if answered else 0)}. Add the missing tasks in "
+                      "the same call, or say with --covers how they were grouped.")
+    if not because and on(conn, "settle_fits"):
+        check_fits(conn, r, task_ids, own, "" if linked else " ".join(x for x in (answered, nothing) if x))
+    for t in task_ids:
+        conn.execute("insert or ignore into request_tasks (request_id, task_id) values (?, ?)", (r["id"], t))
+    state = "linked" if linked else ("answered" if answered else "nothing")
+    note = " | ".join(x for x in (f"in the project's own list: {own}" if own else None, answered, nothing, f"covers: {covers}" if covers else None, f"because: {because}" if because else None) if x)
+    conn.execute("update request_also set settled_at = ? where request_id = ? and session = ? and settled_at is null", (now_iso(), r["id"], by))
+    # It reached two conversations and the other one settled it already: its word stays.
+    if r["state"] != "new" and conn.execute("select 1 from request_also where request_id = ?", (r["id"],)).fetchone():
+        note = " | ".join(x for x in (r["note"], note) if x)
+        state = r["state"] if state == "nothing" else state
+    conn.execute("update requests set state = ?, note = ?, closed_at = ? where id = ?", (state, note, now_iso(), r["id"]))
+    event(conn, r["id"], "request", r["state"], state, by, note or ", ".join(sorted(linked)))
+    if state in ("nothing", "answered") and r["state"] == "new" and r["source"] in ("typed", "reported") and (state == "nothing" or wants_something(r["text"])):
+        text = f"{r['id']} was {'put away' if state == 'nothing' else 'answered'} without a task: \"{' '.join(r['text'].split())[:160]}\" ({' '.join((note or '').split())[:160]})"
+        if state == "nothing":
+            doubt(conn, r["id"], by, text)
+        else:
+            event(conn, r["id"], "aside", None, None, by, text)
+    if state == "nothing" and r["state"] == "new" and r["source"] == "unseen":  # often another agent's; whoever comes next sees that nobody read it
+        event(conn, r["id"], "aside", None, None, by, f"{r['id']} opened a conversation and was put away before anyone read its words ({' '.join((note or '').split())[:160]}). "
+              f"If you can read the chat and it is the owner's: report --message {r['text'].rsplit(' ', 1)[-1].rstrip(')')} --text \"…\"")
+    return {"id": r["id"], "state": state, "tasks": sorted(linked)}
+
+
+def check_fits(conn, r: dict, task_ids: list[str], own: str, closing: str) -> None:
+    """Two ways a message was lost while it looked settled: tied to a task about something else, or closed with a note that says
+    the work goes on somewhere. Words alone cannot decide, so the agent sees both sides and may say why it is right."""
+    if closing and (m := GOES_ON.search(closing)):
+        raise Refused(f"{r['id']}: your note says the work goes on (\"{m.group()}\"), so this message is not finished. Tie it to the task that carries the "
+                      "work, also when another conversation does it: --link T-… (`list` shows them), or --task \"title :: how we know it is done\". "
+                      "If nothing of what was asked is left to do, add --because \"why nothing is left\".")
+    for t in task_ids:
+        if conn.execute("select 1 from tasks where id = ? and status = 'dropped'", (t,)).fetchone():
+            raise Refused(f"{r['id']}: {t} was dropped, so nothing will be done there. Tie the message to a live task, write one, or say with --nothing why nothing is left to do.")
+        old = conn.execute("select status, closed_at, title from tasks where id = ? and status in ('done', 'dropped') and closed_at < ?", (t, r["at"])).fetchone()
+        if old:
+            raise Refused(f"{r['id']}: {t} \"{old['title'][:120]}\" was closed ({old['status']}) before this message was written, so it cannot carry it. Write a task for what is asked now, "
+                          "or `status` the old one open again with a reason. If it only asks about it, use --answered. If the link is right, add --because \"why nothing is left to do\".")
+        no = conn.execute("select why from link_checks where request_id = ? and task_id = ? and verdict = 'wrong'", (r["id"], t)).fetchone()
+        if no:
+            raise Refused(f"{r['id']}: another conversation read both and wrote that {t} does not fit: {no[0]}. Tie it to the right task, or add --because \"why it does fit\".")
+    asked = subject(r["text"])
+    if not task_ids or len(asked) < 3:
+        return
+    better_task(conn, r, task_ids, asked)
+    texts = []
+    for t in task_ids:
+        row = conn.execute("select title from tasks where id = ?", (t,)).fetchone()
+        d = details(conn, t)
+        why = conn.execute("select reason from plan_events where task_id = ? and action = 'add' order by id limit 1", (t,)).fetchone()
+        texts.append((f"{t} {row[0]}" if row else own, " ".join([row[0] if row else own, d["done_when"], d["details"], (why[0] or "") if why else ""])))
+    if any(share_a_word(asked, subject(x)) for _, x in texts):
+        return
+    if on(conn, "second_look") and all(two_languages(asked, subject(x)) for _, x in texts):  # no words to compare; another conversation reads this link
+        return
+    raise Refused(f"{r['id']} and the task have no word in common. Read both again:\n  the message: {' '.join(r['text'].split())[:400]}\n  "
+                  + "\n  ".join(f"the task: {x[:200]}" for x, _ in texts)
+                  + "\nIf the message is about something else, tie it to the right task or write that one. If it is right, add --because \"how this task does what the message asks\".")
+
+
+def better_task(conn, r: dict, task_ids: list[str], asked: set[str]) -> None:
+    """One word in common can be chance. When another open task shares clearly more of the message, both are shown."""
+    rows = conn.execute("select t.id, t.title, coalesce(d.done_when, '') || ' ' || coalesce(d.details, '') from tasks t left join task_details d on d.task_id = t.id "
+                        "where t.archived_at is null and (t.status in ('open', 'in_progress', 'blocked') or t.id in (%s))" % ",".join("?" * len(task_ids)), task_ids).fetchall()
+    about = {x[0]: subject(f"{x[1]} {x[2]}") for x in rows}
+    often = max(4, len(rows) // 8)
+    telling = {w for w in asked if sum(share_a_word({w}, a) for a in about.values()) < often}  # a word that half the tasks hold says nothing
+    score = {t: sum(share_a_word({w}, a) for w in telling) for t, a in about.items()}
+    linked = [t for t in task_ids if t in score]
+    # A task made for this very message was written with it in hand; only a link to one that was there already can be a mistake of this kind.
+    old = [t for t in linked if not conn.execute("select 1 from plan_events where task_id = ? and action = 'add' and reason = ?", (t, f"from {r['id']}")).fetchone()]
+    for t in old:
+        best = max((x for x in score if x not in linked), key=lambda x: score[x], default=None)
+        if best and score[best] >= score[t] + 2:
+            title = {x[0]: x[1] for x in rows}
+            raise Refused(f"{r['id']}: another task fits this message better. Read the three again:\n  the message: {' '.join(r['text'].split())[:400]}\n  you chose: {t} {title[t][:200]}\n  "
+                          f"closer: {best} {title[best][:200]}\nTie it to the right one (or to both). If your choice is right, add --because \"how this task does what the message asks\".")
+
+
+# ---------- closing ----------
+
+def details(conn, tid: str) -> dict:
+    r = conn.execute("select * from task_details where task_id = ?", (tid,)).fetchone()
+    return dict(r) if r else {"task_id": tid, "parent": None, "details": "", "done_when": "", "due": None, "priority_raw": None}
+
+
+def set_details(conn, tid: str, **changes) -> None:
+    conn.execute("insert or ignore into task_details (task_id) values (?)", (tid,))
+    for k, v in changes.items():
+        if k not in ("parent", "details", "done_when", "due", "priority_raw"):
+            raise ValueError(k)
+        if v is not None:
+            conn.execute(f"update task_details set {k} = ? where task_id = ?", (v or None if k in ("parent", "due") else v, tid))
+
+
+def valid_due(value: str | None) -> str | None:
+    if value in (None, ""):
+        return value
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").strftime("%Y-%m-%d")
+    except ValueError:
+        raise Refused(f"--due is a date like 2027-01-31, not \"{value}\"") from None
+
+
+def scope_sha(conn, tid: str) -> str:
+    t = conn.execute("select title from tasks where id = ?", (tid,)).fetchone()
+    d = details(conn, tid)
+    return hashlib.sha256(json.dumps([t[0], d["details"], d["done_when"]], ensure_ascii=False).encode()).hexdigest()
+
+
+def open_children(conn, tid: str) -> list[str]:
+    return [r[0] for r in conn.execute("select d.task_id from task_details d join tasks t on t.id = d.task_id where d.parent = ? "
+                                       "and t.status not in ('done', 'dropped') and t.archived_at is null order by d.task_id", (tid,))]
+
+
+def circle(conn, tid: str) -> list[str]:
+    """The way from a task back to itself, over what it waits for and its parts; empty when there is none."""
+    todo, seen = [(tid, [tid])], set()
+    while todo:
+        x, way = todo.pop()
+        for y in [r[0] for r in conn.execute("select depends_on from deps where task_id = ? union select task_id from task_details where parent = ?", (x, x))]:
+            if y == tid:
+                return [*way, tid]
+            if y not in seen:
+                seen.add(y)
+                todo.append((y, [*way, y]))
+    return []
+
+
+def fits_in(conn, tid: str, parent: str | None) -> None:
+    """After a change of order or of parts: it can still be finished, and its parent is not closed already."""
+    if way := circle(conn, tid):
+        raise Refused(f"refused: {tid} would be a part of itself or wait for itself for ever: {' → '.join(way)}")
+    if parent:
+        p = conn.execute("select status, title from tasks where id = ?", (parent,)).fetchone()
+        if p and p[0] in ("done", "dropped"):
+            raise Refused(f"refused: {parent} \"{p[1][:100]}\" is {p[0]}, so a new part of it would stand under a closed task. Open it again first (`status {parent} open --why …`), or write this as a task of its own.")
+
+
+def open_deps(conn, tid: str) -> list[str]:
+    return [r[0] for r in conn.execute("select d.depends_on from deps d left join tasks t on t.id = d.depends_on where d.task_id = ? "
+                                       "and (t.id is null or t.status not in ('done', 'dropped')) order by 1", (tid,))]
+
+
+def full_commit(root: Path, sha: str) -> str | None:
+    for x in filter(None, os.environ.get("MASTER_PLAN_SEEN_COMMITS", "").split(",")):  # checked on the computer that has the code
+        if len(sha) >= 7 and x.startswith(sha.lower()):
+            return x
+    out = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", "--end-of-options", f"{sha}^{{commit}}"],
+                         capture_output=True, text=True, timeout=15)
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def commit_date(root: Path, sha: str) -> str:
+    for x in filter(None, os.environ.get("MASTER_PLAN_SEEN_DATES", "").split(",")):
+        if x.startswith(f"{sha}="):
+            return x.split("=", 1)[1]
+    out = subprocess.run(["git", "-C", str(root), "log", "-1", "--format=%ct", sha, "--"], capture_output=True, text=True, timeout=15)
+    return datetime.fromtimestamp(int(out.stdout), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if out.returncode == 0 and out.stdout.strip().isdigit() else ""
+
+
+def check_close(conn, root: Path, tid: str, proof: dict | None) -> dict:
+    """What `done` needs. Returns the cleaned proof or raises Refused with what is missing."""
+    p = dict(proof or {})
+    missing = []
+    kids, deps, d = open_children(conn, tid), open_deps(conn, tid), details(conn, tid)
+    if kids:
+        raise Refused(f"refused: {tid} has open parts: {', '.join(kids)}. Finish or drop them first; {tid} stays open.")
+    if deps:
+        raise Refused(f"refused: {tid} waits for {', '.join(deps)}, which is not done.")
+    if not d["done_when"].strip():
+        missing.append("a done line: `edit " + tid + " --done-when \"how we know it is done\" --why ...`")
+    if not says_something(p.get("checked")):
+        missing.append("--checked \"what you ran or looked at\"")
+    if not says_something(p.get("result")):
+        missing.append("--result \"what came out\"")
+    if p.get("commit"):
+        full = full_commit(root, p["commit"])
+        if not full:
+            raise Refused(f"refused: commit {p['commit']} is not in this project")
+        when, made = commit_date(root, full), conn.execute("select created_at from tasks where id = ?", (tid,)).fetchone()[0]
+        if when and when < (datetime.strptime(made[:19], "%Y-%m-%dT%H:%M:%S") - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ"):
+            raise Refused(f"refused: commit {full[:10]} is from {when[:10]}, long before {tid} was written ({made[:10]}), so it does not show this work. Give the commit of this work, "
+                          "or --no-code \"it was done before the task was written, in commit …\".")
+        p["commit"] = full
+    elif not says_something(p.get("no_code")):
+        missing.append("--commit <sha>, or --no-code \"why no code changed\"")
+    if p.get("try_it") is not None and p.get("not_visible") is not None:
+        raise Refused("refused: --try and --not-visible contradict each other")
+    if p.get("try_it") is not None:
+        if not says_something(p["try_it"]):
+            missing.append("--try \"what the owner should try\" in a real sentence")
+    elif not says_something(p.get("not_visible")):
+        missing.append("--try \"what the owner should try\", or --not-visible \"why the owner cannot see it\"")
+    if missing:
+        raise Refused(f"refused: {tid} does not close without proof. Missing: " + "; ".join(missing))
+    return p
+
+
+def write_receipt(conn, tid: str, by: str, p: dict) -> int:
+    cur = conn.execute("insert into receipts (task_id, scope_sha256, checked, result, commit_sha, no_code_why, visible, actor, at) "
+                       "values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (tid, scope_sha(conn, tid), p["checked"].strip(), p["result"].strip(), p.get("commit"), p.get("no_code"),
+                        p.get("try_it") or f"not visible: {p.get('not_visible')}", by, now_iso()))
+    return int(cur.lastrowid)
+
+
+def live_receipt(conn, tid: str) -> dict | None:
+    r = conn.execute("select * from receipts where task_id = ? and void_at is null order by id desc limit 1", (tid,)).fetchone()
+    return dict(r) if r else None
+
+
+def void(conn, tid: str, reason: str) -> bool:
+    """A receipt or a waiting approval no longer counts. True when there was one."""
+    n = conn.execute("update receipts set void_at = ?, void_reason = ? where task_id = ? and void_at is null",
+                     (now_iso(), reason, tid)).rowcount
+    n += conn.execute("delete from approvals where task_id = ?", (tid,)).rowcount
+    return n > 0
+
+
+def check_drop(conn, tid: str, why: str, request_id: str | None, duplicate_of: str | None, because: str | None = None, quote: str | None = None, by: str = "") -> None:
+    """A task that came from the owner's words is dropped only by the owner's words, or as a duplicate of a live task."""
+    if duplicate_of:
+        t = conn.execute("select status from tasks where id = ?", (duplicate_of,)).fetchone()
+        if not t or t[0] in ("done", "dropped") or duplicate_of == tid:
+            raise Refused(f"refused: {duplicate_of} is not another live task" + (f" ({t[0]})" if t else ""))
+        about = [subject(" ".join([conn.execute("select title from tasks where id = ?", (x,)).fetchone()[0], details(conn, x)["done_when"], details(conn, x)["details"]])) for x in (tid, duplicate_of)]
+        if not share_a_word(*about) and not two_languages(*about) and not says_something(because):
+            raise Refused(f"refused: {tid} and {duplicate_of} have no word in common. If they are the same work, add --because \"how {duplicate_of} covers it\".")
+        conn.execute("insert or ignore into request_tasks (request_id, task_id) select request_id, ? from request_tasks where task_id = ?",
+                     (duplicate_of, tid))
+        if asked_for(conn, tid):
+            doubt(conn, tid, by, f"{tid} \"{title_of(conn, tid)}\" was dropped as the same work as {duplicate_of} \"{title_of(conn, duplicate_of)}\"")
+        return
+    if not says_something(why):
+        raise Refused(f"refused: dropping {tid} needs a real reason in --why")
+    if conn.execute("select 1 from request_tasks where task_id = ?", (tid,)).fetchone():
+        made = conn.execute("select created_at from tasks where id = ?", (tid,)).fetchone()[0]
+        r = owner_words(conn, request_id, made, f"dropping {tid}, which the owner asked for,")
+        if r["at"] <= made and conn.execute("select 1 from request_tasks where request_id = ? and task_id = ?", (r["id"], tid)).fetchone():
+            raise Refused(f"refused: {r['id']} is the message that asked for {tid}, so it cannot be the one that drops it")
+        d = details(conn, tid)
+        about = subject(" ".join([conn.execute("select title from tasks where id = ?", (tid,)).fetchone()[0], d["done_when"], d["details"]]))
+        said = exact_words(r, quote, f"drop {tid}", says_keep)
+        one_for_one(conn, r, tid, said, about)
+        doubt(conn, tid, by, f"{tid} was dropped on the owner's words \"{said[:160]}\" in {r['id']}")
+
+
+def owner_words(conn, request_id: str | None, after: str | None, what: str) -> dict:
+    """A message the owner typed, recorded by the hook (an agent cannot write one), sent after `after`."""
+    if not request_id:
+        raise Refused(f"refused: {what} needs the owner's own message: --request R-012 (`requests --all` lists them)")
+    r = request(conn, request_id)
+    if r["source"] != "typed":
+        raise Refused(f"refused: {r['id']} was not typed by the owner")
+    if after and r["at"] < after:
+        raise Refused(f"refused: {r['id']} was written before you asked ({after}), so it cannot be the answer")
+    return r
+
+
+# A program cannot tell what a sentence means, so it does not try. What can be taken back (approve, drop, a rule) needs the owner's message and
+# their whole sentence, copied; one sentence closes one task; the owner hears of it at once, and `undo` takes it back in one step.
+# What cannot (off, a list taken off the server) needs one fixed sentence with the project's name, typed by the owner and nothing else.
+YES = set("""the a it its it's this that is all everything now here works working work approved approve ok okay great good perfect excellent nice thanks thank you
+very much so and fine well yes looks look close lgtm
+זה זו הכל הכול עכשיו לי אצלי עובד עובדת מצוין מצויין מעולה מושלם נהדר טוב יופי סבבה אחלה תודה רבה כן אוקיי אוקי נראה נראית אפשר לסגור תסגור מאשר מאשרת מאושר בדקתי""".split())
+YES_ALONE = set("""works working approved approve great good perfect excellent yes lgtm close
+עובד עובדת מצוין מצויין מעולה מושלם נהדר טוב יופי סבבה אחלה כן לסגור תסגור מאשר מאשרת מאושר""".split())  # one of these has to be there: "ok thanks" is no yes
+NO = r"(?:not|never|no longer|cannot|can't|cant|\w+n't|dont|doesnt|didnt|isnt|wont|לא|אל|אין)"
+WISH = re.compile(r"\b(?:can|could|would|will) you\b|\bwhy (?:don't|not)\b|\bplease\b|\b(?:let's|add|fix|make|change|remove|delete|build|create|write|update|move|put|send|look|need|want|missing|fails?|broken)\b"
+                  r"|\b(?:תוכל|תוכלי|אפשר|בבקשה|צריך|צריכה|רוצה|חסר|חסרה|שבור|להוסיף|לתקן|לשנות|למחוק|להוריד|תוסיף|תוסיפי|תתקן|תתקני|תשנה|תשני|תמחק|תוריד|תעשה|תכתוב|תבנה|תבדוק|תעדכן|תשלח|בוא|בואו)\b", re.I)
+ONLY_ASKS = re.compile(r"^\W*(?:when|who|where|how (?:much|many|long|often|does|do|did|is|are)|what (?:is|are|was|were|does|did|do|time|happened)|which|why (?:is|are|was|were|did|does|do)\b(?! .*\bno\b)"
+                       r"|is it|does it|did it|did you|have you|are you|was it|האם|מתי|מי|איפה|כמה|איך|מה (?:זה|זאת|השעה|קרה|קורה|המצב|הסטטוס|ההבדל|עשית|נשאר|עוד|הוא|היא)|למה|מדוע)\b(?!.*\b(?:אין|there is no|חסר)\b)", re.I | re.S)
+ASKED = re.compile(r"^\W*(?:is|does|did|are|has(?! been)|have you|should|will|would|do you|can (?:you|i|we)|was|why|how|האם|למה|מדוע|מתי|איך)\b", re.I)
+ONLY_NO = re.compile(r"^\W*(?:no|nope|nah|not yet|not now|wait|stop|לא|עדיין לא|עוד לא|לא עכשיו|רגע|חכה|חכי)\W*$", re.I)
+NO_TROUBLE = re.compile(rf"\b(?:{NO}|no)\s+(?:(?:any|more|need to|היו|היתה|הייתה|יותר)\s+)?(?:bad|change|changes|problems?|issues?|errors?|bugs?|broken|fail\w*|crash\w*|stuck|hang\w*|complaints?|wrong|רע|רעה|בעיות|בעיה|תקלות|תקלה|שגיאות|שגיאה|תלונות|שבור\w*|נכשל\w*|נתקע\w*|תקוע\w*|קורס\w*)\b"
+                        r"|\b(?:stopped|no longer|לא|הפסיק) (?:crashing|failing|hanging|לקרוס|להיתקע)\b|^\W*(?:wait|hold on|רגע)\W+(?=(?:it |זה )?(?:works|עובד))", re.I)
+NOT_YES = re.compile(rf"^\W*(?:no|nope|nah|not|wait|hold on|stop|{NO}|רגע|חכה|חכי|עדיין לא|עוד לא|טרם)\b|\b(?:broken|fails?|failed|failing|crash\w*|not yet|but|except|errors?|stuck|hangs?|wrong|bad|nothing happens|does nothing|blank page|missing|still the same|same problem|try again|not really|almost|used to work|כמעט|שגיאה|שגיאות|תקוע\w*|נתקע\w*|לא קורה|אותו דבר|לא ממש|לא זה|שבור\w*|נכשל\w*|תקול\w*|קורס\w*|עדיין לא|עוד לא|אבל|חוץ מ\w*)\b"
+                     rf"|\b{NO}\s+(?:\w+\s+){{0,3}}(?:work|working|works|worked|approved?|done|good|ok|right|fixed|close|closed|success\w*|succeed\w*|עובד|עובדת|עובדים|עבד|עבדה|מאשר|מאשרת|מאושר|נראה|נראית|הצליח\w*|תקין|טוב|בסדר|לסגור|תסגור|מוכן|מוכנה)\b", re.I)
+NOT_DROP = re.compile(rf"\b{NO}\s+(?:\w+\s+){{0,2}}(?:drop|remove|delete|cancel|skip|להוריד|למחוק|לבטל|להסיר|לוותר|תוריד|תמחק|תבטל|תסיר|תוותר)\b|\b(?:please keep|^\W*keep|keep the|keep it|must not|אסור|תשאיר\w*|להשאיר|leave the|stays|בלי (?:למחוק|להוריד|להסיר))\b"
+                      rf"|^(?!.*\b(?:{NO}|no|never|בלי|gone|removed|dropped|deleted)\b).*\b(?:need|needs|want|צריך|צריכה|צריכים|רוצה|רוצים)\b(?!\s+(?:you\s+)?(?:to|it|this|that|ל\w+|ש\w+)\b)", re.I | re.S)
+NOT_SWITCH = re.compile(rf"\b{NO}\s+(?:\w+\s+)?(?:switch|turn|disable|stop|לכבות|תכבה|תכבי|לבטל|תבטל|להפסיק|תפסיק)\b|\b(?:must not|אסור)\b", re.I)
+
+
+def says_no(text: str) -> bool:
+    """A no, a "wait" or a "yes, but": never a yes to close on. "no problems" and "לא רע" are none of these."""
+    return bool(ONLY_NO.search(fold(text)) or NOT_YES.search(NO_TROUBLE.sub(" ", fold(text))))
+
+
+def says_keep(text: str) -> bool:
+    return bool(ONLY_NO.search(fold(text)) or NOT_DROP.search(fold(text)))
+
+
+def says_leave_the_rule(text: str) -> bool:
+    return bool(ONLY_NO.search(fold(text)) or NOT_SWITCH.search(fold(text)))
+
+
+def asks(text: str) -> bool:
+    return "?" in text or bool(ASKED.search(text)) or bool(re.search(r"\b(?:or not|או לא)\W*$", text, re.I))
+
+
+def wants_something(text: str) -> bool:
+    """An answer to it alone may not be enough: anything but a yes, a thanks or a question that only wants to know."""
+    return any(w not in YES for w in words(text)) and (not asks(text) or not ONLY_ASKS.search(fold(text)) or bool(WISH.search(fold(text))))
+
+
+def fold(text: str) -> str:
+    """The same letters whatever keyboard wrote the quotation marks."""
+    return (text or "").translate({0x2018: "'", 0x2019: "'", 0x05F3: "'", 0x201C: '"', 0x201D: '"', 0x201E: '"', 0x05F4: '"'})
+
+
+def short_yes(text: str) -> bool:
+    """The whole message is a short yes. It only saves the agent a step, and only when one task waits; the owner hears of it all the same."""
+    w = words(re.sub(r"['’]", "", text))
+    if asks(text) or says_no(text) or "very close" in " ".join(w):
+        return False
+    return text.strip().rstrip("\ufe0f🏻🏼🏽🏾🏿") == "👍" or 0 < len(w) <= 8 and all(x in YES or x in ("its", "ive") for x in w) and bool(YES_ALONE & set(w))
+
+
+def sentence_around(text: str, quote: str) -> str | None:
+    """The whole sentences of `text` in which these words stand, with their end mark; None when they do not stand there. A line that ends
+    with a colon belongs to the next one."""
+    m = re.search(r"\s+".join(re.escape(x) for x in fold(quote).split()), fold(text), re.I)
+    if not m:
+        return None
+    cuts = [0, *(x.end() for x in re.finditer(r"(?<!:)[ \t]*\n+|[.!?…]+(?=\s|$)", fold(text)) if not re.search(r":\s*$", text[:x.end()])), len(text)]
+    return text[max(c for c in cuts if c <= m.start()):min(c for c in cuts if c >= m.end())]
+
+
+def exact_words(r: dict, quote: str | None, what: str, never, more: str = "") -> str:
+    """The agent copies the owner's whole sentence. Refused here is only what needs no understanding: words that do not stand there, half a
+    sentence, somebody else's words, a question, and a plain no."""
+    r = {**dict(r), "text": re.sub(r"<pasted_content\b[^<>]*>.*?</pasted_content\b[^<>]*>", " ", r["text"], flags=re.S)}  # pasted from somewhere else
+    wrote = " ".join(r["text"].split())[:400]
+    if not (quote or "").strip():
+        if len([x for x in re.split(r"[.!?…\n]+", r["text"]) if x.strip()]) < 2 and (never(r["text"]) or asks(r["text"])):
+            raise Refused(f"refused: \"{wrote}\" is not a yes to {what}. {more}".rstrip())
+        raise Refused(f"refused: to {what}, copy the owner's own sentence that says so: --words \"…\". The owner wrote: \"{wrote}\". Read it again: is it about exactly this? "
+                      f"If you are not sure, leave it open and ask the owner. {more}".rstrip())
+    around = sentence_around(r["text"], quote.strip())
+    if around is None:
+        raise Refused(f"refused: \"{quote[:200]}\" does not stand in {r['id']}. --words takes the owner's own words, copied and not retold: \"{wrote}\"")
+    if re.sub(r"^\d+\s+", "", " ".join(words(fold(around)))) != re.sub(r"^\d+\s+", "", " ".join(words(fold(quote)))):
+        raise Refused(f"refused: these words are cut out of a longer sentence, which may say something else. Copy the whole sentence: \"{' '.join(around.split())[:400]}\"")
+    if around.lstrip().startswith(">"):
+        raise Refused(f"refused: \"{quote[:200]}\" is a line the owner quotes from somebody else")
+    if asks(around):
+        raise Refused(f"refused: \"{' '.join(around.split())[:200]}\" is a question, not a yes. Leave it open and answer the owner. {more}".rstrip())
+    if never(around):
+        raise Refused(f"refused: \"{' '.join(around.split())[:200]}\" says no, or yes with a \"but\", and nothing overrules that. Leave it open; if you are not sure what they want, ask. {more}".rstrip())
+    return " ".join(around.split())
+
+
+def one_for_one(conn, r: dict, tid: str, quote: str, about: set) -> None:
+    """One sentence closes one task, unless it names the next one too."""
+    had = [x[0] for x in conn.execute("select distinct e.task_id from plan_events e join tasks t on t.id = e.task_id where e.action = 'doubt' and e.task_id != ? "
+                                      "and e.reason like ? and t.status in ('done', 'dropped')", (tid, f"% in {r['id']}"))]
+    if had and not re.search(rf"\b{re.escape(tid)}\b", quote, re.I) and not share_a_word(subject(quote), about):
+        raise Refused(f"refused: {r['id']} closed {', '.join(had)} already, and this sentence does not name {tid}. Ask the owner about {tid}; if the wrong one was closed, `undo {had[0]}` first.")
+
+
+def fixed_words(r: dict, name: str, said: tuple, what: str, by_hand_too: bool = True) -> None:
+    """The whole message is one of these sentences, with the project's name in it."""
+    want = [x.format(name=name) for x in said]
+    if "?" in r["text"] or [x for x in words(r["text"]) if x not in ("please", "בבקשה")] not in [words(x) for x in want]:
+        raise Refused(f"refused: {what} needs the owner to write exactly this, as a message of its own: \"{want[0]}\" (or \"{want[1]}\"). {r['id']} says something else. "
+                      "If they want it, give them the sentence to send." + (" They can also run the command themselves in a terminal." if by_hand_too else ""))
+
+
+def asked_for(conn, tid: str) -> bool:
+    """This task came from a message of the owner."""
+    return bool(conn.execute("select 1 from request_tasks where task_id = ?", (tid,)).fetchone())
+
+
+def title_of(conn, tid: str) -> str:
+    return " ".join(str((conn.execute("select title from tasks where id = ?", (tid,)).fetchone() or [""])[0]).split())[:100]
+
+
+def by_hand(by: str | None) -> bool:
+    """A person typed the command at a terminal of this computer. An agent that only calls itself a person did not."""
+    import mp
+    return bool(by) and not mp.me() and by == mp.terminal_user()
+
+
+def in_force(conn, days: int = 3) -> list:
+    """What was closed, dropped, put away or switched in the last days and still stands: what was taken back since is not told again."""
+    out, seen = [], set()
+    for e in conn.execute("select id, task_id, action, agent, at, reason from plan_events where action in ('doubt', 'aside') and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?) order by id desc", (f"-{int(days)} days",)).fetchall():
+        tid, rule = e["task_id"], re.search(r"`undo (\w+)`", e["reason"] or "")
+        what = rule[1] if tid == "-" and rule else tid
+        if tid.startswith("T") and e["action"] == "aside":  # what is asked was reworded; that stands whatever became of the task
+            out.append(e)
+            continue
+        if what in seen:
+            continue
+        seen.add(what)
+        if conn.execute("select 1 from plan_events where action = 'undo' and id > ? and (task_id = ? and task_id != '-' or reason like ?)", (e["id"], tid, f"the rule {what} is %")).fetchone():
+            continue
+        now = conn.execute("select status from tasks where id = ?" if tid.startswith("T") else "select state from requests where id = ?", (tid,)).fetchone()
+        if tid != "-" and (not now or now[0] not in (("done", "dropped") if tid.startswith("T") else ("nothing", "answered"))):
+            continue
+        out.append(e)
+    return out
+
+
+def not_told(conn, e) -> bool:
+    return not conn.execute("select 1 from gate_blocks where what = ?", (f"told:{e['id']}",)).fetchone()
+
+
+def doubt(conn, tid: str, by: str, what: str) -> None:
+    """Something was done on the owner's words: it is written down, shown for three days, and the owner hears of it now."""
+    event(conn, tid, "doubt", None, None, by, what)
+    print(f"Tell the owner in your answer, in one line, so that they can say if you read them wrong: {what}." + (f" Wrong: `undo {tid}`." if tid != "-" else ""), file=sys.stderr)
+
+
+# ---------- lines written by hand in MASTER_PLAN.md ----------
+
+def take_hand_edits(conn, plan_path: Path, last_path: Path, strip) -> dict | None:
+    """Before MASTER_PLAN.md is written again: what someone changed in it by hand becomes an open request, and the
+    edited file is kept. `strip` removes the parts that never matter (the free notes block and the render time)."""
+    if not plan_path.exists() or not last_path.exists():
+        return None
+    import backup
+    now_text = backup.read_text(plan_path)
+    last_text = last_path.read_text(encoding="utf-8", errors="replace")
+    if now_text == last_text:
+        return None
+    a, b = strip(last_text), strip(now_text)
+    was = last_path.with_name("last-render.before.md")
+    if a == b or (was.exists() and strip(was.read_text(encoding="utf-8", errors="replace")) == b):
+        return None
+    before = set(a)
+    added = [x for x in b if x.strip() and x not in before]
+    after = set(b)
+    removed = [x for x in a if x.strip() and x not in after]
+    if not added and not removed:
+        return None
+    keep = last_path.parent / "hand-edits"
+    keep.mkdir(exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    kept = keep / f"{stamp}-MASTER_PLAN.md"
+    kept.write_text(now_text, encoding="utf-8")
+    text = "Changed by hand in MASTER_PLAN.md:\n" + "\n".join([f"+ {x}" for x in added] + [f"(removed) {x}" for x in removed])
+    r = record_request(conn, text, "", source="hand-edit")
+    if r:
+        event(conn, r["id"], "hand-edit", None, "new", "owner", f"kept as {kept.name}")
+        import shared
+        shared.queue_request(conn, plan_path.parent, r, "", "hand-edit", stamp + text)
+    return r
+
+
+def stalled_or_old(conn, days: int = 7) -> list[dict]:
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return [dict(r) for r in conn.execute("select id, title, updated_at from tasks where status in ('open', 'in_progress') and archived_at is null "
+                                          "and updated_at < ? order by updated_at limit 3", (since,))]

@@ -11,8 +11,8 @@
     {
       "name": "master-plan",
       "source": "./",
-      "description": "Task lifecycle skills (/task, /next, /save, /done) + multi-agent coordination board (/board, claims, cross-agent notes, git floor, recovery)",
-      "version": "2.0.1"
+      "description": "One reliable task list for Claude Code and Codex: every message you type is recorded, what is open is shown at the start, nothing closes without proof. Plus the optional multi-agent board.",
+      "version": "3.0.0"
     }
   ]
 }

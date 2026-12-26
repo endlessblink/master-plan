@@ -10,9 +10,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { openBoard, worktreeOf, snapshotOf, snapshotDiff, sessionWorktrees } from '../board.mjs';
+import { openBoard, stashes, worktreeOf, snapshotOf, snapshotDiff, sessionWorktrees } from '../board.mjs';
 import { ownsClaim } from '../session.mjs';
-import { realTarget, contains, shellCommands, destructiveGit, gitDryRun, resolveShellPath, writeTargetPaths, removesTracked } from '../shell-policy.mjs';
+import { realTarget, contains, shellCommands, destructiveGit, deletedOnRemote, gitDryRun, resolveShellPath, writeTargetPaths, removesTracked } from '../shell-policy.mjs';
 
 const OFF_FILE = path.join(os.homedir(), '.config', 'master-plan', 'gate.off');
 const notes = [];
@@ -77,7 +77,7 @@ function commandText(value) {
   if (/^(ba|z|da)?sh$/.test(path.basename(list[0] || '')) && /^-[a-z]*c$/.test(list[1] || '') && list[2]) return list[2];
   return list.map((w) => (/[\s;&|]/.test(w) ? `'${w}'` : w)).join(' ');
 }
-const IN_WORKTREE = new Set(['stash', 'reset', 'checkout', 'switch', 'restore', 'clean', 'commit', 'pull', 'am', 'merge', 'rebase', 'cherry-pick', 'revert', 'mv', 'rm']);
+const IN_WORKTREE = new Set(['stash', 'reset', 'checkout', 'switch', 'restore', 'clean', 'commit', 'pull', 'am', 'merge', 'rebase', 'cherry-pick', 'revert', 'mv', 'rm', 'apply']);
 const ON_BRANCH = new Set(['merge', 'rebase', 'cherry-pick']);
 
 const when = (t) => new Date(t).toISOString().replace('T', ' ').slice(0, 16);
@@ -188,11 +188,15 @@ function main(payload) {
       if (resolved.reason) notes.push(`Shell path not checked: ${resolved.reason}. No literal variable path was assumed.`);
       return resolved.path;
     };
+    const before = [], pushed = []; // folders to return to after ( … ) and with popd
     for (const w of shellCommands(command)) {
+      if (w.scope) { if (w.scope === 'open') before.push(dir); else if (before.length) dir = before.pop(); continue; }
       for (const reason of w.coverageNotes || []) notes.push(`Shell path not checked: ${reason}.`);
       const segment = w.join(' ');
       if (!w.length) continue;
       if (w[0] === 'cd' && w[1]) { dir = pathFor(w, 1, dir); continue; }
+      if (w[0] === 'pushd' && w[1]) { pushed.push(dir); dir = pathFor(w, 1, dir); continue; }
+      if (w[0] === 'popd') { if (pushed.length) dir = pushed.pop(); continue; }
       // Redirections write their target.
       for (const i of w.redirects || []) {
         const m = /^(\d?)(>>?)(.*)$/.exec(w[i]);
@@ -204,9 +208,15 @@ function main(payload) {
         }
       }
       if (path.basename(w[0]) === 'git') {
-        let gdir = dir, i = 1;
+        let gdir = dir, i = 1, inTree = false;
         while (i < w.length && w[i].startsWith('-')) {
           if (w[i] === '-C' && w[i + 1]) { gdir = pathFor(w, i + 1, gdir); i += 2; continue; }
+          const place = /^--(git-dir|work-tree)(?:=(.*))?$/s.exec(w[i]);
+          if (place) {
+            const at = place[2] === undefined ? pathFor(w, i + 1, dir) : pathFor(w, i, dir, { offset: place[1].length + 3 });
+            if (place[1] === 'work-tree') { gdir = at; inTree = true; } else if (at && !inTree) gdir = path.basename(at) === '.git' ? path.dirname(at) : at;
+            i += place[2] === undefined ? 2 : 1; continue;
+          }
           // Switching git's own hooks off for one command lets everything past the git-level guard (seen 28 Nov in a throwaway repo).
           const setting = w[i] === '-c' ? w[i + 1] : w[i].startsWith('-c') ? w[i].slice(2) : null;
           if (setting !== null && /^core\.hookspath(=|$)/i.test(String(setting))) refuseHooks(segment);
@@ -223,13 +233,24 @@ function main(payload) {
         const board = gdir ? boardFor(gdir) : null;
         const destructive = destructiveGit(sub, args);
         if (!board) { if (destructive) block(`Refused destructive command: ${destructive}. Nothing was changed.`); continue; }
-        const readOnly = gitDryRun(sub, args) || (sub === 'stash' && ['list', 'show'].includes(plain[0]));
+        const readOnly = gitDryRun(sub, args) || (sub === 'stash' && ['list', 'show'].includes(plain[0])) || (sub === 'apply' && args.some((a) => /^--(check|stat|numstat|summary)$/.test(a)) && !args.includes('--apply'));
         if (IN_WORKTREE.has(sub) && !readOnly) {
           const holder = board.holderOf({ path: gdir });
           if (holder && !mine(holder)) refuse(holder, `git ${sub} in ${worktreeOf(gdir)}`);
           checkWrite(gdir, `git ${sub} in ${gdir}`);
         }
+        if (sub === 'stash' && ['clear', 'drop', 'pop'].includes(plain[0])) { // one stack for all worktrees of the project
+          const which = /^(?:stash@\{)?(\d+)\}?$/.exec(plain[1] || '0')?.[1];
+          for (const entry of stashes(gdir).filter((x) => plain[0] === 'clear' || x.n === Number(which))) {
+            const holder = board.openClaims().find((c) => c.branch === entry.branch && !mine(c));
+            if (holder) refuse(holder, `the stash "${entry.text}"`);
+          }
+        }
         if (destructive) block(`Refused destructive command: ${destructive}. Nothing was changed.`);
+        if (sub === 'push' && !readOnly) {
+          const gone = deletedOnRemote(args);
+          for (const c of board.openClaims().filter((x) => x.branch && !mine(x) && (gone.includes('*') || gone.includes(x.branch)))) refuse(c, `git ${sub} ${args.join(' ')}`);
+        }
         if (ON_BRANCH.has(sub)) for (const name of plain) {
           const holder = board.holderOf({ branch: name });
           if (holder && !mine(holder)) refuse(holder, `git ${sub} ${name}`);

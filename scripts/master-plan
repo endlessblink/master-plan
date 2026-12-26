@@ -1,0 +1,4 @@
+#!/bin/sh
+# The command by name (npm). Not in bin/: a claude.ai account refuses a plugin that has a bin folder.
+here=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0" 2>/dev/null || echo "$0")")" && pwd)
+exec python3 "$here/../plan/mp.py" "$@"

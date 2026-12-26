@@ -29,7 +29,7 @@ async function main(lines) {
   const updates = lines.map((l) => l.split(' ')).filter((p) => p.length >= 3).map(([, to, ...ref]) => ({ to, ref: ref.join(' ') }))
     .filter((u) => u.ref.startsWith('refs/heads/') || u.ref === 'refs/stash');
   if (!updates.length) return;
-  const { openBoard, locate } = await import('../board.mjs');
+  const { openBoard, locate, stashes } = await import('../board.mjs');
   let here = null;
   try { here = locate(process.cwd()); } catch { /* git run from outside any worktree (--git-dir): only branches can be judged */ }
   let board;
@@ -39,6 +39,17 @@ async function main(lines) {
     const mine = c => ownsClaim(c, session);
     const told = new Set();
     for (const u of updates) {
+      if (u.ref === 'refs/stash') { // one stack for all worktrees: taking an entry away is judged by the branch it was made on
+        const all = stashes(process.cwd()), keep = /^0+$/.test(u.to) ? all.length : all.findIndex((x) => x.sha === u.to);
+        const taken = keep < 0 ? [] : all.slice(0, keep);
+        if (taken.length) {
+          const entry = taken.find((x) => claims.some((c) => c.branch === x.branch && !mine(c) && !c.stale));
+          if (!entry) continue;
+          const c = claims.find((x) => x.branch === entry.branch && !mine(x) && !x.stale);
+          process.stderr.write(`Refused by the project board: the stash "${entry.text}" belongs to branch ${c.branch}, held by ${c.owner} (${c.task || 'no task'}). All worktrees of a project share one stash. Nothing was changed.\n`);
+          process.exit(3);
+        }
+      }
       const branch = u.ref.startsWith('refs/heads/') ? u.ref.slice('refs/heads/'.length) : null;
       // A branch is held by name; a worktree's own branch and its stash are held with the worktree.
       const held = claims.find((c) => (branch && c.branch === branch) || (here && c.worktree === here.worktree && (!branch || branch === here.branch)));

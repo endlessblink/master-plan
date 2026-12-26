@@ -7,6 +7,34 @@ description: Task completion workflow — run tests, write regression tests for 
 
 Finalize a completed task: verify tests pass, add regression tests, commit changes, update MASTER_PLAN.md, and push.
 
+## First: does this project keep its tasks in the database?
+
+Run `python3 "${CLAUDE_PLUGIN_ROOT}/plan/mp.py" today` inside the project (on Windows without `python3`: `python` or `py -3`; the
+session start message gives the whole command that works here). Below, `master-plan` stands for that command.
+
+- It lists what is open: **follow this section only and skip the rest of this page.** Never edit `MASTER_PLAN.md` by
+  hand there; it is written from the database after every change.
+- It says the project is not on master-plan: use the file workflow below, and offer the owner once to turn it on
+  (`/master-plan:start`).
+
+1. Run the project's checks. A failing check means it is not done: fix it, or `touch` the task with a note.
+2. Close it with what you checked and what came out, in real sentences:
+   `master-plan done T-012 --checked "what you ran or looked at" --result "what came out" --commit <sha> --not-visible "why the owner cannot see it"`
+   - No code changed: `--no-code "why"` instead of `--commit`.
+   - The owner can see the change: `--try "what to try"` instead of `--not-visible`. It then waits; tell the owner what to try.
+3. The owner wrote that it works: `master-plan approve T-012 --request R-020 --words "..."` (the number of that message, and the owner's whole sentence that says so). If it does not work:
+   `master-plan status T-012 open --why "what the owner saw"`.
+   A short yes needs no `--words` when one task waits. One sentence closes one task, and the rest of the message stays open. The program does not
+   judge what the words mean, you do: in doubt leave it open and ask. Tell the owner in your answer what you closed on which words. If they say it
+   was wrong: `master-plan undo T-012`. The same goes for `drop` and `rule`.
+4. A task with an open part, or one that waits for another task, does not close. Finish the part; do not drop it to get past this.
+5. Something the owner asked for is dropped only by the owner's own message: `master-plan drop T-012 --why "..." --request R-021 --words "..."`.
+6. Commit, push and merge only as the project's own rules allow.
+
+---
+
+# The file workflow (projects without the database)
+
 ## Triggers
 
 - `/master-plan:done` - Main command
