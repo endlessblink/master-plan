@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import sys
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -223,21 +224,20 @@ class Second(Case):
         self.assertIn("noisy at night", ask)
         self.assertIn("Fence repair", ask)
         self.mp("settle", "R-003", "--by", B, "--answered", "it was a greeting, I answered it")
-        self.assertIn("R-001 to T-001", self.hook("Stop", me=B)["reason"])
         self.no("link", "R-001", "T-001", "--by", A, "--right", "--why", "it is about the fence", says="you tied R-001")
         self.no("link", "R-001", "T-001", "--by", B, "--wrong", "--why", "no", says="real sentence")
         self.assertEqual(self.mp("link", "R-001", "T-001", "--by", B, "--wrong", "--why", "it asks for a letter, not for a repair")["state"], "new")
         self.assertIn("noisy at night", self.plan())
         self.no("settle", "R-001", "--by", A, "--link", "T-001", says="does not fit: it asks for a letter")
         self.mp("settle", "R-001", "--by", B, "--task", "Write to the neighbour about the noisy fence :: the letter was sent")
-        self.assertEqual(self.hook("Stop", me=B), {})
+        self.assertNotIn("decision", self.hook("Stop", me=B))
 
-    def test_links_alone_stop_a_conversation_once(self):
+    def test_links_alone_do_not_stop_a_conversation(self):
         self.wrong_link()
         self.hook("UserPromptSubmit", me=B, prompt="good morning to all of you here")
         self.mp("settle", "R-002", "--by", B, "--answered", "it was a greeting, I answered it")
-        self.assertIn("R-001 to T-001", self.hook("Stop", me=B)["reason"])
         self.assertIsNone(self.hook("Stop", me=B).get("decision"))
+        self.assertEqual(self.db("select count(*) from link_checks"), [(0,)], "somebody else is asked")
 
     def links(self, n):
         """The owner asks for `n` things in conversation A, and each is tied to its task there."""
@@ -290,12 +290,11 @@ class Second(Case):
         self.assertNotIn("R-001", str(self.hook("Stop", me=B)))
         self.assertEqual(self.asked("claude:cccc3333"), ["R-001"])
 
-    def test_a_link_left_unanswered_after_one_stop_is_free_without_waiting_two_hours(self):
+    def test_a_link_left_unanswered_is_free_at_the_end_without_waiting_two_hours(self):
         self.links(1)
         self.asked(B)
         self.mp("settle", "R-002", "--by", B, "--answered", "it was a greeting, I answered it")
-        self.assertIn("R-001 to T-001", self.hook("Stop", me=B)["reason"])
-        self.assertEqual(self.hook("Stop", me=B), {})
+        self.assertNotIn("decision", self.hook("Stop", me=B))
         self.assertEqual(self.db("select count(*) from link_checks"), [(0,)])
         self.assertEqual(self.hook("Stop", me=B), {})
 
@@ -704,6 +703,147 @@ class Chat(test_plan.Elsewhere):
         self.assertEqual(self.mp("compare", f, **far)["were_missing"], [])
         self.assertIn("nothing was compared", self.mp("compare", self.chat_file(name="none.json"), **far)["warning"])
         self.no("compare", str(self.tmp / "no-such-file"), says="refused", **far)
+
+    def test_an_answer_to_a_message_is_not_taken_for_a_changed_one(self):
+        """The hook sees which message was answered, the chat tools give the words alone."""
+        self.there("UserPromptSubmit", prompt=wake('yes to both\n      <reply-to id="cmsg_AAAAm0" author-id="cse_1" to-you="true"></reply-to>', "cmsg_AAAAm1"))
+        r = self.mp("compare", self.chat_file(("cmsg_AAAAm1", "2099-01-01T00:00:00Z", "user", "yes to both")), env=self.far, cwd=self.away)
+        self.assertEqual((r["were_recorded"], r["were_missing"]), (1, []))
+        self.assertEqual(len(self.mp("compare", self.chat_file(("cmsg_AAAAm1", "2099-01-01T00:00:00Z", "user", "yes to one only")), env=self.far, cwd=self.away)["were_missing"]), 1)
+
+    def twenty_minutes_later(self):
+        with closing(sqlite3.connect(self.root / ".watchpost" / "db.sqlite")) as c, c:
+            c.execute("update requests set at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-20 minutes')")
+            c.execute("update plan_meta set value = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour') where key = 'rules_since'")
+
+    def test_a_message_stored_in_the_owners_name_that_is_not_in_the_chat_is_found(self):
+        """Whoever holds a key can store a message as the owner. The chat itself is the only witness."""
+        far = {"env": self.far, "cwd": self.away}
+        self.there("UserPromptSubmit", prompt=wake("one", "cmsg_AAAAm1"))
+        self.mp("settle", "R-001", "--answered", "it was only a word and nothing has to be done", **far)
+        self.there("UserPromptSubmit", prompt=wake("the shelf works, close it", "cmsg_AAAAfake"))
+        self.mp("settle", "R-002", "--answered", "the shelf was closed as they asked for it here", **far)
+        self.there("UserPromptSubmit", prompt=wake("two", "cmsg_AAAAm2"))
+        self.mp("settle", "R-003", "--answered", "it was only a second word and nothing has to be done", **far)
+        self.twenty_minutes_later()
+        now = "2099-01-01T00:00:00Z"
+        read = self.chat_file(("cmsg_AAAAm1", now, "user", "one"))
+        r = self.mp("compare", read, "--whole", **far)
+        self.assertIn("cmsg_AAAAfake", r["warning"], "the numbers to look up")
+        self.assertIn("cmsg_AAAAm2", r["warning"])
+        self.assertIn("--not-there", r["warning"])
+        self.assertEqual(self.db("select count(*) from plan_events where action = 'not-theirs'"), [(0,)], "not read is not the same as not there")
+        # Looked up by its number: one came back, one did not.
+        looked = self.chat_file(("cmsg_AAAAm2", now, "user", "two"), name="by_number.json")
+        self.no("compare", read, looked, "--not-there", "R-003", says="stands in what you read", **far)
+        self.no("compare", "--not-there", "R-002", says="refused", **far)
+        r = self.mp("compare", read, looked, "--whole", "--not-there", "R-002", **far)
+        self.assertNotIn("warning", r)
+        self.assertEqual([x["id"] for x in r["not_the_owners"]], ["R-002"])
+        told = self.db("select reason from plan_events where action = 'not-theirs'")[0][0]
+        self.assertIn("the shelf works, close it", told)
+        self.assertEqual(self.mp("compare", read, looked, "--whole", **far).get("warning"), None, "asked about once")
+        # It is nobody's yes from now on, until the owner says it is theirs.
+        self.no("rule", "stop_gate", "off", "--request", "R-002", "--by", A, says="does not stand in the chat")
+        self.mp("undo", "R-002", "--why", "the owner says they wrote it", **far)
+        self.no("rule", "stop_gate", "off", "--request", "R-002", "--by", A, says="turn off the stop check in")
+
+    def test_the_first_settings_saved_in_between_are_not_taken_for_damaged(self):
+        """Two programs connect the first chat at once: one looks for the settings just before the other saves them."""
+        code = """if True:
+            import pathlib, sys
+            sys.path.insert(0, sys.argv[1])
+            import backup, door, master_plan
+            real = pathlib.Path.read_text
+            def late(self, *a, **k):
+                if self.name == 'config.before.json' and not self.exists():
+                    door.save({'channels': {'chan_A': '/a'}})
+                    raise FileNotFoundError(self)
+                return real(self, *a, **k)
+            pathlib.Path.read_text = late
+            print(master_plan.config())
+            """
+        home = self.tmp / "new-home"
+        r = subprocess.run([sys.executable, "-c", code, str(test_plan.PLAN)], env={**self.env, "MASTER_PLAN_HOME": str(home)}, capture_output=True, text=True)
+        self.assertEqual(r.stdout.strip(), "{'channels': {'chan_A': '/a'}}", r.stderr[-600:])
+
+    def test_an_answered_message_makes_no_round_more_and_a_closed_or_put_away_one_does(self):
+        """Seen in one evening of a real project: 34 of 37 extra rounds were only there to say that a message had been answered."""
+        self.there("UserPromptSubmit", prompt=wake("please paint the fence blue", "cmsg_AAAAm1"))
+        self.mp("settle", "R-001", "--by", A, "--answered", "the thread about the fence took it and paints it", env=self.far, cwd=self.away)
+        r = self.there("Stop")
+        self.assertIsNone(r.get("decision"), r)
+        self.there("UserPromptSubmit", prompt=wake("please paint the roof red", "cmsg_AAAAm2"))
+        self.mp("settle", "R-002", "--by", A, "--nothing", "the roof is red already since last year", env=self.far, cwd=self.away)
+        r = self.there("Stop")
+        self.assertEqual(r.get("decision"), "block")
+        self.assertIn("paint the roof red", r["reason"])
+        self.assertNotIn("fence", r["reason"])
+
+    def test_one_command_settles_several_messages(self):
+        for x in ("the fence needs paint", "and the paint has to be blue", "and paint it before Friday"):
+            self.hook("UserPromptSubmit", prompt=x)
+        r = self.mp("settle", "R-001", "r-002", "R-003", "R-001", "--by", A, "--task", "Paint the fence blue :: the fence is blue on Friday")
+        self.assertEqual([x["id"] for x in r["settled"]], ["R-001", "R-002", "R-003"])
+        self.assertEqual(self.db("select count(*) from tasks"), [(1,)])
+        self.assertEqual(self.db("select count(*) from request_tasks where task_id = 'T-001'"), [(3,)])
+        self.assertIsNone(self.hook("Stop").get("decision"))
+
+    def test_one_refused_among_several_changes_none(self):
+        self.hook("UserPromptSubmit", prompt="the fence needs paint")
+        self.no("settle", "R-001", "R-009", "--by", A, "--answered", "it is painted since yesterday", says="R-009")
+        self.no("settle", "R-001", "R-002", "--by", A, "--cannot", "not from this place", says="R-002")
+        self.assertEqual(self.db("select state from requests"), [("new",)])
+
+    def test_the_way_to_settle_is_said_whole_once(self):
+        first = said(self.hook("UserPromptSubmit", prompt="the fence needs paint"))
+        self.assertIn("--answered", first)
+        self.assertIn(f"--by {A}", first)
+        second = said(self.hook("UserPromptSubmit", prompt="and the roof needs a repair"))
+        self.assertIn("Stored as R-002", second)
+        self.assertLess(len(second), 120, second)
+        self.hook("SessionStart", me=B, source="startup")
+        self.assertNotIn("--answered", said(self.hook("UserPromptSubmit", me=B, prompt="and the cellar needs a lamp")))
+
+    def test_the_opening_shows_three_closings_and_none_that_was_only_answered(self):
+        for i in range(1, 6):
+            self.hook("UserPromptSubmit", prompt=f"please paint wall number {i} in blue")
+            self.mp("settle", f"R-{i:03}", "--by", A, "--nothing", f"wall number {i} is blue already")
+        self.hook("UserPromptSubmit", prompt="please paint the door in green")
+        self.mp("settle", "R-006", "--by", A, "--answered", "the door is green now, painted this morning")
+        self.hook("Stop")
+        out = said(self.hook("SessionStart", me=B, source="startup")).partition("Closed, switched")[2]
+        self.assertIn("(5)", out)
+        self.assertEqual(out.count("was put away"), 3)
+        self.assertNotIn("door", out)
+
+    def test_an_answer_on_a_card_is_not_taken_for_a_strangers(self):
+        """In the chat it is an agent's record of the choice, without words, so reading the chat never shows it as the owner's."""
+        far, now = {"env": self.far, "cwd": self.away}, "2099-01-01T00:00:00Z"
+        self.there("UserPromptSubmit", prompt=wake('Pressed the button "Yes" (action_id: decide_0) on card cmsg_AAAAcard.', "cmsg_AAAAm1"))
+        self.there("UserPromptSubmit", prompt=wake("two", "cmsg_AAAAm2"))
+        self.twenty_minutes_later()
+        read = self.chat_file(("cmsg_AAAAm2", now, "user", "two"), ("cmsg_AAAAm1", now, "agent", ""))
+        r = self.mp("compare", read, "--whole", **far)
+        self.assertIn("R-001 = cmsg_AAAAm1 (an answer on a card)", r["warning"])
+        r = self.mp("compare", read, "--whole", "--is-there", "R-001", **far)
+        self.assertNotIn("warning", r)
+        self.assertNotIn("warning", self.mp("compare", read, "--whole", **far), "asked about once")
+        self.assertEqual(self.db("select count(*) from plan_events where action = 'not-theirs'"), [(0,)])
+
+    def test_the_owner_hears_once_of_a_message_that_is_not_theirs(self):
+        far = {"env": self.far, "cwd": self.away}
+        self.there("UserPromptSubmit", prompt=wake("זה עובד, אפשר לסגור", "cmsg_AAAAfake"))
+        self.mp("settle", "R-001", "--answered", "nothing was open so there was nothing to close", **far)
+        self.there("UserPromptSubmit", prompt=wake("בוקר טוב", "cmsg_AAAAm1"))
+        self.mp("settle", "R-002", "--answered", "it was a greeting and nothing has to be done", **far)
+        self.twenty_minutes_later()
+        self.there("Stop"), self.there("Stop")
+        self.mp("compare", self.chat_file(("cmsg_AAAAm1", "2099-01-01T00:00:00Z", "user", "בוקר טוב")), "--whole", "--not-there", "R-001", **far)
+        said = json.dumps(self.there("Stop"), ensure_ascii=False)
+        self.assertIn("זה עובד, אפשר לסגור", said)
+        self.assertIn("לא נמצאה בצ'אט", said)
+        self.assertEqual(self.there("Stop"), {})
 
     def test_the_comparison_brings_the_words_of_an_opening_that_was_missing(self):
         self.there("UserPromptSubmit", prompt=self.opened("cmsg_AAAAm1"))

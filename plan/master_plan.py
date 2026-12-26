@@ -42,7 +42,7 @@ def tool(root: Path | None = None) -> str:
 
 def config() -> dict:
     """This computer's settings. A damaged file is never read as "nothing is set": the last good copy is used, and without one it is an error."""
-    f = backup.home() / "config.json"
+    f, bad = backup.home() / "config.json", False
     for x in (f, f, f.with_name("config.before.json")):
         try:
             c = json.loads(x.read_text(encoding="utf-8"))
@@ -53,8 +53,11 @@ def config() -> dict:
         except FileNotFoundError:
             continue
         except (OSError, ValueError):
+            bad = True
             time.sleep(0.05)
     if f.exists():
+        if not bad:  # another program saved the first settings since they were looked for
+            return config()
         raise Refused(f"refused: the settings of master-plan on this computer cannot be read ({f}), and there is no copy of them. Nothing was changed.")
     return {}
 
@@ -575,6 +578,10 @@ def cmd_undo(args, root: Path) -> int:
         tid = args.id.upper()
         if tid.startswith("R"):
             r = rules.request(conn, tid)
+            if rules.not_theirs(conn, tid):
+                with conn:
+                    rules.event(conn, tid, "theirs", None, None, args.by, args.why)
+                return say({"ok": True, "id": tid, "status": r["state"], "next": f"{tid} counts as the owner's again"})
             if r["state"] not in ("nothing", "answered"):
                 raise Refused(f"refused: {tid} was not put away without a task (it is {r['state']})")
             with conn:
@@ -825,6 +832,9 @@ def cmd_codex_cloud(args, root: Path) -> int:
     return say(codex_cloud.write(root))
 
 
+CARD_ANSWER = re.compile(r'\s*(?:Pressed the button|Chose) "')
+
+
 def cmd_compare(args, root: Path) -> int:
     """What the owner wrote, against what is recorded. A message that is missing is added now, and the agent that compared answers for it."""
     from hook import NO_WORDS
@@ -857,18 +867,44 @@ def cmd_compare(args, root: Path) -> int:
                     missing.append({"id": r["id"], "at": at, "text": plan_db.one_line(r["text"], 200)})
             if args.silent is not None:
                 rules.set_meta(conn, "codex_silent", args.silent)
-            unread = []
+            unread, theirs = [], []
+            if (args.not_there or args.is_there) and not (args.from_chat and (seen or args.also_read)):
+                raise Refused("refused: --not-there and --is-there go with the files of the chat you read, so that it is known that you can read it")
             if args.from_chat and seen:
-                # What is recorded since the last time and does not stand in what was read shows that something was not read.
+                # What is recorded and does not stand in what was read: a part of the chat was not read, or somebody else stored it in the owner's name.
+                # The last two days are looked at again also when they were compared, since whoever can store a message can say that too.
                 last, ids = rules.meta(conn, "compared_at") or since, {short(str(r[0])) for r in rows} | set(filter(None, (args.also_read or "").split(",")))
-                unread = [x[0] for x in conn.execute("select f.request_id, f.key from from_chat f join requests r on r.id = f.request_id where r.at >= ? and r.at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes')",
-                                                     (last,)) if short(x[1].split("#")[0]) not in ids]
+                unread = [(x[0], x[1].split("#")[0] + (" (an answer on a card)" if CARD_ANSWER.match(x[2]) else "")) for x in conn.execute(
+                    "select f.request_id, f.key, r.text from from_chat f join requests r on r.id = f.request_id where r.at >= max(?, min(?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 days'))) "
+                    "and r.at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes') and not exists (select 1 from plan_events e where e.task_id = r.id and e.action in ('not-theirs', 'theirs'))",
+                    (since, last)) if short(x[1].split("#")[0]) not in ids]
+                for rid in args.is_there:
+                    r = rules.request(conn, rid)
+                    if r["id"] in [u[0] for u in unread]:
+                        rules.event(conn, r["id"], "theirs", None, None, args.by, "looked up in the chat, and it is there as the owner's")
+                        unread = [u for u in unread if u[0] != r["id"]]
+                for rid in args.not_there:
+                    r = rules.request(conn, rid)
+                    if rules.not_theirs(conn, r["id"]):
+                        continue
+                    if r["id"] not in [u[0] for u in unread]:
+                        raise Refused(f"refused: {r['id']} stands in what you read, is not from the chat, or was looked up before")
+                    done = [e[0] for e in conn.execute("select distinct task_id from plan_events where action in ('doubt', 'approve', 'drop') and task_id like 'T-%' and reason like ?", (f"%in {r['id']}",))]
+                    rules.event(conn, r["id"], "not-theirs", None, None, args.by, f"{r['id']} is stored in the owner's name but does not stand in the chat: \"{plan_db.one_line(r['text'], 160)}\""
+                                + (f". Closed on its words: {', '.join(done)}" if done else ""))
+                    theirs.append({"id": r["id"], "at": r["at"], "text": plan_db.one_line(r["text"], 200), "closed_on_its_words": done})
+                unread = [u for u in unread if u[0] not in [x["id"] for x in theirs]]
                 if args.whole and not unread:
                     rules.set_meta(conn, "compared_at", rules.now_iso())
         plan_db.render_markdown(conn, root)
     return say({"ok": True, "owner_messages_read": seen, "were_recorded": seen - len(missing), "were_missing": missing,
                 **({"next": "settle each of these like any other message"} if missing else {}),
-                **({"warning": f"{len(unread)} recorded message(s) do not stand in what was read ({', '.join(unread[:8])}), so a part of the chat was not read. Read the other threads and run it again"}
+                **({"not_the_owners": theirs, "next": "Tell the owner now, one line each: this message is stored in their name and is not in the chat. If they wrote it: `undo R-…`. If not, somebody has the key: "
+                    "ask them whether to replace it, and take back what was closed on its words (`undo T-…`)"} if theirs else {}),
+                **({"warning": f"{len(unread)} recorded message(s) do not stand in what was read. Look these up in the chat by their numbers, with the tool that reads messages by id: {', '.join(f'{u[0]} = {u[1]}' for u in unread[:24])}"
+                    f"{' and more, which the next run names' if len(unread) > 24 else ''}. Save what comes back to a file and run the same command again with that file too. One that does not come back, although the others do, "
+                    "was not written by the owner there: add --not-there R-… for it. An answer on a card stands in its thread as a record of the choice, written by an agent and without words, with the owner "
+                    "as the one who chose: add --is-there R-… for it, and --not-there only when no such record is in the thread"}
                     if args.from_chat and unread and args.whole else {"warning": "add --whole when the chat and every thread active since the last time were read; until then this does not count as a comparison"}
                     if args.from_chat and seen and not args.whole else {}),
                 **({} if seen else {"warning": "no message of the owner was found in what was given, so nothing was compared"})})
@@ -877,8 +913,11 @@ def cmd_compare(args, root: Path) -> int:
 def cmd_settle(args, root: Path) -> int:
     with plan_db.open_db(root) as conn:
         need_rules(conn)
-        r = rules.request(conn, args.id)
+        asked = [rules.request(conn, x) for x in dict.fromkeys(x.upper() for x in args.id)]
+        r = asked[0]
         if args.cannot is not None:
+            if len(asked) > 1:
+                raise Refused("refused: --cannot is said of one message at a time")
             if args.task or args.link or args.answered or args.nothing:
                 raise Refused("refused: --cannot stands on its own: either this conversation settles the message, or another one gets it")
             with conn:
@@ -907,8 +946,11 @@ def cmd_settle(args, root: Path) -> int:
                 if not done.strip():
                     raise Refused(f"refused: write the task as \"title :: how we know it is done\"; \"{title.strip()}\" has no done line")
                 ids.append(create_task(conn, title, args.by, f"from {r['id']}", done_when=done.strip(), priority=args.priority))
-            out = rules.settle_request(conn, r["id"], args.by, ids, args.answered, args.nothing, args.covers, "; ".join(lines), args.because)
+            outs = [rules.settle_request(conn, x["id"], args.by, ids, args.answered, args.nothing, args.covers, "; ".join(lines), args.because) for x in asked]
+            out = outs[0]
         plan_db.render_markdown(conn, root)
+    if len(asked) > 1:
+        return say({"ok": True, "settled": outs})
     if ids and len(r["text"]) > 40:
         out = {**out, "the_owner_wrote": plan_db.one_line(r["text"], 600), "check": "is each thing they asked covered by these tasks? If not, add it now: `task … --request " + r["id"] + "`"}
     return say({"ok": True, **out})
@@ -967,14 +1009,14 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
         out.append("Tell the owner in one line: " + " and ".join({"capture": "their messages are NOT recorded in this project", "stop_gate": "agents are not stopped when something is left open"}[k] for k in off)
                    + f", since the rule {' and '.join(off)} is off. If they want it back: `undo {off[0]}`.")
     stands = rules.in_force(conn)
-    news = [e for e in stands if e["action"] == "doubt" and rules.not_told(conn, e)]
+    news = [e for e in stands if e["action"] in ("doubt", "not-theirs") and rules.not_told(conn, e)]
     if news:
         out.append(f"Tell the owner, one line each: nobody told them yet that this was done on their words ({len(news)}):")
         out += [f"- {line(e['reason'], 300)}" for e in news[:limit]]
-    unsure = [(e["at"][:10], e["reason"]) for e in stands if e not in news]
+    unsure = [(e["at"][:10], e["reason"]) for e in stands if e not in news and not rules.only_answered(e)]
     if unsure:
         out.append(f"Closed, switched or put away on the owner's own words in the last days ({len(unsure)}). If the owner says one is wrong, `undo` takes it back:")
-        out += [f"- {u[0]}: {line(u[1], 300)}" for u in unsure[:limit]]
+        out += [f"- {u[0]}: {line(u[1], 200)}" for u in unsure[:3]]
     today = owners_day(conn)
     due = conn.execute("select t.id, t.title, d.due from task_details d join tasks t on t.id = d.task_id where d.due is not null and d.due <= ? "
                        "and t.status in ('open', 'in_progress', 'blocked') and t.archived_at is null order by d.due", (today,)).fetchall()
@@ -1477,6 +1519,8 @@ def add_commands(sub) -> None:
     p.add_argument("--also-read", help=argparse.SUPPRESS)
     p.add_argument("--whole", action="store_true", help="the project's chat and every thread active since the last time were read, whole")
     p.add_argument("--from-chat", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--is-there", action="append", default=[], metavar="R-ID", help="this one was looked up in the chat and is there as the owner's, such as a choice on a card")
+    p.add_argument("--not-there", action="append", default=[], metavar="R-ID", help="this recorded message was looked up in the chat by its number and is not there")
     by(p, required=False)
     p.set_defaults(fn=cmd_compare)
 
@@ -1485,8 +1529,8 @@ def add_commands(sub) -> None:
     door.add_command(sub)
     shared.add_commands(sub)
 
-    p = sub.add_parser("settle", help="Say what became of a message: tasks, an answer, or nothing to do and why")
-    p.add_argument("id")
+    p = sub.add_parser("settle", help="Say what became of a message, or of several with the same answer: tasks, an answer, or nothing to do and why")
+    p.add_argument("id", nargs="+")
     p.add_argument("--task", action="append", default=[], metavar="\"TITLE :: DONE LINE\"", help="a new task (repeat for each thing asked)")
     p.add_argument("--link", action="append", default=[], help="a task that already covers it (repeat)")
     p.add_argument("--answered", help="what you answered")

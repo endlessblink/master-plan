@@ -713,6 +713,81 @@ class Elsewhere(Case):
         for secret in ("private", self.key, "mp_guess"):
             self.assertNotIn(secret, text)
 
+    def log_rows(self):
+        return [json.loads(x) for x in (Path(self.env["MASTER_PLAN_HOME"]) / "door.log").read_text(encoding="utf-8").splitlines()]
+
+    def test_a_decoy_is_named_in_the_log_and_looks_like_a_wrong_key_from_outside(self):
+        decoy = self.mp("door", "--decoy", "old-backup")["key"]
+        self.no("door", "--decoy", "cloud", says="already a key named cloud")
+        self.no("door", "--new-key", "old-backup", "--channel", CHAN, says="is a decoy")
+        self.assertRegex(decoy, r"^mp_[\w-]{43}$")
+
+        def raw(key, method="POST", path="/run", proto="https", came_from="203.0.113.7"):
+            import http.client
+            c = http.client.HTTPConnection("127.0.0.1", int(self.port), timeout=20)
+            c.request(method, path, b'{"argv": ["today"]}', {"Authorization": f"Bearer {key}", "X-Forwarded-Proto": proto, "X-Forwarded-For": came_from})
+            r = c.getresponse()
+            got = r.status, [h for h in r.getheaders() if h[0] != "Date"], r.read()
+            c.close()
+            return got
+        for how in ({}, {"path": "/hook"}, {"path": "/sync"}, {"path": "/x"}, {"method": "GET"}, {"proto": "http"}):
+            self.assertEqual(raw(decoy, **how), raw("mp_guess", **how), how)
+        self.assertEqual([raw(decoy, came_from="203.0.113.8")[0] for _ in range(21)], [401] * 20 + [429])
+        rows = self.log_rows()
+        self.assertEqual({(r["key"], r["kind"]) for r in rows}, {("old-backup", "decoy"), (None, None)})
+        self.assertEqual((rows[-1]["key"], rows[-1]["kind"], rows[-1]["answer"], rows[-1]["list"], rows[-1]["accepted"]), ("old-backup", "decoy", 429, None, False))
+        self.assertFalse([r for r in rows if r["accepted"]])
+        self.assertNotIn(decoy, (self.tmp / "home" / "door.log").read_text() + (self.tmp / "home" / "config.json").read_text())
+
+    def test_the_log_says_which_list_was_tried_and_whether_the_key_opened_it(self):
+        other = self.tmp / "other"
+        other.mkdir()
+        subprocess.run(["git", "-C", str(other), "init", "-q"], check=True, env=self.env)
+        self.mp("start", cwd=other)
+        self.mp("setup", "--channel", OTHER, "--root", str(other))
+        mine, theirs = self.root.name, "other"
+
+        def last(n=1):
+            return [(r["key"], r["kind"], r["what"], r["list"], r["accepted"], r["answer"]) for r in self.log_rows()][-n:]
+        self.there("UserPromptSubmit", prompt=wake("mine"))
+        self.assertEqual(last(), [("cloud", "active", "UserPromptSubmit", mine, True, 200)])
+        self.mp("today", env=self.far, cwd=self.away)
+        self.assertEqual(last(), [("cloud", "active", "today", mine, True, 200)])
+        away = {"MASTER_PLAN_HOME": str(self.tmp / "far2"), "CLAUDE_CODE_SESSION_ID": "another-one-1"}
+        self.there("UserPromptSubmit", me="claude:another-one-1", env=away, prompt=wake("theirs", "cmsg_BBBBm1", OTHER))
+        self.assertEqual(last(), [("cloud", "active", "UserPromptSubmit", theirs, False, 200)])
+        self.there("UserPromptSubmit", me="claude:another-one-2", env=away, prompt=wake("nobody's", "cmsg_CCCCm1", "chan_CCCC"))
+        self.assertEqual(last(), [("cloud", "active", "UserPromptSubmit", None, True, 200)])
+        self.no("today", says="not connected", env={**self.far, **away}, cwd=self.away)
+        self.assertEqual(last(), [("cloud", "active", "today", None, False, 200)])
+        second = self.mp("door", "--new-key", "second", "--channel", OTHER)["key"]
+        self.no("today", says="not connected", env={**self.far, "MASTER_PLAN_KEY": second}, cwd=self.away)
+        self.assertEqual(last(), [("second", "active", "today", mine, False, 200)])
+        self.assertEqual(self.ask(key=self.key, argv=5, session=A)[0], 200)
+        self.assertEqual(self.ask(key=self.key, path="/hook", hook_event_name=7, session_id=[1], prompt={"a": 1})[0], 200)
+
+    def test_a_cancelled_key_keeps_its_name_in_the_log_and_opens_nothing(self):
+        self.there("UserPromptSubmit", prompt=wake("mine"))
+        fresh = self.mp("door", "--new-key", "cloud", "--channel", CHAN)["key"]
+        for _ in range(25):  # an old conversation goes on with it all day, and that is no attack
+            self.assertEqual(self.ask(key=self.key, argv=["today"], session=A)[0], 401)
+        r = self.log_rows()[-1]
+        self.assertEqual((r["key"], r["kind"], r["accepted"], r["answer"]), ("cloud", "cancelled", False, 401))
+        self.assertEqual(self.ask(key=fresh, argv=["today"], session=A)[0], 200)
+        self.mp("door", "--remove-key", "cloud")
+        self.assertEqual(self.ask(key=fresh, argv=["today"], session=A)[0], 401)
+        r = self.log_rows()[-1]
+        self.assertEqual((r["key"], r["kind"]), ("cloud", "cancelled"))
+        f = self.tmp / "home" / "config.json"
+        c = json.loads(f.read_text())
+        self.assertNotIn(fresh, f.read_text())
+        self.assertTrue(all(set(k) == {"name", "sha256", "at"} for k in c["replaced"]))
+        c["replaced"] = [k["sha256"] for k in c["replaced"]]  # as an older version kept them
+        f.write_text(json.dumps(c))
+        self.assertEqual(self.ask(key=fresh, argv=["today"], session=A)[0], 401)
+        r = self.log_rows()[-1]
+        self.assertEqual((r["key"], r["kind"]), (None, "cancelled"))
+
     def test_nobody_signs_with_another_name_from_elsewhere(self):
         self.there("UserPromptSubmit", prompt=wake("one"))
         for n, by in enumerate((["--by", B], [f"--by={B}"], ["--b", B], [f"--b={B}"])):

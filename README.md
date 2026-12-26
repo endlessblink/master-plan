@@ -14,7 +14,7 @@ Agents say "I'll remember" and then forget. From version 3 the plan does the rem
 
 - **Every message you type is recorded, word for word**, before the agent sees it. The agent has to say what became of it: a task, an answer, or nothing to do and why. Messages from scripts and other agents are kept apart, so they do not flood the list.
 - **Every conversation opens with what is open**: messages nobody settled, tasks waiting for you, work that stalled, due dates.
-- **The agent is stopped before it finishes** with one of your messages unsettled, or with a task in hand and no word on where it stands. At most twice, so it never gets stuck; what is left is shown to the next conversation.
+- **The agent is stopped before it finishes** with one of your messages unsettled, or with a task in hand and no word on where it stands. At most twice, so it never gets stuck; what is left is shown to the next conversation. A message that was simply answered costs no extra step: the agent goes on only for a task closed on your words, a message put away, or one you did not write.
 - **A message is tied to the right thing.** A task that shares no word with it is refused until the agent says why it fits, a task that was closed earlier cannot carry it, and "someone is still on it" does not settle it. When two tools wrote the same work as two tasks, the agent is asked about it once.
 - **What never reached the list is looked for.** `compare` holds what you wrote in the project's chat against what is recorded and adds what is missing. Once a day a conversation is asked to do it, and `today` says so when it was not done.
 - **Nothing closes without proof**: what was checked, what came out, and which commit. A change you can see waits until you write that it works.
@@ -98,7 +98,14 @@ One message can reach both the main chat and the thread that was opened for it. 
 became of it, and sees what the other wrote. Settling it in one place does not hide it from the other.
 
 The door answers nothing without a key. Twenty wrong keys from one address within ten minutes shut that address out for a quarter of an
-hour. Every request is written to `door.log` beside the settings, without the words. `door --remove-key` closes a key at once.
+hour. Every request is written to `door.log` beside the settings, without the words: which key, which list, and whether it was opened.
+`door --remove-key` closes a key at once; its name stays known, so the log can say that somebody still tries it. `door --decoy <name>`
+makes a key that opens nothing. Leave it where nobody has a reason to look: whoever tries it gets the answer of a wrong key, and the log
+names the decoy.
+
+Whoever holds a real key can store a message in the owner's name. `compare`, which a conversation is asked for once a day, finds those:
+it names the recorded messages that do not stand in what was read, the agent looks each up in the chat by its number, and one that is not
+there is marked with `--not-there`. The owner is told once, and it counts as nobody's yes until they say that they wrote it (`undo R-…`).
 `door --key-link <name>` prints the address of a page that makes a new key and shows it once, so a key can be replaced from a phone
 without passing through a chat; the old key stops when the new one is shown.
 
@@ -112,7 +119,7 @@ A real claude.ai cloud thread has not been tried yet; the tests use the real com
 | Command | What it does |
 | --- | --- |
 | `today` | what is open, most urgent first |
-| `requests`, `settle R-012` | your messages, and what became of each |
+| `requests`, `settle R-012 R-013` | your messages, and what became of each (several with the same answer in one command) |
 | `report`, `compare` | bring in a message from the chat; find the ones that were never recorded |
 | `task`, `edit`, `drop` | add, change or give up a task |
 | `next`, `claim`, `touch`, `release`, `handoff` | take a task, say where it stands, give it back |

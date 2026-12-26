@@ -240,9 +240,9 @@ def is_ack(text: str) -> bool:
 
 
 def plain(text: str) -> str:
-    """The words alone: the same message names its files differently in each conversation, or not at all."""
+    """The words alone: the same message names its files, and the message it answers, differently in each conversation or not at all."""
     from hook import NO_WORDS
-    return " ".join(re.sub(r"<attachment\b[^>]*>|</attachment>|@\"[^\"\n]+\"", " ", (text or "").replace(NO_WORDS, " ")).split())
+    return " ".join(re.sub(r"</?(?:attachment|reply-to)\b[^>]*>|@\"[^\"\n]+\"", " ", (text or "").replace(NO_WORDS, " ")).split())
 
 
 def expect(conn, message: str, session: str) -> dict | None:
@@ -792,6 +792,8 @@ def owner_words(conn, request_id: str | None, after: str | None, what: str) -> d
     r = request(conn, request_id)
     if r["source"] != "typed":
         raise Refused(f"refused: {r['id']} was not typed by the owner")
+    if not_theirs(conn, r["id"]):
+        raise Refused(f"refused: {r['id']} does not stand in the chat, so it is not taken for the owner's. Ask them; if they wrote it: `undo {r['id']} --why …`")
     if after and r["at"] < after:
         raise Refused(f"refused: {r['id']} was written before you asked ({after}), so it cannot be the answer")
     return r
@@ -924,11 +926,14 @@ def by_hand(by: str | None) -> bool:
 def in_force(conn, days: int = 3) -> list:
     """What was closed, dropped, put away or switched in the last days and still stands: what was taken back since is not told again."""
     out, seen = [], set()
-    for e in conn.execute("select id, task_id, action, agent, at, reason from plan_events where action in ('doubt', 'aside') and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?) order by id desc", (f"-{int(days)} days",)).fetchall():
+    for e in conn.execute("select id, task_id, action, agent, at, reason from plan_events where action in ('doubt', 'aside', 'not-theirs') and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?) order by id desc", (f"-{int(days)} days",)).fetchall():
         tid, rule = e["task_id"], re.search(r"`undo (\w+)`", e["reason"] or "")
         what = rule[1] if tid == "-" and rule else tid
         if tid.startswith("T") and e["action"] == "aside":  # what is asked was reworded; that stands whatever became of the task
             out.append(e)
+            continue
+        if e["action"] == "not-theirs":  # stands whatever became of the message, until the owner says it is theirs
+            out += [e] if not_theirs(conn, tid) else []
             continue
         if what in seen:
             continue
@@ -940,6 +945,17 @@ def in_force(conn, days: int = 3) -> list:
             continue
         out.append(e)
     return out
+
+
+def only_answered(e) -> bool:
+    """A message that got an answer. The answer itself is what the owner saw, so no agent makes another round to tell them of it."""
+    return e["action"] == "aside" and bool(re.match(r"R-\d+ was answered without a task: ", e["reason"] or ""))
+
+
+def not_theirs(conn, rid: str) -> bool:
+    """It was looked up in the chat by its number and is not there: somebody else stored it in the owner's name, or they deleted it."""
+    e = conn.execute("select action from plan_events where task_id = ? and action in ('not-theirs', 'theirs') order by id desc limit 1", (rid,)).fetchone()
+    return bool(e) and e[0] == "not-theirs"
 
 
 def not_told(conn, e) -> bool:
