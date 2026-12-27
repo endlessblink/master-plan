@@ -1,0 +1,227 @@
+"""What the owner asks for is a task, from the message to the line that says it is finished. One test for each way it was seen to go wrong."""
+import sqlite3
+import sys
+import unittest
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_plan import A, B, Case  # noqa: E402
+
+C = "claude:session-cccc"
+
+
+def said(r):
+    return r.get("hookSpecificOutput", {}).get("additionalContext", "")
+
+
+class Task(Case):
+    WAITS = False
+
+    def setUp(self):
+        super().setUp()
+        self.mp("start")
+        self.write("insert or replace into plan_meta (key, value) values ('reads_since', '2020-01-01T00:00:00Z')")
+
+    def write(self, q, *a):
+        with closing(sqlite3.connect(self.root / ".watchpost" / "db.sqlite")) as c, c:
+            c.execute(q, a)
+
+    def ask(self, text, me=A):
+        self.hook("UserPromptSubmit", me=me, prompt=text)
+        return self.db("select max(id) from requests")[0][0]
+
+    def other_tool(self, tid, title, why, minutes=0, status="open"):
+        """A task that another tool wrote in the same list, tied to no message."""
+        at = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        done = at if status == "done" else None
+        self.write("insert into tasks (id, title, status, created_at, updated_at, closed_at) values (?, ?, 'open', ?, ?, ?)", tid, title, at, at, None)
+        self.write("insert into plan_events (task_id, action, new_status, agent, reason, at) values (?, 'add', 'open', 'watchpost-api', ?, ?)", tid, why, at)
+        if done:
+            self.write("insert or replace into plan_meta (key, value) values ('rule.proof', 'off')")
+            self.write("update tasks set status = 'done', closed_at = ? where id = ?", done, tid)
+            self.write("insert into plan_events (task_id, action, old_status, new_status, agent, reason, at) values (?, 'status', 'open', 'done', 'watchpost-api', 'done', ?)", tid, at)
+
+    # ---------- a message is settled by a task ----------
+
+    def test_an_answer_says_that_no_work_is_left(self):
+        r = self.ask("אפשר להוסיף כפתור ייצוא?")
+        self.no("settle", r, "--by", A, "--answered", "כן, אוסיף את הכפתור בהמשך היום", says="anything left to do")
+        self.no("settle", r, "--by", A, "--answered", "I will add it later today", says="Then it is a task")
+        self.mp("settle", r, "--by", A, "--task", "Export button on the page :: the file downloads")
+        q = self.ask("what time is it in Tokyo?")
+        self.mp("settle", q, "--by", A, "--answered", "it is four in the morning", "--no-work")
+
+    def test_that_somebody_took_it_settles_nothing_whatever_the_reason(self):
+        r = self.ask("the page is slow, look into it")
+        for note in ("The thread about speed took it and builds the fix", "its Watchpost key is page-is-slow", "השיחה על המהירות לקחה את זה", "being built in PR 12"):
+            self.no("settle", r, "--by", A, "--answered", note, "--no-work", says="the work goes on")
+            self.no("settle", r, "--by", A, "--answered", note, "--no-work", "--because", "another thread took it", says="the work goes on")
+        self.assertEqual(self.db("select state from requests"), [("new",)])
+
+    def test_what_was_done_at_once_is_a_finished_task(self):
+        r = self.ask("save the standing rule in your notes")
+        self.no("settle", r, "--by", A, "--answered", "Saved in the notes", "--no-work", says="so it was a task")
+        self.no("settle", r, "--by", A, "--did", "Save the rule :: ok", says="write it as --did")
+        run = self.run_mp("settle", r, "--by", A, "--did", "Save the rule in the notes :: it stands in the notes file :: read the file again")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("finished the task", run.stderr)
+        self.assertEqual(self.db("select status from tasks"), [("done",)])
+        self.assertEqual(self.db("select count(*) from request_tasks"), [(1,)])
+
+    def test_meaning_is_read_by_another_conversation_and_no_word_list_decides(self):
+        for i, text in enumerate(("למה הכפתור עדיין אדום?", "the export is nowhere to be seen", "איפה כפתור הייצוא שביקשתי?")):
+            r = self.ask(text)
+            self.mp("settle", r, "--by", A, "--answered", "that is how the page is today", "--no-work")
+        self.assertEqual(self.hook("Stop"), {}, "no extra round, and nothing for the owner")
+        text = said(self.hook("UserPromptSubmit", me=B, prompt="paint the fence"))
+        self.assertIn("R-001", text)
+        self.assertIn("R-002", text)
+        self.assertNotIn("link R-003", text, "a few at a time")
+        self.no("link", "R-001", "none", "--right", "--by", A, "--why", "it was only a question", says="another conversation")
+        self.assertIn("nothing carries", self.mp("link", "R-001", "none", "--wrong", "--by", B, "--why", "they want the button in another colour")["next"])
+        self.assertEqual(self.db("select state from requests where id = 'R-001'"), [("new",)])
+        self.mp("link", "R-002", "none", "--right", "--by", B, "--why", "they only say what they see now")
+        self.assertIn("R-001: they want the button", str(self.mp("track")["were_a_task_after_all"]))
+
+    def test_what_was_closed_before_the_rule_is_not_read_again(self):
+        self.write("delete from plan_meta where key = 'reads_since'")
+        r = self.ask("the export is nowhere to be seen")
+        self.mp("settle", r, "--by", A, "--answered", "that is how the page is today", "--no-work")
+        self.write("update requests set closed_at = strftime('%Y-%m-%dT%H:%M:%SZ', closed_at, '-1 minute')")
+        self.assertNotIn("R-001", said(self.hook("UserPromptSubmit", me=B, prompt="paint the fence")).replace("R-001 none", "R-001"))
+
+    def test_a_second_reading_never_makes_a_round_of_its_own(self):
+        r = self.ask("the export is nowhere to be seen")
+        self.mp("settle", r, "--by", A, "--answered", "that is how the page is today", "--no-work")
+        self.hook("SessionStart", me=B)
+        q = self.ask("paint the fence", me=B)
+        self.mp("settle", q, "--by", B, "--task", "Paint the fence blue :: the street side is blue")
+        self.assertEqual(self.hook("Stop", me=B), {}, "it was asked beside a message; when nothing else is open nobody is held")
+
+    def test_thanks_that_may_be_a_yes_reach_the_agent_without_a_round(self):
+        text = said(self.hook("UserPromptSubmit", prompt="סבבה"))
+        self.assertIn("says yes to something you offered", text)
+        self.assertEqual(self.hook("Stop"), {})
+        self.mp("settle", "R-001", "--by", A, "--task", "Publish the page :: the page is online")
+        self.assertEqual(self.db("select state from requests"), [("linked",)])
+
+    # ---------- one task for one thing ----------
+
+    def test_a_similar_task_is_shown_before_a_second_one(self):
+        self.mp("task", "Export button on the reports page", "--done-when", "the reports file downloads", "--by", B)
+        r = self.ask("add an export button to the reports page")
+        self.no("settle", r, "--by", A, "--task", "Export button for reports :: the reports file downloads", says="T-001")
+        self.assertEqual(self.db("select count(*) from tasks"), [(1,)])
+        self.mp("settle", r, "--by", A, "--link", "T-001")
+        r = self.ask("add an export button to the reports page, for the yearly reports")
+        self.mp("settle", r, "--by", A, "--task", "Export button for yearly reports :: the yearly reports file downloads", "--because", "the yearly reports are another page")
+
+    def test_two_things_of_one_message_are_two_tasks(self):
+        r = self.ask("add an export button to the reports page and an import button to the reports page")
+        self.mp("settle", r, "--by", A, "--task", "Export button on the reports page :: a file downloads", "--task", "Import button on the reports page :: a file is read")
+        self.assertEqual(self.db("select count(*) from tasks"), [(2,)])
+
+    def test_a_copy_that_comes_later_is_found_and_joined_also_when_it_is_finished(self):
+        r = self.ask("ההורדה של הדוחות נתקעת באמצע, תבדוק למה")
+        self.mp("settle", r, "--by", A, "--task", "Reports download stops halfway :: a big report downloads whole")
+        self.other_tool("T-002", "הורדת דוחות לא מגיעה לסוף", "key:reports-download ההורדה של הדוחות נתקעת באמצע", 9, "done")
+        self.write("update tasks set created_at = '2020-01-01T00:00:00Z' where id = 'T-009'")
+        self.write("update tasks set created_at = strftime('%Y-%m-%dT%H:%M:%SZ', created_at, '-15 minutes')")
+        text = said(self.hook("UserPromptSubmit", me=B, prompt="paint the fence"))
+        self.assertIn("same T-", text)
+        self.assertIn("T-002", text)
+        self.assertIn("maybe_twice", str(self.mp("track")))
+        out = self.mp("same", "T-001", "reports-download", "--by", B, "--why", "both are the download of the reports that stops")
+        self.assertEqual(out["same_as"], "T-002")
+        self.assertEqual(self.db("select task_id from request_tasks where request_id = 'R-001'"), [("T-002",)])
+        self.assertEqual(self.db("select status from tasks where id = 'T-001'"), [("dropped",)])
+
+    def test_two_that_are_different_are_not_asked_about_again(self):
+        r = self.ask("ההורדה של הדוחות נתקעת באמצע, תבדוק למה")
+        self.mp("settle", r, "--by", A, "--task", "Reports download stops halfway :: a big report downloads whole")
+        self.other_tool("T-002", "New logo", "key:new-logo a logo for the page", 2)
+        self.write("update tasks set created_at = strftime('%Y-%m-%dT%H:%M:%SZ', created_at, '-15 minutes')")
+        self.assertTrue(self.mp("track")["maybe_twice"])
+        self.mp("same", "T-001", "none", "--by", B, "--why", "one is a download and one is a picture")
+        self.assertEqual(self.mp("track")["maybe_twice"], [])
+
+    def test_the_key_of_another_tool_ties_the_same_task(self):
+        r = self.ask("the search is slow")
+        self.no("settle", r, "--by", A, "--link", "search-is-slow", says="--key search-is-slow")
+        self.mp("settle", r, "--by", A, "--task", "The search answers fast :: under a second", "--key", "search-is-slow")
+        r = self.ask("and the search is slow on my phone too")
+        self.mp("settle", r, "--by", A, "--link", "search-is-slow")
+        self.assertEqual(self.db("select count(*) from tasks"), [(1,)])
+        self.no("task", "Fast search again", "--done-when", "under a second", "--key", "search-is-slow", "--by", B, says="T-001")
+
+    # ---------- finished, and back ----------
+
+    def done(self, tid, *more):
+        return self.run_mp("done", tid, *self.PROOF, *(more or self.HIDDEN), "--by", A)
+
+    def test_it_closes_without_waiting_and_the_owner_hears_what_to_try(self):
+        r = self.ask("add an export button to the page")
+        self.mp("settle", r, "--by", A, "--task", "Export button on the page :: the file downloads")
+        run = self.done("T-001", "--try", "press export on the page")
+        self.assertEqual(self.db("select status from tasks"), [("done",)])
+        self.assertIn("To try: press export on the page", run.stderr)
+
+    def test_that_it_looks_right_is_no_proof(self):
+        t = self.ready_task()
+        p = ("--checked", "looked at the code carefully", "--result", "it looks like it will all work", "--no-code", "the change is not saved yet", "--not-visible", "an inner page")
+        self.no("done", t, "--by", A, *p, says="--evidence")
+        self.no("done", t, "--by", A, *p, "--evidence", "it looks like it will all work", says="not your own words again")
+        self.no("done", t, "--by", A, *p, "--evidence", "shots/export.png", says="there is no file")
+        (self.root / "export.png").write_bytes(b"x")
+        self.mp("done", t, "--by", A, *p, "--evidence", "export.png")
+
+    def test_the_same_problem_opens_the_same_task(self):
+        r = self.ask("add an export button to the page")
+        self.mp("settle", r, "--by", A, "--task", "Export button on the page :: the file downloads")
+        self.done("T-001")
+        self.write("update tasks set closed_at = strftime('%Y-%m-%dT%H:%M:%SZ', closed_at, '-1 hour')")
+        r = self.ask("the export button on the page does not work again")
+        self.no("settle", r, "--by", A, "--link", "T-001", says="--again T-001")
+        self.no("settle", r, "--by", A, "--link", "T-001", "--because", "it is about that button", says="--again T-001")
+        self.no("settle", r, "--by", A, "--task", "Export button on the page fails :: the file downloads", says="--again")
+        run = self.run_mp("settle", r, "--by", A, "--again", "T-001")
+        self.assertIn("opened the task again", run.stderr)
+        self.assertEqual(self.db("select status from tasks"), [("open",)])
+        self.assertIn("does not work again", str(self.mp("claim", "T-001", "--by", A)))
+        self.no("done", "T-001", "--by", A, "--why", "it works", says="does not close without proof")
+        self.done("T-001")
+        self.assertEqual(self.mp("track")["opened_again"], 1)
+
+    def test_a_problem_that_is_only_alike_is_a_new_task_tied_to_the_old_one(self):
+        r = self.ask("add an export button to the page")
+        self.mp("settle", r, "--by", A, "--task", "Export button on the page :: the file downloads")
+        self.done("T-001")
+        r = self.ask("the export button on the page is too small on a phone")
+        self.mp("settle", r, "--by", A, "--task", "Export button on the page is bigger on a phone :: a thumb hits it", "--like", "T-001")
+        self.assertIn("Like T-001", str(self.db("select reason from plan_events where task_id = 'T-002'")))
+        self.assertEqual(self.db("select status from tasks order by id"), [("done",), ("open",)])
+
+    def test_what_another_tool_finished_is_said_once(self):
+        r = self.ask("make the download of the reports faster")
+        self.other_tool("T-001", "Download of the reports is faster", "key:reports-fast make it faster")
+        self.mp("settle", r, "--by", A, "--link", "reports-fast")
+        self.write("insert or replace into plan_meta (key, value) values ('rule.proof', 'off')")
+        self.write("update tasks set status = 'done', closed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') where id = 'T-001'")
+        self.write("insert into plan_events (task_id, action, old_status, new_status, agent, reason, at) values ('T-001', 'status', 'open', 'done', 'watchpost-api', 'done', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))")
+        self.assertEqual(len(self.mp("track")["finished_and_not_said"]), 1)
+        self.assertIn('finished: "Download of the reports is faster"', said(self.hook("UserPromptSubmit", me=B, prompt="paint the fence")))
+        self.assertNotIn("Download of the reports", said(self.hook("UserPromptSubmit", me=C, prompt="paint the roof")))
+        self.assertEqual(self.mp("track")["finished_and_not_said"], [])
+
+    def test_the_daily_count(self):
+        r = self.ask("- add an export button\n- fix the login\n- write the docs")
+        self.mp("settle", r, "--by", A, "--task", "Export button on the page :: a file downloads", "--covers", "the other two are not wanted now")
+        self.ask("and one more thing nobody settled")
+        out = self.mp("track")
+        self.assertEqual((out["messages_of_the_owner"], out["with_a_task"], out["tasks_from_them"], len(out["not_settled"])), (2, 1, 1, 1))
+
+
+if __name__ == "__main__":
+    unittest.main()

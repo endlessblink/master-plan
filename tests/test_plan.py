@@ -1,4 +1,5 @@
 """End-to-end tests of the plan: the real command and the real hook, each in a throwaway project and home."""
+import contextlib
 import json
 import os
 import re
@@ -51,7 +52,20 @@ class Case(unittest.TestCase):
     def run_mp(self, *a, env=None, cwd=None):
         return subprocess.run([sys.executable, str(PLAN / "mp.py"), *a], capture_output=True, text=True, encoding="utf-8", cwd=cwd or self.root, env={**self.env, **(env or {})})
 
+    def asks_first(self):
+        """The approval rule is off unless a list switches it on. The tests of that rule switch it on."""
+        for f in self.tmp.rglob("db.sqlite"):
+            with contextlib.suppress(sqlite3.Error), contextlib.closing(sqlite3.connect(f)) as c, c:
+                c.execute("insert or replace into plan_meta (key, value) values ('rule.approval', 'on')")
+
+    WAITS = True
+
+    def run_done(self, a):
+        if self.WAITS and "--try" in a:
+            self.asks_first()
+
     def mp(self, *a, **k):
+        self.run_done(a)
         r = self.run_mp(*a, **k)
         self.assertEqual(r.returncode, 0, f"{a}: {r.stdout}{r.stderr}")
         return json.loads(r.stdout) if r.stdout.startswith("{") else r.stdout
@@ -86,7 +100,7 @@ class Case(unittest.TestCase):
     def ready_task(self, title="Export button"):
         return self.mp("task", title, "--done-when", "the file downloads in Safari", "--by", A)["id"]
 
-    PROOF = ("--checked", "ran the export test in Safari", "--result", "the file downloaded, 3 of 3", "--no-code", "only a setting was changed")
+    PROOF = ("--checked", "ran the export test in Safari", "--result", "the file downloaded, 3 of 3", "--evidence", "export.spec: 3 passed (4.1s)", "--no-code", "only a setting was changed")
     HIDDEN = ("--not-visible", "an internal setting nobody sees")
 
 
@@ -131,9 +145,9 @@ class Capture(Case):
     def test_settle_needs_a_real_sentence(self):
         self.hook("UserPromptSubmit", prompt="what time is the meeting?")
         self.no("settle", "R-001", "--by", A, says="say what became of it")
-        self.no("settle", "R-001", "--by", A, "--answered", "ok done", says="real sentence")
+        self.no("settle", "R-001", "--by", A, "--answered", "ok done", "--no-work", says="real sentence")
         self.no("settle", "R-001", "--by", A, "--task", "Meeting", says="no done line")
-        self.mp("settle", "R-001", "--by", A, "--answered", "The meeting is at ten")
+        self.mp("settle", "R-001", "--by", A, "--answered", "The meeting is at ten", "--no-work")
 
     def test_short_thanks_is_kept_but_does_not_hold_the_agent(self):
         self.hook("UserPromptSubmit", prompt="אוקיי, תודה")
@@ -268,7 +282,7 @@ class Closing(Case):
         self.assertEqual(self.db("select status from tasks"), [("open",)])
         self.mp("done", t, "--by", A, *self.PROOF, *self.HIDDEN)
         self.assertEqual(self.db("select status from tasks"), [("done",)])
-        self.assertEqual(self.db("select checked, result from receipts"), [("ran the export test in Safari", "the file downloaded, 3 of 3")])
+        self.assertEqual(self.db("select checked, result from receipts"), [("ran the export test in Safari | evidence: export.spec: 3 passed (4.1s)", "the file downloaded, 3 of 3")])
 
     def test_done_line_is_required(self):
         t = self.mp("task", "Export button", "--by", A)
@@ -277,7 +291,7 @@ class Closing(Case):
 
     def test_commit_must_exist(self):
         t = self.ready_task()
-        p = ("--checked", "ran the export test", "--result", "3 of 3 passed today", *self.HIDDEN)
+        p = ("--checked", "ran the export test", "--result", "3 of 3 passed today", "--evidence", "export.spec: 3 passed (4.1s)", *self.HIDDEN)
         self.no("done", t, "--by", A, *p, "--commit", "deadbeef", says="is not in this project")
         self.no("done", t, "--by", A, *p, "--commit", "--help", says="")
         self.mp("done", t, "--by", A, *p, "--commit", self.git("rev-parse", "--short", "HEAD"))
@@ -628,7 +642,7 @@ class Elsewhere(Case):
         self.mp("claim", "T-002", "--why", "building it", env=self.far, cwd=self.away)
         self.no("done", "T-002", says="without proof", env=self.far, cwd=self.away)
         self.assertEqual(self.db("select agent from plan_events where action = 'claim'"), [(A,)])
-        self.mp("done", "T-002", "--checked", "pressed the button twice", "--result", "the note was saved", "--no-code", "only a setting changed",
+        self.mp("done", "T-002", "--checked", "pressed the button twice", "--result", "the note was saved", "--evidence", "saved: note 14 at 10:02", "--no-code", "only a setting changed",
                 "--not-visible", "a setting behind the screen", env=self.far, cwd=self.away)
         self.assertEqual(self.db("select status from tasks where id = 'T-002'"), [("done",)])
         self.assertFalse(list(self.away.iterdir()))
@@ -828,7 +842,7 @@ class Elsewhere(Case):
         self.assertIn("buy soil for the plants, it's late", r["reason"])
         self.assertEqual(self.db("select text from requests where source = 'typed'"), [("buy soil for the plants, it's late",), ("and a pot",)])
         for rid in self.db("select id from requests where source = 'typed'"):
-            self.mp("settle", rid[0], "--answered", "done in the chat", env=self.far, cwd=self.away)
+            self.mp("settle", rid[0], "--did", "Buy it :: ordered it in the chat :: the order is confirmed there", env=self.far, cwd=self.away)
         self.assertNotIn("Not settled", str(self.there("Stop", transcript_path=full)))
         self.assertEqual(self.there("UserPromptSubmit", prompt=wake("and a pot", "cmsg_AAAAm4"), transcript_path=full), {})
         self.assertEqual(self.db("select count(*) from requests where source = 'typed'"), [(2,)])
@@ -879,7 +893,7 @@ class Elsewhere(Case):
         # The one that did the work settles first: the other is asked about its own share, once.
         self.there("UserPromptSubmit", me=main, prompt=wake("and feed the cat", "cmsg_AAAAm2"))
         self.there("UserPromptSubmit", me=thread, prompt=wake("and feed the cat", "cmsg_AAAAm2"))
-        self.mp("settle", "R-003", "--by", thread, "--answered", "the cat was fed at noon")
+        self.mp("settle", "R-003", "--by", thread, "--answered", "the cat was fed at noon", "--no-work")
         self.mp("settle", "R-003", "--by", main, "--nothing", "the thread did it")
         self.assertEqual(self.db("select state, note from requests where id = 'R-003'"), [("answered", "the cat was fed at noon | the thread did it")])
         # Settled long ago and quoted later as background: nobody is asked again.

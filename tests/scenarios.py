@@ -429,7 +429,7 @@ class World(ts.Shared):
             for x in talks:
                 x.engine = PLAN
                 for i in ids:
-                    r = x.run("settle", i, "--answered", "The owner was answered in this conversation about it")
+                    r = x.run("settle", i, "--answered", "The owner was answered in this conversation about it", "--no-work")
                     if r.returncode:
                         r = x.run("settle", i, "--nothing", "It is one message of a test and there is nothing to do")
                     if "lists 3 things" in r.stderr:  # as it should: three things need three tasks

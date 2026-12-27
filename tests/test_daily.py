@@ -235,7 +235,7 @@ class ExactWords(tp.Case):
         self.assertIn("Copy the whole sentence", self.approve("--words", "the export works great").stderr)
         r = self.approve("--words", text)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertRegex(r.stderr, f'In your next message to the owner.*Master Plan: finished ".*", as you wrote: "{text}"')
+        self.assertRegex(r.stderr, f'In your next message to the owner.*Master Plan: finished the task ".*", as you wrote: "{text}"')
         self.assertEqual(self.db("select state from requests"), [("new",)], "the wish in it is still open")
         self.assertIn(f'T-001 was closed on the owner\'s words "{text}" in R-001', self.mp("today"))
         self.assertIn("T-001 was closed", self.hook("Stop")["reason"])
@@ -341,24 +341,20 @@ class ExactWords(tp.Case):
         self.assertEqual(self.db("select state from requests"), [("new",)])
         self.assertNotIn("put away without a task", self.mp("today"))
         self.assertIn("R-001", self.hook("Stop")["reason"])
-        self.mp("settle", "R-001", "--by", A, "--answered", "the button is there on the page since yesterday")
-        said = self.hook("Stop")  # an answer does not hold the agent up; the owner sees it all the same
-        self.assertNotIn("decision", said)
-        self.assertIn("please add an export button", said["systemMessage"])
-        self.assertEqual(self.hook("Stop"), {})
+        self.mp("settle", "R-001", "--by", A, "--answered", "the button is there on the page since yesterday", "--no-work")
+        self.assertEqual(self.hook("Stop"), {}, "an answer does not hold the agent up; another conversation reads it")
         self.hook("UserPromptSubmit", prompt="what time is it now in Tokyo?")
-        self.mp("settle", "R-002", "--by", A, "--answered", "it is four in the morning")
+        self.mp("settle", "R-002", "--by", A, "--answered", "it is four in the morning", "--no-work")
         self.assertEqual(self.hook("Stop"), {})
 
     def test_every_message_put_away_is_shown_whatever_its_words(self):
         self.mp("start")
         for i, text in enumerate(("can you add an export button?", "תוכל להוסיף כפתור ייצוא?", "fix login", "תוסיף חיפוש", "אפשר להוסיף חיפוש?", "the login page fails. can you look?",
                                   "is there a way to export to excel?", "what about an export button?", "מה עם כפתור ייצוא?", "יש מצב לכפתור ייצוא?", "למה אין חיפוש?"), 1):
-            for how, more in (("--nothing", ""), ("--answered", " now")):
-                self.hook("UserPromptSubmit", prompt=text + more)
-                rid = self.db("select max(id) from requests")[0][0]
-                self.mp("settle", rid, "--by", A, how, "there is nothing more to do about it")
-                self.assertIn(text[:12], self.hook("Stop", last_assistant_message="All good.").get("systemMessage", ""), (text, how))
+            self.hook("UserPromptSubmit", prompt=text)
+            rid = self.db("select max(id) from requests")[0][0]
+            self.mp("settle", rid, "--by", A, "--nothing", "there is nothing more to do about it")
+            self.assertIn(text[:12], self.hook("Stop", last_assistant_message="All good.").get("systemMessage", ""), text)
 
     def test_in_a_project_thread_the_agent_has_to_post_it(self):
         self.mp("start")
@@ -435,7 +431,7 @@ class ExactWords(tp.Case):
         self.approve()
         self.mp("undo", "T-001", "--by", A, "--why", "they meant the other button")
         self.assertNotIn("T-001 was closed", self.mp("today"))
-        self.mp("settle", "R-001", "--by", A, "--answered", "asked which button they mean")
+        self.mp("settle", "R-001", "--by", A, "--answered", "asked which button they mean", "--no-work")
         self.assertNotIn("T-001 was closed", str(self.hook("Stop")))
         self.assertIn("they meant the other button", str(self.mp("show", "T-001")["last_note"]))
 

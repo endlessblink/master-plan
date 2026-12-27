@@ -159,8 +159,8 @@ class Shared(Case):
     def test_a_task_closes_with_a_commit_that_only_this_computer_has(self):
         sha = self.git("rev-parse", "HEAD")
         self.mp("claim", self.first, "--why", "building", "--by", A)
-        self.no("done", self.first, *self.PROOF[:4], "--commit", "0" * 40, *self.HIDDEN, "--by", A, says="not in this project")
-        self.mp("done", self.first, *self.PROOF[:4], "--commit", sha[:10], *self.HIDDEN, "--by", A)
+        self.no("done", self.first, *self.PROOF[:6], "--commit", "0" * 40, *self.HIDDEN, "--by", A, says="not in this project")
+        self.mp("done", self.first, *self.PROOF[:6], "--commit", sha[:10], *self.HIDDEN, "--by", A)
         self.assertEqual(self.there("select commit_sha from receipts"), [(sha,)])
         self.same()
 
@@ -471,7 +471,7 @@ class Shared(Case):
         self.share(root, "own")
         talk("the door makes a noise", "--link", "BUG-3", "--link", "W-7")
         self.cut()
-        talk("what time is it", "--answered", "it is ten past nine now")
+        talk("what time is it", "--answered", "it is ten past nine now", "--no-work")
         talk("the lamp again please", "--link", "TASK-12")
         self.no("sync", cwd=root)
         self.line.state = "up"

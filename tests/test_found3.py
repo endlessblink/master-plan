@@ -150,7 +150,7 @@ class Join(test_found2.Moving):
     def join(self): return self.run_mp("join","--name","shop",*self.at,cwd=self.lap,env=self.e2)
     def say2(self,t,me=B): return self.hook("UserPromptSubmit",me=me,prompt=t,cwd=self.lap,env=self.e2)
     def test_j1_off_then_join_does_not_reopen_the_past(self):
-        self.mp("start",cwd=self.lap,env=self.e2); self.say2("please fix the old laptop page"); self.mp("settle","R-001","--by",B,"--answered","it was fixed a long time ago",cwd=self.lap,env=self.e2); self.say2("turn off master plan in laptop"); self.mp("off","--by",B,"--request","R-002","--why","asked by the owner",cwd=self.lap,env=self.e2)
+        self.mp("start",cwd=self.lap,env=self.e2); self.say2("please fix the old laptop page"); self.mp("settle","R-001","--by",B,"--answered","it was fixed a long time ago","--no-work",cwd=self.lap,env=self.e2); self.say2("turn off master plan in laptop"); self.mp("off","--by",B,"--request","R-002","--why","asked by the owner",cwd=self.lap,env=self.e2)
         r=self.join(); self.assertEqual(r.returncode,0,r.stderr[-300:]); self.run_mp("sync",cwd=self.lap,env=self.e2); self.assertEqual(self.there("select text,state from requests where state='new'"),[],r.stderr[-400:])
     def test_j2_cut_then_again(self):
         self.cut(); a=self.join(); self.line.state="up"; b=self.join(); self.assertEqual(b.returncode,0,a.stderr[-200:]+"|"+b.stderr[-300:]); self.say2("written on the laptop"); self.assertIn(("written on the laptop",),self.there("select text from requests"))
