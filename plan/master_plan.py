@@ -318,7 +318,7 @@ def cmd_start(args, root: Path) -> int:
         if was:
             with closing(sqlite3.connect(db, timeout=15)) as c:
                 was.backup(c)
-        if plan_was is not None:
+        if plan_was is not None and not getattr(args, "file_is_newer", False):
             plan.write_bytes(plan_was)
         raise
     finally:
@@ -362,6 +362,10 @@ def start_in(args, root: Path, src: Path | None, out: dict) -> None:
                     rules.set_meta(conn, f"rule.{k}", "on" if k in args.only else "off")
             if args.how_to_work:
                 rules.set_meta(conn, "how_to_work", args.how_to_work)
+        board = getattr(args, "board", False)
+        if board:
+            time.sleep(BOARD_PAUSE)  # whoever looked just before the mode changed may still be writing the file; from now on they come to the database
+        read = src.read_bytes() if board else b""
         try:
             if src and not already:
                 out["import"] = import_plan(conn, src, args.by or "master-plan", board=getattr(args, "board", False))
@@ -371,10 +375,14 @@ def start_in(args, root: Path, src: Path | None, out: dict) -> None:
                 rules.set_meta(conn, "rules", "off")
             raise
         out["outside_git"] = keep_out_of_git(root)
+        if board and src.read_bytes() != read:
+            args.file_is_newer = True
+            raise Refused("refused: MASTER_PLAN.md was changed while the list was being taken over. Nothing was changed; run it again.")
         plan_db.render(conn, root)
         out["tasks"] = conn.execute("select count(*) from tasks").fetchone()[0]
 
 
+BOARD_PAUSE = 2  # seconds
 BOARD_STATUS = {"planned": "open", "paused": "blocked", "review": "in_progress", "open": "open", "in_progress": "in_progress", "blocked": "blocked", "done": "done", "dropped": "dropped"}
 
 
