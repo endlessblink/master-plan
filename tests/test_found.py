@@ -332,13 +332,42 @@ class Cloud2(tp.Elsewhere):
         body={"argv":["compare",str(f)],"session":A}
         r=tp.urllib.request.Request(self.url+"/run",json.dumps(body).encode(),{"Authorization":f"Bearer {self.key}"})
         got=json.loads(tp.urllib.request.urlopen(r).read()); self.assertNotIn("words of another file",json.dumps(got))
+    def test_e09_the_older_wording_arrives_after_the_newer(self):
+        cut={"MASTER_PLAN_URL":"http://127.0.0.1:1"}
+        self.there("UserPromptSubmit",env=cut,prompt=wake("please paint the fence blue",mid="cmsg_AAAAm1")); time.sleep(1.2)
+        self.there("UserPromptSubmit",me=B,prompt=wake("please paint the fence green",mid="cmsg_AAAAm1"))
+        self.there("Stop"); self.there("Stop")
+        self.assertEqual([r[0] for r in self.db("select text from requests order by rowid")],["please paint the fence blue","(the owner changed R-001, it now says) please paint the fence green"])
+    def test_e11_the_older_wording_of_a_settled_message_changes_nothing(self):
+        cut={"MASTER_PLAN_URL":"http://127.0.0.1:1"}
+        self.there("UserPromptSubmit",env=cut,prompt=wake("please paint the fence blue",mid="cmsg_AAAAm1")); time.sleep(1.2)
+        self.there("UserPromptSubmit",me=B,prompt=wake("please paint the fence green",mid="cmsg_AAAAm1"))
+        self.mp("settle","R-001","--by",B,"--task","Paint the fence green :: the fence is green","--because","what they asked for")
+        self.there("Stop"); self.assertFalse(self.undelivered().exists(),self.err)
+        self.assertEqual([r[0] for r in self.db("select text from requests order by rowid")],["please paint the fence green"])
+        self.assertIn("fence blue",self.db("select reason from plan_events where action='earlier'")[0][0])
+    def test_e10_a_change_that_was_kept_is_still_a_change(self):
+        cut={"MASTER_PLAN_URL":"http://127.0.0.1:1"}
+        self.there("UserPromptSubmit",prompt=wake("please paint the fence blue",mid="cmsg_AAAAm1")); time.sleep(1.2)
+        self.there("UserPromptSubmit",env=cut,prompt=wake("please paint the fence green",mid="cmsg_AAAAm1")); self.there("Stop")
+        self.assertEqual([r[0] for r in self.db("select text from requests order by rowid")],["please paint the fence blue","(the owner changed R-001, it now says) please paint the fence green"])
     def test_e08_two_conversations_same_second(self):
-        ps=[]
-        for i in range(12):
+        ps=[]; cut={"MASTER_PLAN_URL":"http://127.0.0.1:1"}
+        for i in range(15):  # the last three never get through, which a slow machine may also do to the others
             p={"hook_event_name":"UserPromptSubmit","session_id":f"par-{i:04d}","cwd":str(self.away),"prompt":wake(f"thing number {i} to do",mid=f"cmsg_AAAAp{i}")}
-            q=subprocess.Popen([sys.executable,str(PLAN/"hook.py")],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env={**self.env,**self.far}); q.stdin.write(json.dumps(p)); q.stdin.close(); ps.append(q)
-        for q in ps: q.wait(); q.stdout.close(); q.stderr.close()
-        self.assertEqual(self.db("select count(distinct text), count(*) from requests"),[(12,12)])
+            q=subprocess.Popen([sys.executable,str(PLAN/"hook.py")],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env={**self.env,**self.far,**(cut if i>11 else {})}); q.stdin.write(json.dumps(p)); q.stdin.close(); ps.append(q)
+        said=[]
+        for q in ps: said.append(q.stdout.read()+q.stderr.read()); q.wait(); q.stdout.close(); q.stderr.close()
+        there={r[0] for r in self.db("select text from requests")}
+        kept=lambda i: (self.tmp/"far-home"/"undelivered"/f"par-{i:04d}.jsonl").exists() or any(f"thing number {i} to do" in f.read_text(encoding="utf-8") for f in (self.tmp/"home"/"spool").glob("*"))
+        for i in range(15):  # what did not get through is kept, there or on the server, and that is said
+            if f"thing number {i} to do" not in there:
+                self.assertTrue(kept(i) or self.db("select 1 from requests where text = ?",f"thing number {i} to do"),f"{i} is nowhere: {said[i]}"); self.assertTrue(said[i].strip(),"kept and not said")
+        for _ in range(6):  # and the next steps bring it; on a slow machine the first of them may be late too
+            for i in range(15):
+                if not self.db("select 1 from requests where text = ?",f"thing number {i} to do"): self.there("Stop",me=f"claude:par-{i:04d}")
+            if self.db("select count(*) from requests")==[(15,)]: break
+        self.assertEqual(self.db("select count(distinct text), count(*) from requests"),[(15,15)],said)
 
 
 class Local3(tp.Case):

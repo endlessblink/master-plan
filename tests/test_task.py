@@ -215,6 +215,60 @@ class Task(Case):
         self.assertNotIn("Download of the reports", said(self.hook("UserPromptSubmit", me=C, prompt="paint the roof")))
         self.assertEqual(self.mp("track")["finished_and_not_said"], [])
 
+    def test_a_free_agent_is_offered_one_that_nobody_took(self):
+        for text, spec in (("paint the fence blue", "Paint the fence blue :: the street side is blue"), ("buy soil for the garden", "Buy soil for the garden :: four sacks stand in the shed"),
+                           ("build a garden shed", "Build a garden shed :: the shed stands and is dry")):
+            self.mp("settle", self.ask(text), "--by", A, "--task", spec)
+        self.mp("task", "An idea of an agent about the garden", "--done-when", "somebody wants it", "--by", B)
+        self.write("update tasks set created_at = strftime('%Y-%m-%dT%H:%M:%SZ', created_at, '-20 minutes')")
+        first = self.mp("done", "T-003", *self.PROOF, *self.HIDDEN, "--by", A)["next_for_you"]
+        self.assertEqual(first["id"], "T-002", "the garden goes before the fence")
+        self.mp("claim", "T-002", "--by", A)
+        self.assertEqual(self.mp("done", "T-002", *self.PROOF, *self.HIDDEN, "--by", A)["next_for_you"]["id"], "T-001")
+        t = self.ready_task("Something else")
+        self.assertNotIn("next_for_you", self.mp("done", t, *self.PROOF, *self.HIDDEN, "--by", A), "the same one is not offered twice to the same agent, and an agent's own idea never")
+
+    def test_one_that_finished_with_another_tool_is_offered_the_next_once(self):
+        self.mp("settle", self.ask("paint the fence blue"), "--by", A, "--task", "Paint the fence blue :: the street side is blue")
+        self.write("update tasks set created_at = strftime('%Y-%m-%dT%H:%M:%SZ', created_at, '-20 minutes')")
+        t = self.ready_task("One")
+        self.assertEqual(self.hook("Stop"), {})
+        self.write(f"insert into plan_events (task_id, action, old_status, new_status, agent, reason, at) values ('{t}', 'status', 'in_progress', 'done', '{A}', 'the other tool', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))")
+        out = self.hook("Stop")
+        self.assertIn("T-001: Paint the fence blue", out["reason"])
+        self.assertEqual(self.hook("Stop"), {}, "asked once")
+
+    def test_nothing_is_offered_that_waits_or_when_it_is_off(self):
+        self.mp("settle", self.ask("paint the fence blue"), "--by", A, "--task", "Paint the fence blue :: the street side is blue")
+        self.write("update tasks set created_at = strftime('%Y-%m-%dT%H:%M:%SZ', created_at, '-20 minutes')")
+        self.mp("status", "T-001", "blocked", "--by", A, "--why", "the owner has to choose the blue")
+        t = self.ready_task("One")
+        self.assertNotIn("next_for_you", self.mp("done", t, *self.PROOF, *self.HIDDEN, "--by", A))
+        self.mp("status", "T-001", "open", "--by", A, "--why", "the owner chose a light blue")
+        self.write("delete from plan_events where new_status = 'blocked'")
+        self.write("insert or replace into plan_meta (key, value) values ('rule.offer', 'off')")
+        t = self.ready_task("Two")
+        self.assertNotIn("next_for_you", self.mp("done", t, *self.PROOF, *self.HIDDEN, "--by", A))
+
+    def test_the_picture_stays_with_the_task(self):
+        up = self.tmp / "user" / ".claude" / "uploads" / "x" / "0392-screen.jpg"
+        up.parent.mkdir(parents=True)
+        up.write_bytes(b"picture")
+        r = self.ask(f'פה הכל צפוף מדי\n<attachment kind="image" name="screen.jpg" id="file_01A"></attachment>\n@"{up}"')
+        self.mp("settle", r, "--by", A, "--task", "The screen has room :: nothing touches on a phone")
+        up.unlink()
+        got = self.mp("claim", "T-001", "--by", A)
+        kept = [p for p in self.find(got, "pictures")]
+        self.assertEqual(Path(kept[0]).read_bytes(), b"picture")
+        r = self.ask('גם פה עמוס\n<attachment kind="image" name="b.jpg" id="file_01B"></attachment>')
+        self.mp("settle", r, "--by", A, "--task", "The second list is calm :: five rows fit a phone")
+        self.assertIn("file_01B", str(self.find(self.mp("claim", "T-002", "--by", A), "pictures")))
+
+    def find(self, x, key):
+        if isinstance(x, dict):
+            return x.get(key) or next((v for y in x.values() if (v := self.find(y, key))), None)
+        return None
+
     def test_the_daily_count(self):
         r = self.ask("- add an export button\n- fix the login\n- write the docs")
         self.mp("settle", r, "--by", A, "--task", "Export button on the page :: a file downloads", "--covers", "the other two are not wanted now")

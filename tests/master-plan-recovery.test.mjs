@@ -120,7 +120,7 @@ test('export refuses another session and nested worktrees; retained checkpoints 
     fs.unlinkSync(path.join(p.cwd, 'never.txt'));
     exportRecovery(b, key, path.join(p.cwd, 'safe'));
     assert.equal(fs.readFileSync(path.join(p.cwd, 'safe/working/never.txt'), 'utf8'), 'saved');
-    for (let i = 0; i < 3; i++) { fs.writeFileSync(path.join(p.cwd, 'a.txt'), String(i)); captureRecovery(b, p.claim, { keep: 2 }); }
+    for (let i = 0; i < 3; i++) { fs.writeFileSync(path.join(p.cwd, 'a.txt'), String(i)); captureRecovery(b, p.claim, { keep: 2, maxMs: 60000 }); } // how many are kept, not how fast: a busy computer may take longer than a hook would wait
     assert.equal(p.records().length, 2);
     assert.equal(fs.readFileSync(path.join(p.cwd, 'a.txt'), 'utf8'), '2');
   } finally { b.close(); }

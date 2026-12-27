@@ -191,7 +191,7 @@ def do_hook(p: dict, allowed: list) -> dict:
         return {"out": ""}
     clean = {**cleaned(p), "cwd": str(backup.home() / "door")}
     tool = str(p.get("tool") or "")[:400]
-    r = child("hook.py", [], json.dumps(clean, ensure_ascii=False), {"MASTER_PLAN_TOOL_LINE": tool, "MASTER_PLAN_ONLY_CHANNELS": ",".join(allowed) or "-"})
+    r = child("hook.py", [], json.dumps(clean, ensure_ascii=False), {"MASTER_PLAN_TYPED_AT": str(p.get("typed_at") or "")[:20], "MASTER_PLAN_TOOL_LINE": tool, "MASTER_PLAN_ONLY_CHANNELS": ",".join(allowed) or "-"})
     if r.stderr.strip():
         print(f"hook: {r.stderr.strip()[:300]}", file=sys.stderr, flush=True)
         if clean["hook_event_name"] == "UserPromptSubmit" and not r.stdout.strip():

@@ -12,6 +12,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -26,8 +27,10 @@ RULES = {
     "held_note": "an agent that holds a task says where it stands before it finishes, and its hold is kept while it works",
     "session_start": "every conversation opens with what is still open",
     "proof": "a task closes only with what was checked, what came out and something that shows it",
+    "own_proof": "the same for a task closed with Master Plan's own command, also where another tool closes tasks of this list without it",
     "approval": "a change the owner can see waits for the owner's own words (off unless it is switched on)",
     "status_line": "an agent says in one short line which task it took, or finished and what was done",
+    "offer": "an agent that finished a task is offered one the owner asked for and nobody took",
     "hand_edits": "a line written by hand in MASTER_PLAN.md is kept and shown, never overwritten silently",
     "backup": "a copy after every write and a checked copy every day, outside the project",
 }
@@ -289,7 +292,7 @@ def flat(text: str) -> str:
     return " ".join(re.sub(r"[*_`~\\]", "", html.unescape(plain(text))).split())
 
 
-def changed(conn, r, text: str, session: str, key: str, quoted: bool = False, source: str = "typed") -> dict | None:
+def changed(conn, r, text: str, session: str, key: str, quoted: bool = False, source: str = "typed", typed_at: str = "") -> dict | None:
     """The same message came again with other words: the rest of a text that was cut on the way, or the owner changed it.
 
     `source` is where the new words come from: only a hook saw the owner type them. What an agent brings from the chat stays "reported"."""
@@ -313,6 +316,13 @@ def changed(conn, r, text: str, session: str, key: str, quoted: bool = False, so
         return None
     if len(b) >= WHOLE and a.startswith(b):
         return None
+    if typed_at and typed_at < conn.execute("select max(at) from requests where id = ? or substr(text, 1, ?) = ?", (r["id"], len(head), head)).fetchone()[0]:
+        # it was kept on a computer, and what the owner changed it to came first by another way: an older wording, not a change back
+        if said or r["state"] != "new":
+            event(conn, r["id"], "earlier", None, None, session, "it said before: " + " ".join(text.split())[:300])
+            return None
+        conn.execute("update requests set text = ? where id = ?", (text, r["id"]))
+        text, new = r["text"], old
     out = record_request(conn, f"{head}{text}", session, source, f"{key}#{len(said)}-{hashlib.sha256(new.encode()).hexdigest()[:16]}")
     return out and {**out, "said": text}  # the server is sent what was written, and says itself which message it changes
 
@@ -344,7 +354,7 @@ def record_request(conn, text: str, session: str, source: str = "typed", key: st
             conn.execute("update requests set source = 'reported', text = ? where id = ?", (text, was["id"]))
             return dict(request(conn, was["id"]))
         if source == "typed":  # an agent had copied it from the chat, or only its id was known; now the message itself is here
-            if "#" not in key and (new := changed(conn, was, text, session, key, quoted)):
+            if "#" not in key and (new := changed(conn, was, text, session, key, quoted, typed_at=at if at != began() else os.environ.get("MASTER_PLAN_TYPED_AT", ""))):
                 return new
             if not conn.execute("select 1 from requests where substr(text, 1, ?) = ?", (len(h := f"(the owner changed {was['id']}, it now says) "), h)).fetchone():
                 conn.execute("update requests set source = 'typed', text = ?, session = case when source = 'unseen' then session else ? end "
@@ -740,6 +750,42 @@ def hand_out_copies(conn, session: str, limit: int = 2) -> list[dict]:
     return out
 
 
+OFFERS = 3  # to that many conversations; after that it is for the owner to say
+
+
+def offer(conn, by: str, after: str) -> dict | None:
+    """One task of the owner that nobody took, for an agent that has just finished one: what is most like it first, then the most urgent, then the oldest.
+    Never one that waits for something, and none that may be a copy of another."""
+    rows = conn.execute("select t.id, t.title, t.priority, t.created_at, coalesce(d.done_when, '') done_when from tasks t left join task_details d on d.task_id = t.id where t.status = 'open' and t.archived_at is null and t.id != ? "
+                        "and exists (select 1 from request_tasks q join requests r on r.id = q.request_id where q.task_id = t.id and r.source in ('typed', 'reported')) "
+                        "and not exists (select 1 from approvals a where a.task_id = t.id) and not exists (select 1 from leases l where l.task_id = t.id and l.holder is not null) "
+                        "and not exists (select 1 from plan_events e where e.task_id = t.id and (e.action = 'claim' or e.new_status in ('in_progress', 'blocked'))) "
+                        "and t.created_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes') "
+                        "and (select count(*) from gate_blocks g where g.what = 'offer:' || t.id) < ? and not exists (select 1 from gate_blocks g where g.what = 'offer:' || t.id and g.session = ?)", (after, OFFERS, by)).fetchall()
+    twins = {c["id"] for c in copies(conn, 100)} if rows else set()
+    rows = [r for r in rows if r["id"] not in twins and not open_deps(conn, r["id"]) and not open_children(conn, r["id"])]
+    if not rows:
+        return None
+    about = subject(f"{title_of(conn, after)} {details(conn, after)['done_when']}")
+    order = {"critical": 0, "high": 1, "normal": 2, "low": 3}
+    near = lambda r: sum(share_a_word({w}, subject(f"{r['title']} {r['done_when']}")) for w in about)
+    best = min(rows, key=lambda r: (-min(near(r), 3), order.get(r["priority"], 2), r["created_at"]))
+    mark(conn, by, f"offer:{best['id']}")
+    mark(conn, by, f"after:{after}")
+    return {"id": best["id"], "title": best["title"], "say": "Nobody took this one, and the owner asked for it. When nothing else is asked of you here, claim it and do it; the claim gives you the line to tell the owner. "
+            "Leave it when it does not fit this conversation, or when it needs the owner's yes, their money or something only they have."}
+
+
+def offer_after(conn, by: str) -> dict | None:
+    """The same, for one that finished with another tool: once for each task it finished in the last hour."""
+    done = conn.execute("select task_id from plan_events e where agent = ? and new_status = 'done' and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour') "
+                        "and not exists (select 1 from gate_blocks g where g.session = ? and g.what = 'after:' || e.task_id) order by id desc limit 1", (by, by)).fetchone() if on(conn, "offer") else None
+    if not done:
+        return None
+    mark(conn, by, f"after:{done[0]}")
+    return offer(conn, by, done[0])
+
+
 def finished_elsewhere(conn, limit: int = 3) -> list:
     """What the owner asked for and another tool closed, so no agent was told to say it here."""
     import plan_db
@@ -836,13 +882,45 @@ def pack(conn, root: Path, tid: str) -> dict:
     d = details(conn, tid)
     said = conn.execute("select r.id, r.at, r.text from request_tasks q join requests r on r.id = q.request_id where q.task_id = ? "
                         "and r.source in ('typed', 'reported') order by r.at", (tid,)).fetchall()
-    out = {"done_when": d["done_when"], "details": d["details"], "due": d["due"],
+    shown = [p for r in said[-6:] for p in pictures(root, r[2])]
+    out = {"pictures": shown, "done_when": d["done_when"], "details": d["details"], "due": d["due"],
            "the_owner_wrote": [{"id": r[0], "at": r[1], "text": r[2] if len(r[2]) <= 4000 else r[2][:4000] + f"… (cut; whole: requests {r[0]})"} for r in said[-6:]],
            "earlier_messages": ", ".join(r[0] for r in said[:-6]),
            "part_of": f"{d['parent']} {title_of(conn, d['parent'])}" if d["parent"] else "",
            "waits_for": [f"{x[0]} {x[1]}" for x in conn.execute("select t.id, t.title from deps p join tasks t on t.id = p.depends_on where p.task_id = ? and t.status not in ('done', 'dropped')", (tid,))],
            "files": files_of(root, tid)}
     return {k: v for k, v in out.items() if v}
+
+
+UPLOAD = re.compile(r'@"([^"\n]*[/\\]\.claude[/\\]uploads[/\\][^"\n]+)"')
+
+
+def pictures_at(root: Path) -> Path:
+    import backup
+    return backup.folder(root) / "pictures"
+
+
+def keep_pictures(root: Path, text: str) -> None:
+    """What the owner sent with a message ("this here is too crowded") says nothing without it, and the program that saved it may clean it away."""
+    for p in map(Path, UPLOAD.findall(text or "")):
+        with contextlib.suppress(OSError):
+            to = pictures_at(root) / p.name
+            if p.stat().st_size <= 25_000_000 and not to.exists():
+                to.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(p, to.with_name(to.name + ".part"))
+                os.replace(to.with_name(to.name + ".part"), to)
+
+
+def pictures(root: Path, text: str) -> list[str]:
+    """Where each picture of a message can be opened: here when it was sent to this computer, else by its number in the project."""
+    here = [str(kept if (kept := pictures_at(root) / Path(p).name).exists() else p) for p in UPLOAD.findall(text or "")]
+    sent = [f"{attr_of(a, 'name')} ({attr_of(a, 'id')}: open it from the project's files by that id)" for a in re.findall(r"<attachment\b([^>]*)>", text or "") if attr_of(a, "id")]
+    return here if len(here) >= len(sent) else here + sent
+
+
+def attr_of(attrs: str, name: str) -> str:
+    m = re.search(rf'(?<![\w-]){name}="([^"]*)"', attrs)
+    return m[1] if m else ""
 
 
 def files_of(root: Path, tid: str) -> list:
