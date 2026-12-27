@@ -618,10 +618,10 @@ def on_stop(conn, me: str, t: str, answer: str = "") -> None:
     rule = lambda e: (re.search(r"`undo (\w+)`", e["reason"]) or ["", e["task_id"]])[1] if e["task_id"] == "-" else e["task_id"]
     # In a claude.ai project the owner sees only what the agent posts there: neither this program's line nor the agent's last words.
     unseen = bool(conn.execute("select 1 from from_chat f join requests r on r.id = f.request_id where r.session = ? union select 1 from from_chat f join request_also a on a.request_id = f.request_id where a.session = ? limit 1", (me, me)).fetchone())
-    news = [e for e in news if unseen or not says_so(answer, rule(e), e["reason"] or "")]
+    news = [e for e in news if unseen or not (says_so(answer, rule(e), e["reason"] or "") or (e["task_id"].startswith("T") and rules.status_line("finished", [rules.title_of(conn, e["task_id"])[:80]], rules.hebrew(conn)) in answer and " was closed " in (e["reason"] or "")))]
     # An answered message is only shown, where the program shows it itself: another round of the agent reads the whole conversation again.
     done_on = [e for e in news if gate and not rules.only_answered(e) and (unseen or e["action"] in ("doubt", "not-theirs"))]
-    hebrew = bool(re.search("[\u05d0-\u05ea]", " ".join(str(r[0]) for r in conn.execute("select text from requests where source = 'typed' order by rowid desc limit 5"))))
+    hebrew = rules.hebrew(conn)
     show = {"systemMessage": ("מאסטר פלן, לידיעתך: " if hebrew else "Master Plan, so you know: ") + "; ".join(for_owner(plan_db.one_line(e["reason"], 400), hebrew) for e in news[:5])
             + (". אם זה לא נכון, אפשר לכתוב את זה והסוכן יבטל." if hebrew else ". If that is wrong, say so and the agent takes it back.")} if news else {}
     if not mine and not held and not clashes and not twice and not done_on:  # links alone are not worth another round: somebody else is asked, next to a message of the owner

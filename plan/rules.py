@@ -25,6 +25,7 @@ RULES = {
     "session_start": "every conversation opens with what is still open",
     "proof": "a task closes only with what was checked and what came out",
     "approval": "a change the owner can see waits for the owner's own words",
+    "status_line": "an agent says in one short line which task it wrote down, took or finished",
     "hand_edits": "a line written by hand in MASTER_PLAN.md is kept and shown, never overwritten silently",
     "backup": "a copy after every write and a checked copy every day, outside the project",
 }
@@ -980,9 +981,39 @@ def not_told(conn, e) -> bool:
     return not conn.execute("select 1 from gate_blocks where what = ?", (f"told:{e['id']}",)).fetchone()
 
 
-def doubt(conn, tid: str, by: str, what: str) -> None:
+SAID = {"wrote": ("רשמתי את", "wrote down"), "took": ("לקחתי את", "took"), "finished": ("סיימתי את", "finished")}
+
+
+def hebrew(conn) -> bool:
+    return bool(re.search("[\u05d0-\u05ea]", " ".join(str(r[0]) for r in conn.execute("select text from requests where source = 'typed' order by rowid desc limit 5"))))
+
+
+def status_line(what: str, titles: list, he: bool) -> str:
+    return ("מאסטר פלן: " if he else "Master Plan: ") + SAID[what][not he] + " " + ", ".join(f'"{t}"' for t in titles)
+
+
+def says_status(conn, by: str) -> bool:
+    return on(conn, "status_line") and not str(by or "").startswith("person:")
+
+
+def say_status(conn, what: str, ids: list, by: str, unasked: bool = False, quote: str = "") -> None:
+    """One short line for the owner, so that they see the list is really used. The program writes it from what it has just recorded, so nobody can say
+    it of a task they did not take. It goes along with a message that is written anyway: nothing stops an agent that left it out."""
+    if not ids or not says_status(conn, by):
+        return
+    before = {"wrote": (), "took": ("add",), "finished": ("add", "claim")}[what]
+    again = any(conn.execute("select 1 from plan_events where task_id = ? and agent = ? and action = ? and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes')", (ids[0], by, x)).fetchone() for x in before)
+    he = hebrew(conn)
+    more = (", בלי לבקש ממך לנסות" if he else ", without asking you to try it") if unasked else (f', לפי מה שכתבת: "{quote}"' if he else f', as you wrote: "{quote}"') if quote else ""
+    print(f"In your next message to the owner, not in one of its own, as it is: {status_line(what, [title_of(conn, x)[:80] for x in ids], he)}{more}"
+          + (" (in place of the earlier line on this task, if that was not sent yet)" if again else "") + (f" If they say it is wrong: `undo {ids[0]}`." if unasked or quote else ""), file=sys.stderr)
+
+
+def doubt(conn, tid: str, by: str, what: str, quiet: bool = False) -> None:
     """Something was done on the owner's words: it is written down, shown for three days, and the owner hears of it now."""
     event(conn, tid, "doubt", None, None, by, what)
+    if quiet:
+        return
     print(f"Tell the owner in your answer, in one line, so that they can say if you read them wrong: {what}." + (f" Wrong: `undo {tid}`." if tid != "-" else ""), file=sys.stderr)
 
 
