@@ -333,12 +333,19 @@ class Cloud2(tp.Elsewhere):
         r=tp.urllib.request.Request(self.url+"/run",json.dumps(body).encode(),{"Authorization":f"Bearer {self.key}"})
         got=json.loads(tp.urllib.request.urlopen(r).read()); self.assertNotIn("words of another file",json.dumps(got))
     def test_e08_two_conversations_same_second(self):
-        ps=[]
-        for i in range(12):
+        ps=[]; cut={"MASTER_PLAN_URL":"http://127.0.0.1:1"}
+        for i in range(15):  # the last three never get through, which a slow machine may also do to the others
             p={"hook_event_name":"UserPromptSubmit","session_id":f"par-{i:04d}","cwd":str(self.away),"prompt":wake(f"thing number {i} to do",mid=f"cmsg_AAAAp{i}")}
-            q=subprocess.Popen([sys.executable,str(PLAN/"hook.py")],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env={**self.env,**self.far}); q.stdin.write(json.dumps(p)); q.stdin.close(); ps.append(q)
-        for q in ps: q.wait(); q.stdout.close(); q.stderr.close()
-        self.assertEqual(self.db("select count(distinct text), count(*) from requests"),[(12,12)])
+            q=subprocess.Popen([sys.executable,str(PLAN/"hook.py")],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env={**self.env,**self.far,**(cut if i>11 else {})}); q.stdin.write(json.dumps(p)); q.stdin.close(); ps.append(q)
+        said=[]
+        for q in ps: said.append(q.stdout.read()+q.stderr.read()); q.wait(); q.stdout.close(); q.stderr.close()
+        there={r[0] for r in self.db("select text from requests")}
+        self.assertGreater(len(there),0,said)
+        for i in range(15):  # what did not get through is kept, that is said, and the next step brings it
+            if f"thing number {i} to do" not in there:
+                self.assertTrue((self.tmp/"far-home"/"undelivered"/f"par-{i:04d}.jsonl").exists(),said[i]); self.assertTrue(said[i].strip(),"kept and not said")
+                self.there("Stop",me=f"claude:par-{i:04d}")
+        self.assertEqual(self.db("select count(distinct text), count(*) from requests"),[(15,15)],said)
 
 
 class Local3(tp.Case):
