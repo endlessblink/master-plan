@@ -22,7 +22,7 @@ Agents say "I'll remember" and then forget. From version 3 the plan does the rem
   sentence; one sentence closes one task, and the rest of the message stays open. A question, a no, a "wait" or a "yes, but" never closes anything. You are told each time what was
   closed on which words, and `undo` puts it back in one step, with your message open again. The same for dropping a task or switching a rule off. A message that is put away without a task is shown to you too. Switching off the recording or the stop check
   takes a fixed sentence.
-- **You see that it is used.** An agent adds one short line to its answer when it took or finished a task, such as `Master Plan: finished "Export button"`. The program words it from what was really recorded, and no agent goes on for it.
+- **You see that it is used.** An agent adds one short line to its answer when it took or finished a task, such as `Master Plan: finished "Export button". What was done: a file comes down`. The program words it from what was really recorded, and no agent goes on for it.
 - **Changing what is asked cancels the old proof.** A task with an open part stays open. What you asked for is dropped only by you.
 - **One agent per task**, with a time limit, so a task held by an agent that vanished is free again.
 - **`MASTER_PLAN.md` is written for you to read.** If you do change it by hand, your lines are kept and shown to the agent, not overwritten.
@@ -120,6 +120,7 @@ A real claude.ai cloud thread has not been tried yet; the tests use the real com
 | Command | What it does |
 | --- | --- |
 | `today` | what is open, most urgent first |
+| `show T-012` | the whole task: your words, when it counts as done, the notes, its files. `claim` and `next` return the same |
 | `requests`, `settle R-012 R-013` | your messages, and what became of each (several with the same answer in one command) |
 | `report`, `compare` | bring in a message from the chat; find the ones that were never recorded |
 | `task`, `edit`, `drop` | add, change or give up a task |

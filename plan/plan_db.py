@@ -1133,6 +1133,8 @@ def cmd_claim(args, root: Path) -> int:
         code, res = do_claim(conn, tasks, args.id, args.by, args.display, args.why, args.force)
         if code == 0 and tasks.db_mode:
             render_markdown(conn, root)
+            if not res.get("already_yours") and rules.rules_on(conn):
+                res = {**res, **rules.pack(conn, root, res["id"])}
     return finish(code, res)
 
 
@@ -1191,6 +1193,8 @@ def cmd_next(args, root: Path) -> int:
         out = grant(conn, tasks, t, args.by, args.display, args.why or "next free task", now, ts, l)
         if tasks.db_mode:
             render_markdown(conn, root)
+            if rules.rules_on(conn):
+                out = {**out, **rules.pack(conn, root, out["id"])}
     print(json.dumps(out, ensure_ascii=False))
     return 0
 
@@ -1592,7 +1596,8 @@ def cmd_show(args, root: Path) -> int:
         task = dict(conn.execute("select * from tasks where id = ?", (args.id,)).fetchone() or {}) if tasks.db_mode else \
             {k: t[k] for k in ("id", "title", "status", "lane")}
         note = last_note(conn, args.id)
-    print(json.dumps({"task": task, "lease": public_lease(l), "holder": (l or {}).get("holder"), "last_note": note,
+        more = rules.pack(conn, root, args.id) if tasks.db_mode and rules.rules_on(conn) else {}
+    print(json.dumps({"task": task, **more, "lease": public_lease(l), "holder": (l or {}).get("holder"), "last_note": note,
                       "events": events}, ensure_ascii=False, indent=2))
     return 0
 
@@ -1748,7 +1753,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_holders)
 
-    p = sub.add_parser("show", help="One task: lease, last note, recent events (JSON)")
+    p = sub.add_parser("show", help="One task, whole: the owner's words, the done line, the notes, its files, who holds it (JSON)")
     p.add_argument("id")
     p.add_argument("--events", type=int, default=10)
     p.set_defaults(fn=cmd_show)

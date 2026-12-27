@@ -25,7 +25,7 @@ RULES = {
     "session_start": "every conversation opens with what is still open",
     "proof": "a task closes only with what was checked and what came out",
     "approval": "a change the owner can see waits for the owner's own words",
-    "status_line": "an agent says in one short line which task it took or finished",
+    "status_line": "an agent says in one short line which task it took, or finished and what was done",
     "hand_edits": "a line written by hand in MASTER_PLAN.md is kept and shown, never overwritten silently",
     "backup": "a copy after every write and a checked copy every day, outside the project",
 }
@@ -633,6 +633,31 @@ def details(conn, tid: str) -> dict:
     return dict(r) if r else {"task_id": tid, "parent": None, "details": "", "done_when": "", "due": None, "priority_raw": None}
 
 
+def pack(conn, root: Path, tid: str) -> dict:
+    """All a conversation needs to begin with this task and nothing else: what the owner wrote, whole, when it counts as done, what it
+    waits for, and the files its earlier commits touched. Without it a new conversation has to look for the owner's words, or ask again."""
+    d = details(conn, tid)
+    said = conn.execute("select r.id, r.at, r.text from request_tasks q join requests r on r.id = q.request_id where q.task_id = ? "
+                        "and r.source in ('typed', 'reported') order by r.at", (tid,)).fetchall()
+    out = {"done_when": d["done_when"], "details": d["details"], "due": d["due"],
+           "the_owner_wrote": [{"id": r[0], "at": r[1], "text": r[2] if len(r[2]) <= 4000 else r[2][:4000] + f"… (cut; whole: requests {r[0]})"} for r in said[-6:]],
+           "earlier_messages": ", ".join(r[0] for r in said[:-6]),
+           "part_of": f"{d['parent']} {title_of(conn, d['parent'])}" if d["parent"] else "",
+           "waits_for": [f"{x[0]} {x[1]}" for x in conn.execute("select t.id, t.title from deps p join tasks t on t.id = p.depends_on where p.task_id = ? and t.status not in ('done', 'dropped')", (tid,))],
+           "files": files_of(root, tid)}
+    return {k: v for k, v in out.items() if v}
+
+
+def files_of(root: Path, tid: str) -> list:
+    """The files of the last commits that name this task."""
+    try:
+        r = subprocess.run(["git", "-C", str(root), "log", "--all", "-n", "5", "-E", f"--grep=(^|[^A-Za-z0-9-]){re.escape(tid)}($|[^0-9])", "--name-only", "--format="],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return list(dict.fromkeys(filter(None, r.stdout.splitlines())))[:15] if r.returncode == 0 else []
+
+
 def set_details(conn, tid: str, **changes) -> None:
     conn.execute("insert or ignore into task_details (task_id) values (?)", (tid,))
     for k, v in changes.items():
@@ -1004,7 +1029,11 @@ def say_status(conn, what: str, ids: list, by: str, unasked: bool = False, quote
     again = what == "finished" and conn.execute("select 1 from plan_events where task_id = ? and agent = ? and action = 'claim' and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes')", (ids[0], by)).fetchone()
     he = hebrew(conn)
     more = (", בלי לבקש ממך לנסות" if he else ", without asking you to try it") if unasked else (f', לפי מה שכתבת: "{quote}"' if he else f', as you wrote: "{quote}"') if quote else ""
-    print(f"In your next message to the owner, not in one of its own, as it is: {status_line(what, [title_of(conn, x)[:80] for x in ids], he)}{more}"
+    did = " ".join(str((live_receipt(conn, ids[0]) or {}).get("result") or "").split())[:160] if what == "finished" else ""
+    if did:
+        more += (". מה נעשה: " if he else ". What was done: ") + did
+    theirs = f" (say what was done in {'Hebrew' if he else 'English'}, in a few plain words)" if did and he != bool(re.search("[\u05d0-\u05ea]", did)) else ""
+    print(f"In your next message to the owner, not in one of its own, as it is: {status_line(what, [title_of(conn, x)[:80] for x in ids], he)}{more}{theirs}"
           + (" (in place of the earlier line on this task, if that was not sent yet)" if again else "") + (f" If they say it is wrong: `undo {ids[0]}`." if unasked or quote else ""), file=sys.stderr)
 
 
