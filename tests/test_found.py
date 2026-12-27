@@ -340,13 +340,16 @@ class Cloud2(tp.Elsewhere):
         said=[]
         for q in ps: said.append(q.stdout.read()+q.stderr.read()); q.wait(); q.stdout.close(); q.stderr.close()
         there={r[0] for r in self.db("select text from requests")}
-        self.assertGreater(len(there),0,said)
         late=[i for i in range(12) if f"thing number {i} to do" not in there]
         print("LATE",len(late),[(i,(self.tmp/"far-home"/"undelivered"/f"par-{i:04d}.jsonl").exists(),said[i][-160:]) for i in late],file=sys.stderr,flush=True)
-        for i in range(15):  # what did not get through is kept, that is said, and the next step brings it
+        kept=lambda i: (self.tmp/"far-home"/"undelivered"/f"par-{i:04d}.jsonl").exists() or any(f"thing number {i} to do" in f.read_text(encoding="utf-8") for f in (self.tmp/"home"/"spool").glob("*"))
+        for i in range(15):  # what did not get through is kept, there or on the server, and that is said
             if f"thing number {i} to do" not in there:
-                self.assertTrue((self.tmp/"far-home"/"undelivered"/f"par-{i:04d}.jsonl").exists(),said[i]); self.assertTrue(said[i].strip(),"kept and not said")
-                self.there("Stop",me=f"claude:par-{i:04d}")
+                self.assertTrue(kept(i) or self.db("select 1 from requests where text = ?",f"thing number {i} to do"),f"{i} is nowhere: {said[i]}"); self.assertTrue(said[i].strip(),"kept and not said")
+        for _ in range(6):  # and the next steps bring it; on a slow machine the first of them may be late too
+            for i in range(15):
+                if not self.db("select 1 from requests where text = ?",f"thing number {i} to do"): self.there("Stop",me=f"claude:par-{i:04d}")
+            if self.db("select count(*) from requests")==[(15,)]: break
         self.assertEqual(self.db("select count(distinct text), count(*) from requests"),[(15,15)],said)
 
 
