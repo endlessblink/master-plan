@@ -807,24 +807,24 @@ class Chat(test_plan.Elsewhere):
         self.assertNotIn("Did not come back", r["next"])
         self.no("compare", self.chat_file(name="empty.json"), "--looked-up=yes", "--not-there", "R-001", says="you can read it", **far)
 
-    def test_the_owner_sees_in_one_line_what_was_written_down_taken_and_finished(self):
+    def test_the_owner_sees_in_one_line_what_was_taken_and_finished(self):
         self.hook("UserPromptSubmit", prompt="תוסיף כפתור ייצוא לדף")
         said = lambda *a: self.run_mp(*a).stderr
         first = said("settle", "R-001", "--by", A, "--task", "כפתור ייצוא בדף :: the button is on the page")
-        self.assertEqual(first, 'In your next message to the owner, not in one of its own, as it is: מאסטר פלן: רשמתי את "כפתור ייצוא בדף"\n')
-        self.assertIn('מאסטר פלן: לקחתי את "כפתור ייצוא בדף" (in place of the earlier line', said("claim", "T-001", "--by", A))
+        self.assertEqual(first, "")
+        self.assertEqual(said("claim", "T-001", "--by", A), 'In your next message to the owner, not in one of its own, as it is: מאסטר פלן: לקחתי את "כפתור ייצוא בדף"\n')
         self.assertEqual(said("claim", "T-001", "--by", A), "", "it was theirs already")
         self.assertNotIn("לקחתי", said("claim", "T-001", "--by", B), "refused, so nobody says they took it")
         self.assertNotIn("סיימתי", said("done", "T-001", "--by", A, "--checked", "x", "--result", "y"), "refused, so nobody says it is finished")
         r = said("done", "T-001", "--by", A, "--checked", "opened the page and pressed it", "--result", "a file came down", "--no-code", "it was there already", "--not-visible", "an inner page")
         line = 'מאסטר פלן: סיימתי את "כפתור ייצוא בדף", בלי לבקש ממך לנסות'
-        self.assertIn(line, r)
+        self.assertIn(line + " (in place of the earlier line", r)
         self.assertEqual(r.count("\n"), 1, "one line for one closing")
-        self.assertEqual(self.hook("Stop", last_assistant_message=f"הכפתור כבר היה שם.\n{line}"), {}, "who wrote it is not asked again, and nobody is stopped for the first two lines")
+        self.assertEqual(self.hook("Stop", last_assistant_message=f"הכפתור כבר היה שם.\n{line}"), {}, "who wrote it is not asked again, and nobody is stopped for the first line")
 
     def test_the_status_line_can_be_switched_off_and_is_not_for_a_person(self):
         self.hook("UserPromptSubmit", prompt="add an export button")
-        self.assertIn('Master Plan: wrote down "export button"', self.run_mp("settle", "R-001", "--by", A, "--task", "export button :: the button is on the page").stderr)
+        self.mp("settle", "R-001", "--by", A, "--task", "export button :: the button is on the page")
         self.assertEqual(self.run_mp("claim", "T-001", "--by", "person:dana").stderr.count("Master Plan: took"), 0)
         with closing(sqlite3.connect(self.root / ".watchpost" / "db.sqlite")) as c, c:
             c.execute("insert into plan_meta (key, value) values ('rule.status_line', 'off') on conflict(key) do update set value = 'off'")

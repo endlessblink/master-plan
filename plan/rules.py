@@ -25,7 +25,7 @@ RULES = {
     "session_start": "every conversation opens with what is still open",
     "proof": "a task closes only with what was checked and what came out",
     "approval": "a change the owner can see waits for the owner's own words",
-    "status_line": "an agent says in one short line which task it wrote down, took or finished",
+    "status_line": "an agent says in one short line which task it took or finished",
     "hand_edits": "a line written by hand in MASTER_PLAN.md is kept and shown, never overwritten silently",
     "backup": "a copy after every write and a checked copy every day, outside the project",
 }
@@ -981,7 +981,7 @@ def not_told(conn, e) -> bool:
     return not conn.execute("select 1 from gate_blocks where what = ?", (f"told:{e['id']}",)).fetchone()
 
 
-SAID = {"wrote": ("רשמתי את", "wrote down"), "took": ("לקחתי את", "took"), "finished": ("סיימתי את", "finished")}
+SAID = {"took": ("לקחתי את", "took"), "finished": ("סיימתי את", "finished")}
 
 
 def hebrew(conn) -> bool:
@@ -1001,8 +1001,7 @@ def say_status(conn, what: str, ids: list, by: str, unasked: bool = False, quote
     it of a task they did not take. It goes along with a message that is written anyway: nothing stops an agent that left it out."""
     if not ids or not says_status(conn, by):
         return
-    before = {"wrote": (), "took": ("add",), "finished": ("add", "claim")}[what]
-    again = any(conn.execute("select 1 from plan_events where task_id = ? and agent = ? and action = ? and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes')", (ids[0], by, x)).fetchone() for x in before)
+    again = what == "finished" and conn.execute("select 1 from plan_events where task_id = ? and agent = ? and action = 'claim' and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes')", (ids[0], by)).fetchone()
     he = hebrew(conn)
     more = (", בלי לבקש ממך לנסות" if he else ", without asking you to try it") if unasked else (f', לפי מה שכתבת: "{quote}"' if he else f', as you wrote: "{quote}"') if quote else ""
     print(f"In your next message to the owner, not in one of its own, as it is: {status_line(what, [title_of(conn, x)[:80] for x in ids], he)}{more}"
