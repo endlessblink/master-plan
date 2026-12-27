@@ -341,6 +341,8 @@ class Cloud2(tp.Elsewhere):
         for q in ps: said.append(q.stdout.read()+q.stderr.read()); q.wait(); q.stdout.close(); q.stderr.close()
         there={r[0] for r in self.db("select text from requests")}
         self.assertGreater(len(there),0,said)
+        late=[i for i in range(12) if f"thing number {i} to do" not in there]
+        print("LATE",len(late),[(i,(self.tmp/"far-home"/"undelivered"/f"par-{i:04d}.jsonl").exists(),said[i][-160:]) for i in late],file=sys.stderr,flush=True)
         for i in range(15):  # what did not get through is kept, that is said, and the next step brings it
             if f"thing number {i} to do" not in there:
                 self.assertTrue((self.tmp/"far-home"/"undelivered"/f"par-{i:04d}.jsonl").exists(),said[i]); self.assertTrue(said[i].strip(),"kept and not said")
