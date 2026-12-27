@@ -292,7 +292,7 @@ def flat(text: str) -> str:
     return " ".join(re.sub(r"[*_`~\\]", "", html.unescape(plain(text))).split())
 
 
-def changed(conn, r, text: str, session: str, key: str, quoted: bool = False, source: str = "typed") -> dict | None:
+def changed(conn, r, text: str, session: str, key: str, quoted: bool = False, source: str = "typed", typed_at: str = "") -> dict | None:
     """The same message came again with other words: the rest of a text that was cut on the way, or the owner changed it.
 
     `source` is where the new words come from: only a hook saw the owner type them. What an agent brings from the chat stays "reported"."""
@@ -316,6 +316,13 @@ def changed(conn, r, text: str, session: str, key: str, quoted: bool = False, so
         return None
     if len(b) >= WHOLE and a.startswith(b):
         return None
+    if typed_at and typed_at < conn.execute("select max(at) from requests where id = ? or substr(text, 1, ?) = ?", (r["id"], len(head), head)).fetchone()[0]:
+        # it was kept on a computer, and what the owner changed it to came first by another way: an older wording, not a change back
+        if said or r["state"] != "new":
+            event(conn, r["id"], "earlier", None, None, session, "it said before: " + " ".join(text.split())[:300])
+            return None
+        conn.execute("update requests set text = ? where id = ?", (text, r["id"]))
+        text, new = r["text"], old
     out = record_request(conn, f"{head}{text}", session, source, f"{key}#{len(said)}-{hashlib.sha256(new.encode()).hexdigest()[:16]}")
     return out and {**out, "said": text}  # the server is sent what was written, and says itself which message it changes
 
@@ -347,7 +354,7 @@ def record_request(conn, text: str, session: str, source: str = "typed", key: st
             conn.execute("update requests set source = 'reported', text = ? where id = ?", (text, was["id"]))
             return dict(request(conn, was["id"]))
         if source == "typed":  # an agent had copied it from the chat, or only its id was known; now the message itself is here
-            if "#" not in key and (new := changed(conn, was, text, session, key, quoted)):
+            if "#" not in key and (new := changed(conn, was, text, session, key, quoted, typed_at=at if at != began() else os.environ.get("MASTER_PLAN_TYPED_AT", ""))):
                 return new
             if not conn.execute("select 1 from requests where substr(text, 1, ?) = ?", (len(h := f"(the owner changed {was['id']}, it now says) "), h)).fetchone():
                 conn.execute("update requests set source = 'typed', text = ?, session = case when source = 'unseen' then session else ? end "

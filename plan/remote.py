@@ -158,7 +158,7 @@ def hook(p: dict, tool: str) -> None:
     down = f.parent.parent / "down" / f.name  # the outage: was it told, and what was stored late since
     outage = read(down)
     body = {k: p[k] for k in HOOK_FIELDS if k in p}
-    body.update(tool=tool, delivery=uuid.uuid4().hex, kind="codex" if "turn_id" in p else "claude")
+    body.update(tool=tool, typed_at=os.environ.get("MASTER_PLAN_BEGAN", ""), delivery=uuid.uuid4().hex, kind="codex" if "turn_id" in p else "claude")
     import hook as sorter
     text = str(p.get("prompt") or p.get("user_prompt") or "")
     owner = event == "UserPromptSubmit" and any(source == "typed" for _, source, _ in sorter.sort_out(p, text))
