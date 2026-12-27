@@ -512,6 +512,15 @@ The hinge squeaks.
         self.assertEqual(out["import"]["only_on_the_board"], ["BUG-4"])
         self.assertIn("a loose line", json.dumps(out["import"]["not_understood"]))
 
+    def test_where_another_tool_closes_tasks_our_own_command_still_shows_something(self):
+        self.mp("start", "--only", "capture", "stop_gate", "own_proof")
+        t = self.ready_task()
+        self.no("done", t, "--by", A, "--why", "closed", says="refused")
+        self.sql("update tasks set status = 'done' where id = ?", t)  # the other tool writes the same list
+        t = self.ready_task()
+        self.mp("done", t, *self.PROOF, *self.HIDDEN, "--by", A)
+        self.assertEqual(len(self.db("select 1 from receipts")), 1)
+
     def test_start_with_only_some_rules(self):
         self.mp("start", "--only", "capture", "stop_gate", "session_start", "backup", "--how-to-work", "Claim with other-tool.")
         t = self.ready_task()

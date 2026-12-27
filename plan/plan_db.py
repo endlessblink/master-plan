@@ -1335,9 +1335,10 @@ def change_status(conn, tasks: Tasks, tid: str, new: str, by: str, token: str | 
                            "token) may " + ("close" if new in DONE_STATES else "move") + " it")
     proof = dict(proof or {})
     asked = None
+    shown = ruled and (rules.on(conn, "proof") or rules.on(conn, "own_proof"))
     if ruled:
         try:
-            if new == "done" and rules.on(conn, "proof"):
+            if new == "done" and shown:
                 proof = rules.check_close(conn, root_of(tasks), tid, proof)
             elif new == "dropped":
                 with conn:
@@ -1348,7 +1349,7 @@ def change_status(conn, tasks: Tasks, tid: str, new: str, by: str, token: str | 
             return 2, str(e), None
     unasked = False
     with conn:
-        if ruled and new == "done" and rules.on(conn, "proof"):
+        if ruled and new == "done" and shown:
             receipt = rules.write_receipt(conn, tid, by, proof)
             if proof.get("try_it") and rules.on(conn, "approval"):
                 conn.execute("insert or replace into approvals (task_id, receipt_id, what_to_try, asked_at, asked_by) values (?, ?, ?, ?, ?)",

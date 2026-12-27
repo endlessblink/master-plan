@@ -27,6 +27,7 @@ RULES = {
     "held_note": "an agent that holds a task says where it stands before it finishes, and its hold is kept while it works",
     "session_start": "every conversation opens with what is still open",
     "proof": "a task closes only with what was checked, what came out and something that shows it",
+    "own_proof": "the same for a task closed with Master Plan's own command, also where another tool closes tasks of this list without it",
     "approval": "a change the owner can see waits for the owner's own words (off unless it is switched on)",
     "status_line": "an agent says in one short line which task it took, or finished and what was done",
     "offer": "an agent that finished a task is offered one the owner asked for and nobody took",
