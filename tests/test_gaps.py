@@ -818,9 +818,20 @@ class Chat(test_plan.Elsewhere):
         self.assertNotIn("סיימתי", said("done", "T-001", "--by", A, "--checked", "x", "--result", "y"), "refused, so nobody says it is finished")
         r = said("done", "T-001", "--by", A, "--checked", "opened the page and pressed it", "--result", "a file came down", "--no-code", "it was there already", "--not-visible", "an inner page")
         line = 'מאסטר פלן: סיימתי את "כפתור ייצוא בדף", בלי לבקש ממך לנסות'
-        self.assertIn(line + " (in place of the earlier line", r)
+        self.assertIn(line + ". מה נעשה: a file came down (say what was done in Hebrew, in a few plain words) (in place of the earlier line", r)
         self.assertEqual(r.count("\n"), 1, "one line for one closing")
-        self.assertEqual(self.hook("Stop", last_assistant_message=f"הכפתור כבר היה שם.\n{line}"), {}, "who wrote it is not asked again, and nobody is stopped for the first line")
+        self.assertEqual(self.hook("Stop", last_assistant_message=f"הכפתור כבר היה שם.\n{line}. מה נעשה: הקובץ יורד"), {}, "who wrote it is not asked again, and nobody is stopped for the first line")
+
+    def test_the_line_says_what_was_done_also_when_the_owner_closed_it(self):
+        self.hook("UserPromptSubmit", prompt="add an export button")
+        self.mp("settle", "R-001", "--by", A, "--task", "export button :: the button is on the page")
+        self.mp("claim", "T-001", "--by", A)
+        r = self.run_mp("done", "T-001", "--by", A, "--checked", "opened the page and pressed it", "--result", "a file\n came down", "--no-code", "it was there already", "--try", "press the button").stderr
+        self.assertNotIn("finished", r, "it waits for the owner's yes")
+        self.hook("UserPromptSubmit", prompt="the export button works")
+        r = self.run_mp("approve", "T-001", "--by", A, "--request", "R-002", "--words", "the export button works").stderr
+        self.assertIn('Master Plan: finished "export button", as you wrote: "the export button works". What was done: a file came down', r)
+        self.assertNotIn("in a few plain words", r, "it is in their language already")
 
     def test_the_status_line_can_be_switched_off_and_is_not_for_a_person(self):
         self.hook("UserPromptSubmit", prompt="add an export button")

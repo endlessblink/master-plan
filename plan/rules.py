@@ -25,7 +25,7 @@ RULES = {
     "session_start": "every conversation opens with what is still open",
     "proof": "a task closes only with what was checked and what came out",
     "approval": "a change the owner can see waits for the owner's own words",
-    "status_line": "an agent says in one short line which task it took or finished",
+    "status_line": "an agent says in one short line which task it took, or finished and what was done",
     "hand_edits": "a line written by hand in MASTER_PLAN.md is kept and shown, never overwritten silently",
     "backup": "a copy after every write and a checked copy every day, outside the project",
 }
@@ -1029,7 +1029,11 @@ def say_status(conn, what: str, ids: list, by: str, unasked: bool = False, quote
     again = what == "finished" and conn.execute("select 1 from plan_events where task_id = ? and agent = ? and action = 'claim' and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes')", (ids[0], by)).fetchone()
     he = hebrew(conn)
     more = (", בלי לבקש ממך לנסות" if he else ", without asking you to try it") if unasked else (f', לפי מה שכתבת: "{quote}"' if he else f', as you wrote: "{quote}"') if quote else ""
-    print(f"In your next message to the owner, not in one of its own, as it is: {status_line(what, [title_of(conn, x)[:80] for x in ids], he)}{more}"
+    did = " ".join(str((live_receipt(conn, ids[0]) or {}).get("result") or "").split())[:160] if what == "finished" else ""
+    if did:
+        more += (". מה נעשה: " if he else ". What was done: ") + did
+    theirs = f" (say what was done in {'Hebrew' if he else 'English'}, in a few plain words)" if did and he != bool(re.search("[\u05d0-\u05ea]", did)) else ""
+    print(f"In your next message to the owner, not in one of its own, as it is: {status_line(what, [title_of(conn, x)[:80] for x in ids], he)}{more}{theirs}"
           + (" (in place of the earlier line on this task, if that was not sent yet)" if again else "") + (f" If they say it is wrong: `undo {ids[0]}`." if unasked or quote else ""), file=sys.stderr)
 
 
