@@ -1787,13 +1787,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("id")
     p.add_argument("--checked", help="what you ran or looked at")
     p.add_argument("--result", help="what came out")
+    p.add_argument("--evidence", help="what shows it: a link, a file, or the lines the check printed")
     p.add_argument("--commit", help="the commit that holds the change")
     p.add_argument("--no-code", help="why no code changed")
-    p.add_argument("--try", dest="try_it", help="the owner can see it: what to try. It waits for the owner's yes")
+    p.add_argument("--try", dest="try_it", help="the owner can see it: what to try. They are told; it waits for their yes only where the approval rule is on")
     p.add_argument("--not-visible", help="why the owner cannot see it. It closes now")
     status_args(p, why=False)
     p.set_defaults(fn=lambda a, r: cmd_status(argparse.Namespace(**{**vars(a), "new_status": "done", "why": a.why or a.result or "done", "proof": {
-        "checked": a.checked, "result": a.result, "commit": a.commit, "no_code": a.no_code, "try_it": a.try_it, "not_visible": a.not_visible}}), r))
+        "checked": a.checked, "result": a.result, "evidence": a.evidence, "commit": a.commit, "no_code": a.no_code, "try_it": a.try_it, "not_visible": a.not_visible}}), r))
 
     p = sub.add_parser("drop", help="Close a task that will not be done")
     p.add_argument("id")
@@ -1863,7 +1864,7 @@ def main(argv: list[str] | None = None) -> int:
 # Writes that a project whose plan file is the source would undo on Watchpost's next sync (14.12.2026: two tasks lost).
 # Since 15.12.2026 claims, leases and statuses work in markdown mode too (the lease in the database, the status in the
 # plan file); only adding a task must go through the plan file.
-WRITE_COMMANDS = {"add", "task", "edit", "settle", "approve", "undo", "conflict"}
+WRITE_COMMANDS = {"add", "task", "edit", "settle", "approve", "undo", "conflict", "same"}
 
 
 def plan_file_owns_tasks(root: Path) -> bool:

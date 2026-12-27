@@ -439,11 +439,15 @@ def import_plan(conn: sqlite3.Connection, src: Path, by: str, dry: bool = False)
 # ---------- tasks ----------
 
 def create_task(conn, title: str, by: str, why: str, *, done_when: str = "", details: str = "", priority: str = "P2", lane: str = "general",
-                parent: str | None = None, due: str | None = None, deps: list[str] | None = None) -> str:
+                parent: str | None = None, due: str | None = None, deps: list[str] | None = None, key: str = "", like: str = "") -> str:
     title = title.strip()
     if not title:
         raise Refused("refused: a task needs a title")
-    for x in [parent, *(deps or [])]:
+    if key and not rules.KEY.fullmatch(key):
+        raise Refused(f"refused: --key is the name another tool has for this task, such as fix-the-export, not \"{key}\"")
+    if key and (had := rules.by_key(conn, key)):
+        raise Refused(f"refused: {had} \"{rules.title_of(conn, had)}\" has the key {key} already: --link {had}")
+    for x in [parent, like, *(deps or [])]:
         if x and not conn.execute("select 1 from tasks where id = ?", (x,)).fetchone():
             raise Refused(f"refused: {x} does not exist")
     due = rules.valid_due(due)
@@ -455,6 +459,24 @@ def create_task(conn, title: str, by: str, why: str, *, done_when: str = "", det
         conn.execute("insert or ignore into deps (task_id, depends_on) values (?, ?)", (tid, d))
     rules.fits_in(conn, tid, parent)
     rules.event(conn, tid, "add", None, "open", by, why)
+    if key:
+        rules.event(conn, tid, "key", None, None, by, key)
+    if like:
+        rules.event(conn, tid, "note", None, None, by, f"Like {like} \"{rules.title_of(conn, like)}\", but another thing: read there what was done")
+    return tid
+
+
+def finish_task(conn, spec: str, by: str, r: dict) -> str:
+    """Something small that was asked and done at once: the task, its proof and its end in one step, so that it is not only a note."""
+    title, _, rest = spec.partition("::")
+    did, _, checked = rest.partition("::")
+    if not (title.strip() and rules.says_something(did) and rules.says_something(checked)):
+        raise Refused("refused: write it as --did \"title :: what was done :: how you checked it\", each in a few real words")
+    tid = create_task(conn, title, by, f"from {r['id']}", done_when=did.strip())
+    rules.write_receipt(conn, tid, by, {"checked": checked, "result": did, "no_code": "done before the task was written", "not_visible": "done and settled in one step"})
+    conn.execute("update tasks set status = 'done', updated_at = ?, closed_at = ? where id = ?", (plan_db.now_iso(), plan_db.now_iso(), tid))
+    rules.event(conn, tid, "status", "open", "done", by, f"{did.strip()} (checked: {checked.strip()})")
+    rules.doubt(conn, tid, by, f"{tid} \"{rules.title_of(conn, tid)}\" was closed without asking the owner to try it (done and settled in one step)", quiet=True)
     return tid
 
 
@@ -468,10 +490,11 @@ def cmd_task(args, root: Path) -> int:
     with plan_db.open_db(root) as conn:
         need_rules(conn)
         with conn:
+            r = rules.request(conn, args.request) if args.request else None
+            near = "" if args.because or args.like or not rules.on(conn, "settle_fits") else rules.check_new(conn, r, f"{args.title} {args.done_when}", r["at"] if r else rules.now_iso(), by=args.by)
             tid = create_task(conn, args.title, args.by, args.why, done_when=args.done_when, details=args.details, priority=args.priority,
-                              lane=args.lane, parent=args.parent, due=args.due, deps=args.after)
-            if args.request:
-                r = rules.request(conn, args.request)
+                              lane=args.lane, parent=args.parent, due=args.due, deps=args.after, key=args.key or "", like=args.like or "")
+            if r:
                 n = conn.execute("select count(*) from request_tasks where request_id = ?", (r["id"],)).fetchone()[0] + 1
                 items = rules.listed_items(r["text"])
                 if items > max(n, 1):  # one of several things: the message is finished only when each has its task
@@ -480,7 +503,7 @@ def cmd_task(args, root: Path) -> int:
                 else:
                     rules.settle_request(conn, r["id"], args.by, [tid], None, None, "added one by one with task --request")
         plan_db.render_markdown(conn, root)
-    out = {"ok": True, "id": tid, **({"message": left} if left else {})}
+    out = {"ok": True, "id": tid, **({"message": left} if left else {}), **({"look": near} if near else {})}
     if not args.done_when.strip():
         out["still_needed"] = f"a done line before it can close: edit {tid} --done-when \"...\""
     return say(out)
@@ -959,7 +982,7 @@ def cmd_settle(args, root: Path) -> int:
         if args.cannot is not None:
             if len(asked) > 1:
                 raise Refused("refused: --cannot is said of one message at a time")
-            if args.task or args.link or args.answered or args.nothing:
+            if args.task or args.link or args.answered or args.nothing or args.did or args.again:
                 raise Refused("refused: --cannot stands on its own: either this conversation settles the message, or another one gets it")
             with conn:
                 out = rules.pass_message_on(conn, r["id"], args.by, args.cannot)
@@ -968,33 +991,99 @@ def cmd_settle(args, root: Path) -> int:
         with conn:
             ids = []
             own = rules.meta(conn, "messages_only") == "on"
-            if own and args.task:
+            if own and (args.task or args.did or args.again):
                 raise Refused("refused: this project keeps its tasks in its own list. Write the task there as usual, then settle with --link <its id>")
-            lines = []
-            for x in args.link:
+            lines, near = [], []
+            again = [x.upper() for x in args.again]
+            for x in again:
+                t = conn.execute("select status from tasks where id = ?", (x,)).fetchone()
+                if not t:
+                    raise Refused(f"refused: {x} does not exist")
+                if t[0] not in ("done", "dropped") and not conn.execute("select 1 from approvals where task_id = ?", (x,)).fetchone():
+                    raise Refused(f"refused: {x} is {t[0]}, so it need not be opened again: --link {x}")
+            for x in [*args.link, *again]:
+                if not own and (named := rules.by_key(conn, x)):
+                    x = named
+                if own and rules.KEY.fullmatch(x) and not re.fullmatch(r"[TR]-\d+", x) and not re.fullmatch(r"[A-Z]+-\d+", x) and "-" in x and x not in (os.environ.get("MASTER_PLAN_SEEN_TASKS") or ""):
+                    lines.append(f"{x} (the name of its task in another tool)")
+                    ids.append(x)
+                    continue
                 if own:
                     line = json.loads(os.environ.get("MASTER_PLAN_SEEN_TASKS") or "{}").get(x)
                     if not line:
                         raise Refused(f"refused: {x} is not in this project's own list (looked in {', '.join(OWN_LIST)} and the task database another tool keeps here)")
                     lines.append(line)
                 elif not conn.execute("select 1 from tasks where id = ?", (x,)).fetchone():
-                    raise Refused(f"refused: {x} does not exist")
+                    raise Refused(f"refused: {x} does not exist" + ("" if re.fullmatch(r"T-\d+", x) else f". When this list has no task for it yet: --task \"title :: how we know it is done\" --key {x}"))
                 ids.append(x)
+            if args.key and len(args.task) != 1:
+                raise Refused("refused: --key goes with one --task, the one that has that name in another tool")
+            if args.like and len(args.task) != 1:
+                raise Refused("refused: --like goes with one --task, the new one")
             for spec in args.task:
                 title, _, done = spec.partition("::")
                 if done.strip() and not rules.says_something(done):
                     raise Refused(f"refused: the done line \"{done.strip()}\" is too short to check. Say in a few words what will be true or seen when \"{title.strip()}\" is done")
                 if not done.strip():
                     raise Refused(f"refused: write the task as \"title :: how we know it is done\"; \"{title.strip()}\" has no done line")
-                ids.append(create_task(conn, title, args.by, f"from {r['id']}", done_when=done.strip(), priority=args.priority))
-            outs = [rules.settle_request(conn, x["id"], args.by, ids, args.answered, args.nothing, args.covers, "; ".join(lines), args.because) for x in asked]
+                if args.key and (had := rules.by_key(conn, args.key)):  # another tool wrote it here already
+                    ids.append(had)
+                    continue
+                if not args.because and not args.like and rules.on(conn, "settle_fits"):
+                    near.append(rules.check_new(conn, r, spec.replace("::", " "), r["at"], ids, args.by))
+                ids.append(create_task(conn, title, args.by, f"from {r['id']}", done_when=done.strip(), priority=args.priority, key=args.key or "", like=args.like or ""))
+            did = [finish_task(conn, spec, args.by, r) for spec in args.did]
+            ids += did
+            outs = [rules.settle_request(conn, x["id"], args.by, ids, args.answered, args.nothing, args.covers, "; ".join(lines), args.because, tuple(again), args.no_work) for x in asked]
             out = outs[0]
+            for x in again:
+                was = conn.execute("select status from tasks where id = ?", (x,)).fetchone()[0]
+                rules.void(conn, x, f"opened again on {r['id']}")
+                conn.execute("update tasks set status = 'open', closed_at = null, updated_at = ? where id = ?", (plan_db.now_iso(), x))
+                rules.event(conn, x, "status", was, "open", args.by, f"the owner wrote that it is not right ({r['id']}): \"{plan_db.one_line(r['text'], 300)}\"")
+                conn.execute("delete from gate_blocks where what in (?, ?)", (f"said:finished:{x}", f"said:reopened:{x}"))
+        rules.say_status(conn, "reopened", again, args.by)
+        for x in did:
+            rules.say_status(conn, "finished", [x], args.by, unasked=True)
         plan_db.render_markdown(conn, root)
+    if near := "; ".join(x for x in near if x):
+        out = {**out, "look": near + f". If one is: `same {ids[-1]} T-… --why \"…\"`"}
     if len(asked) > 1:
-        return say({"ok": True, "settled": outs})
+        return say({"ok": True, "settled": outs, **({"look": out["look"]} if near else {})})
     if ids and len(r["text"]) > 40:
         out = {**out, "the_owner_wrote": plan_db.one_line(r["text"], 600), "check": "is each thing they asked covered by these tasks? If not, add it now: `task … --request " + r["id"] + "`"}
     return say({"ok": True, **out})
+
+
+def cmd_same(args, root: Path) -> int:
+    """Two tasks for one thing: the owner's words move to the one the work is done under, and the other one goes. Or: they are not the same."""
+    with plan_db.open_db(root) as conn:
+        need_rules(conn)
+        t = conn.execute("select id, title from tasks where id = ?", (args.id.upper(),)).fetchone()
+        if not t:
+            raise Refused(f"refused: {args.id} does not exist")
+        if args.kept.casefold() == "none":
+            if not rules.says_something(args.why):
+                raise Refused("refused: --why needs a real sentence: what is different")
+            with conn:
+                rules.event(conn, t["id"], "different", None, None, args.by, args.why)
+            return say({"ok": True, "id": t["id"], "same_as": None})
+        kept = rules.by_key(conn, args.kept) or args.kept.upper()
+        code, res, _ = plan_db.change_status(conn, plan_db.Tasks(conn, root), t["id"], "dropped", args.by, None, args.why, proof={"duplicate_of": kept, "because": args.why})
+        if code == 0:
+            with conn:
+                conn.execute("delete from request_tasks where task_id = ? and request_id in (select request_id from request_tasks where task_id = ?)", (t["id"], kept))
+            plan_db.render_markdown(conn, root)
+            now = conn.execute("select status from tasks where id = ?", (kept,)).fetchone()[0]
+            return say({"ok": True, "id": t["id"], "same_as": kept, "status_of_that_one": now, "moved": "the owner's message is tied to it now"})
+    print(res if isinstance(res, str) else json.dumps(res, ensure_ascii=False), file=sys.stderr)
+    return code
+
+
+def cmd_track(args, root: Path) -> int:
+    with plan_db.open_db(root) as conn:
+        need_rules(conn)
+        return say({"ok": True, **rules.track(conn, args.days)})
 
 
 # ---------- what is open ----------
@@ -1417,7 +1506,7 @@ def cmd_doctor(args, root: Path) -> int:
             facts["last_message_recorded"] = last
             only = rules.meta(conn, "messages_only") == "on"
             facts["messages_only"] = only
-            facts["rules_off"] = [k for k in rules.RULES if not rules.on(conn, k) and not (only and k not in MESSAGE_RULES)]
+            facts["rules_off"] = [k for k in rules.RULES if not rules.on(conn, k) and k not in rules.OPT_IN and not (only and k not in MESSAGE_RULES)]
             fresh = conn.execute("select ? > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-30 minutes')", (rules.meta(conn, "rules_since") or "",)).fetchone()[0]
             facts["open_messages"] = len(rules.open_requests(conn))
         if ok != "ok":
@@ -1511,6 +1600,9 @@ def add_commands(sub) -> None:
     p.add_argument("title")
     fields(p, True)
     p.add_argument("--request", help="the owner's message it came from, R-012")
+    p.add_argument("--key", help="the name another tool has for the same task")
+    p.add_argument("--like", metavar="T-ID", help="an earlier task that is only alike: the new one is tied to it")
+    p.add_argument("--because", help="when a task was shown that may be the same: what is different")
     by(p)
     p.add_argument("--why", default="added")
     p.set_defaults(fn=cmd_task)
@@ -1575,7 +1667,12 @@ def add_commands(sub) -> None:
     p = sub.add_parser("settle", help="Say what became of a message, or of several with the same answer: tasks, an answer, or nothing to do and why")
     p.add_argument("id", nargs="+")
     p.add_argument("--task", action="append", default=[], metavar="\"TITLE :: DONE LINE\"", help="a new task (repeat for each thing asked)")
-    p.add_argument("--link", action="append", default=[], help="a task that already covers it (repeat)")
+    p.add_argument("--link", action="append", default=[], help="a task that already covers it, by its number or by the key another tool gave it (repeat)")
+    p.add_argument("--no-work", action="store_true", help="with --answered: nothing is left to do from this message, by you or anybody, now or later")
+    p.add_argument("--did", action="append", default=[], metavar="\"TITLE :: WHAT WAS DONE :: HOW IT WAS CHECKED\"", help="something small that is done already: a task that is written and finished in one step")
+    p.add_argument("--again", action="append", default=[], metavar="T-ID", help="the same problem is back after that task was done: it is opened again")
+    p.add_argument("--like", metavar="T-ID", help="with --task: an earlier task that is only alike, and the new one is tied to it")
+    p.add_argument("--key", help="with --task: the name another tool has for the same task")
     p.add_argument("--answered", help="what you answered")
     p.add_argument("--nothing", help="why there is nothing to do")
     p.add_argument("--cannot", metavar="WHY", help="another conversation left it and it cannot be settled in this one either: the next one gets it")
@@ -1584,6 +1681,17 @@ def add_commands(sub) -> None:
     p.add_argument("--priority", default="P2", choices=("P0", "P1", "P2", "P3"))
     by(p)
     p.set_defaults(fn=cmd_settle)
+
+    p = sub.add_parser("same", help="Two tasks are one thing: the owner's message moves to the second, and the first goes; or `none`, they are different")
+    p.add_argument("id", help="the task nobody works on")
+    p.add_argument("kept", help="the task that carries the work (T-012 or its key), or none")
+    p.add_argument("--why", required=True)
+    by(p)
+    p.set_defaults(fn=cmd_same)
+
+    p = sub.add_parser("track", help="The owner's measure: is everything they asked for a task, and did each go all the way to being told")
+    p.add_argument("--days", type=int, default=7)
+    p.set_defaults(fn=cmd_track)
 
     p = sub.add_parser("approve", help="The owner tried it and said yes, in a message of theirs")
     p.add_argument("id")

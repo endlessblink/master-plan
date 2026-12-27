@@ -42,9 +42,9 @@ from pathlib import Path
 
 import backup
 
-READS = {"today", "requests", "show", "list"}
+READS = {"today", "requests", "show", "list", "track"}
 HERE_ONLY = {"setup", "door", "doctor", "backup", "check-file", "share", "join", "unshare", "sync", "host", "off"}
-CHECKED = {"edit", "done", "drop", "approve", "undo", "settle"}  # the rest is guarded by the lease itself
+CHECKED = {"edit", "done", "drop", "approve", "undo", "settle", "same"}  # the rest is guarded by the lease itself
 CHANGES = ("status", "edit", "approve", "undo", "take", "handoff", "release", "override", "unheld", "request")
 TEMP_ID = re.compile(r"\b[TR]-9\d{6,}\b")
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,40}")

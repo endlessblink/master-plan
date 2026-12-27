@@ -429,11 +429,13 @@ class World(ts.Shared):
             for x in talks:
                 x.engine = PLAN
                 for i in ids:
-                    r = x.run("settle", i, "--answered", "The owner was answered in this conversation about it")
+                    r = x.run("settle", i, "--answered", "The owner was answered in this conversation about it", "--no-work")
                     if r.returncode:
                         r = x.run("settle", i, "--nothing", "It is one message of a test and there is nothing to do")
                     if "lists 3 things" in r.stderr:  # as it should: three things need three tasks
                         r = x.run("settle", i, *(a for n in (1, 2, 3) for a in ("--task", f"thing {n} of {i} {uuid.uuid4().hex[:6]} :: the owner sees it on the page")))
+                    if "may have a task already" in r.stderr:  # the agent read the ones it was shown: they are of other messages
+                        r = x.run("settle", i, *(a for n in (1, 2, 3) for a in ("--task", f"thing {n} of {i} {uuid.uuid4().hex[:6]} :: the owner sees it on the page")), "--because", "the ones shown are the things of another message")
                     if r.returncode:
                         bad.append(f"settle {i} by {x.place}: {r.stderr[:300]}")
                 left = x.event("Stop")
@@ -456,6 +458,8 @@ class World(ts.Shared):
                 r = self.run_mp("settle", i, "--by", tp.A, "--nothing", "It is one message of a test and there is nothing to do")
                 if "lists 3 things" in r.stderr:
                     r = self.run_mp("settle", i, "--by", tp.A, "--task", f"the three things of {i} {uuid.uuid4().hex[:6]} :: the owner sees all three", "--covers", "the task holds all three of them together")
+                if "may have a task already" in r.stderr:
+                    r = self.run_mp("settle", i, "--by", tp.A, "--task", f"the three things of {i} {uuid.uuid4().hex[:6]} :: the owner sees all three", "--covers", "the task holds all three of them together", "--because", "the ones shown are the things of another message")
                 self.assertEqual(r.returncode, 0, r.stderr)
 
     # ---------- at random ----------

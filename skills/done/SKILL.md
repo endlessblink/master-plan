@@ -19,7 +19,7 @@ session start message gives the whole command that works here). Below, `master-p
 
 1. Run the project's checks. A failing check means it is not done: fix it, or `touch` the task with a note.
 2. Close it with what you checked and what came out, in real sentences:
-   `master-plan done T-012 --checked "what you ran or looked at" --result "what came out" --commit <sha> --not-visible "why the owner cannot see it"`
+   `master-plan done T-012 --checked "what you ran or looked at" --result "what came out" --evidence "a link, a file, or the lines the check printed" --commit <sha> --not-visible "why the owner cannot see it"`
    - No code changed: `--no-code "why"` instead of `--commit`.
    - The owner can see the change: `--try "what to try"` instead of `--not-visible`. It then waits; tell the owner what to try.
 3. The owner wrote that it works: `master-plan approve T-012 --request R-020 --words "..."` (the number of that message, and the owner's whole sentence that says so). If it does not work:
