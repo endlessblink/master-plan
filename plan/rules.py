@@ -239,10 +239,19 @@ def is_ack(text: str) -> bool:
     return 0 < len(w) <= 4 and all(x in ACKS and x not in DECIDES for x in w)
 
 
+UNQUOTED = str.maketrans("", "", '<>"')
+
+
+def files_named(text: str) -> str:
+    """The tool that reads the chat names a message's files in a block of its own, under a number that is new on every read. Here it becomes the mark a hook gets."""
+    return re.sub(r'\s*<untrusted-uploads nonce="(\w+)"[^>]*>(.*?)</untrusted-uploads nonce="\1">',
+                  lambda m: "".join(f'\n<attachment name="{n.translate(UNQUOTED)}"/>' for n in re.findall(r"(?m)^\s+(\S.*) \(file_\w+\)\s*$", m.group(2))), text or "", flags=re.S)
+
+
 def plain(text: str) -> str:
     """The words alone: the same message names its files, and the message it answers, differently in each conversation or not at all."""
     from hook import NO_WORDS
-    return " ".join(re.sub(r"</?(?:attachment|reply-to)\b[^>]*>|@\"[^\"\n]+\"", " ", (text or "").replace(NO_WORDS, " ")).split())
+    return " ".join(re.sub(r"</?(?:attachment|reply-to)\b[^>]*>|@\"[^\"\n]+\"", " ", files_named(text).replace(NO_WORDS, " ")).split())
 
 
 def expect(conn, message: str, session: str) -> dict | None:
@@ -960,9 +969,9 @@ def not_theirs(conn, rid: str) -> bool:
 
 def to_look_up(conn) -> list:
     """(R-id, number in the chat, is it an answer on a card) of every recorded message of the chat that nobody has seen there yet.
-    In the order they were stored, not by the time they carry: whoever stores a false one can also give it an old time."""
+    One that was stored without its words says nothing in the owner's name, and often another agent wrote it, so it is left out. In the order they were stored, not by the time they carry: whoever stores a false one can also give it an old time."""
     return [(r[0], r[1].split("#")[0], bool(re.match(r'\s*(?:Pressed the button|Chose) "', r[2]))) for r in conn.execute(
-        "select f.request_id, f.key, r.text from from_chat f join requests r on r.id = f.request_id where r.at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes') "
+        "select f.request_id, f.key, r.text from from_chat f join requests r on r.id = f.request_id where r.at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes') and r.source != 'unseen' "
         "and not exists (select 1 from plan_events e where e.task_id = r.id and e.action in ('not-theirs', 'theirs')) "
         "and not exists (select 1 from gate_blocks g where g.session = 'chat' and g.what = 'there:' || r.id) order by r.rowid")]
 

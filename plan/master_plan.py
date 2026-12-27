@@ -869,6 +869,7 @@ def cmd_compare(args, root: Path) -> int:
                 if (mine and not str(mid).startswith((*mine, "codex-", "local-"))) or (at and at[:19] < since[:19]):
                     continue
                 seen += 1
+                text = rules.files_named(str(text))
                 had = conn.execute("select * from requests where text_hash = ?", (hashlib.sha256(str(mid).encode()).hexdigest(),)).fetchone()
                 if had and had["source"] != "unseen":
                     # The chat shows how a message stands now, so a change that no hook told of is seen here. A long one may have been cut by the tool that read it.
@@ -901,7 +902,7 @@ def cmd_compare(args, root: Path) -> int:
                 last, ids = rules.meta(conn, "compared_at") or since, {short(str(r[0])) for r in rows} | set(filter(None, (args.also_read or "").split(",")))
                 unread = [(x[0], x[1].split("#")[0] + (" (an answer on a card)" if CARD_ANSWER.match(x[2]) else "")) for x in conn.execute(
                     "select f.request_id, f.key, r.text from from_chat f join requests r on r.id = f.request_id where r.at >= max(?, min(?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 days'))) "
-                    "and r.at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes') and not exists (select 1 from plan_events e where e.task_id = r.id and e.action in ('not-theirs', 'theirs'))",
+                    "and r.at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes') and r.source != 'unseen' and not exists (select 1 from plan_events e where e.task_id = r.id and e.action in ('not-theirs', 'theirs'))",
                     (since, last)) if short(x[1].split("#")[0]) not in ids and not conn.execute("select 1 from gate_blocks where session = 'chat' and what = ?", (f"there:{x[0]}",)).fetchone()]
                 if args.looked_up:
                     unread = [w[:2] for w in waiting if short(w[1]) not in ids]
@@ -925,12 +926,13 @@ def cmd_compare(args, root: Path) -> int:
                     rules.set_meta(conn, "compared_at", rules.now_iso())
         plan_db.render_markdown(conn, root)
         if args.looked_up:
+            there = conn.execute("select count(*) from gate_blocks where session = 'chat' and what like 'there:%'").fetchone()[0]
             left = [w for w in waiting if w[0] in [u[0] for u in unread]]
             groups = [waiting[i:i + LOOK_UP] for i in range(0, len(waiting), LOOK_UP)]
             tried = [w for g in groups if any(short(w[1]) in ids for w in g) for w in g if w in left and not w[2]]
             return say({"ok": True, "owner_messages_read": seen, "were_recorded": seen - len(missing), "were_missing": missing, **({"not_the_owners": theirs} if theirs else {}),
                         "next": " ".join(filter(None, (
-                            f"{len(waiting) - len(left) - len(theirs)} of {len(waiting)} stand in the chat as the owner's.",
+                            f"{len(waiting) - len(left) - len(theirs)} of {len(waiting)} stand in the chat as the owner's, {there} altogether so far.",
                             f"Did not come back although others of the same call did: {', '.join(f'{w[0]} = {w[1]}' for w in tried)}. Look each up once more by itself; one that still does not come back was not written by the owner there: "
                             "run this again with the same files and --not-there R-… for it." if tried else "",
                             "Tell the owner now, one line each: a message is stored in their name and is not in the chat. If they wrote it: `undo R-…`. If not, somebody has the key." if theirs else "",
