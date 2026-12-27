@@ -653,7 +653,7 @@ def similar(conn, title: str, said: str, at: str, leave_out=(), untied: bool = F
                         "where t.status != 'dropped' and t.archived_at is null and (t.status != 'done' or t.closed_at > strftime('%Y-%m-%dT%H:%M:%SZ', ?, '-30 days')) "
                         "order by t.created_at desc limit 300", (at[:19],)).fetchall()
     rows = [r for r in rows if r["id"] not in leave_out]
-    about = {r["id"]: subject(f"{r['title']} {r['done_when']} {re.sub(r'^key:\S+', '', (r['why'] or ''))}") for r in rows}
+    about = {r["id"]: subject(" ".join((r["title"], r["done_when"], re.sub(r"^key:\S+", "", r["why"] or "")))) for r in rows}
     asked = subject(f"{title} {said}")
     there: dict = {}  # word: the tasks that say it
     for i, ws in about.items():
