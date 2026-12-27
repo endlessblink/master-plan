@@ -758,6 +758,39 @@ FILE_TASK = re.compile(r"^#{2,4}[ \t]+(?:~~)?([A-Z][A-Z0-9]*-\d+)(?:~~)?[ \t]*:[
 FILE_SECTION = re.compile(FILE_TASK.pattern + r"\n?(?:(?!#{1,4} ).*\n?)*", re.M)
 
 
+def written_at(p: Path) -> str:
+    """When we wrote this plan file, by its own line; empty when it is not one of ours."""
+    try:
+        m = re.search(r"^> Last rendered: (\S+)", backup.read_text(p)[:2000], re.M)
+    except OSError:
+        return ""
+    return m.group(1) if m else ""
+
+
+def put_file_back(conn: sqlite3.Connection, root: Path) -> bool:
+    """Git took MASTER_PLAN.md away, or put an old one in its place (a folder that switched to a branch that still has the file, or
+    took the commit that stops following it): what we wrote last takes its place, the owner's notes included. Only a file whose
+    very text git has, and that is older than ours, is replaced: what somebody wrote in it is in no commit."""
+    plan, last = root / "MASTER_PLAN.md", root / ".watchpost" / "last-render.md"
+    if not rules.rules_on(conn) or not is_db_first(conn) or not written_at(last):
+        return False
+    at, before = written_at(plan), written_at(last.with_name("last-render.before.md"))
+    if at and (not before or at >= before):  # as old as the one before: the writing was cut off, and what was edited in it still counts
+        return False
+    if plan.exists():
+        blob = master_plan.git(root, "hash-object", "--", "MASTER_PLAN.md")
+        if not blob or master_plan.git(root, "cat-file", "-t", blob) != "blob":
+            return False
+    tmp = plan.with_name(f"{plan.name}.{os.getpid()}.tmp")
+    try:
+        shutil.copyfile(last, tmp)
+        backup.put(tmp, plan)
+    except OSError:  # it is written again with the next change
+        tmp.unlink(missing_ok=True)
+        return False
+    return True
+
+
 def file_tasks(conn: sqlite3.Connection, root: Path) -> list[str]:
     """Tasks that another program added to the written MASTER_PLAN.md and not to the list. Only in a file that we (or plan-db) wrote:
     an old plan file that came back from git is no news. Returns the ids they have in the list."""
@@ -793,6 +826,7 @@ def file_tasks(conn: sqlite3.Connection, root: Path) -> list[str]:
 def render(conn: sqlite3.Connection, root: Path) -> Path:
     plan_path = root / "MASTER_PLAN.md"
     ruled = rules.rules_on(conn)
+    put_file_back(conn, root)
     if ruled and rules.on(conn, "file_tasks"):
         file_tasks(conn, root)
     last_path = root / ".watchpost" / "last-render.md"

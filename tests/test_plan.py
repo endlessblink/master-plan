@@ -572,6 +572,31 @@ The hinge squeaks.
         self.ready_task("A third one")
         self.assertEqual(self.db("select count(*) from requests"), [(1,)], "one edit, one entry")
 
+    def test_git_that_takes_the_file_away_or_brings_an_old_one_changes_nothing(self):
+        f = self.root / "MASTER_PLAN.md"
+        f.write_text("# Plan\n\n### TASK-1: From long ago\n\n**Status**: Todo\n", encoding="utf-8")
+        self.git("add", "MASTER_PLAN.md"), self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "the plan of long ago")
+        self.mp("start", "--adopt", "--untrack")
+        t = self.ready_task()
+        f.write_text(re.sub(r"<!-- NOTES -->.*?<!-- /NOTES -->", "<!-- NOTES -->\nmy own words\n<!-- /NOTES -->", self.plan(), flags=re.S), encoding="utf-8")
+        self.ready_task("Another one")
+        was, tasks = self.plan(), self.db("select id, status, title from tasks order by id")
+        self.assertIn("my own words", was)
+        old = subprocess.run(["git", "-C", str(self.root), "show", "HEAD:MASTER_PLAN.md"], capture_output=True, check=True).stdout
+        for lost in (lambda: f.write_bytes(old), f.unlink):
+            lost()
+            self.hook("SessionStart", source="startup")
+            self.assertEqual(self.plan(), was, "it is back when a conversation opens")
+            lost()
+            self.mp("edit", t, "--priority", "P1", "--by", A, "--why", "it matters")
+            self.assertIn("my own words", self.plan(), "and a change to a task keeps the notes")
+            was = self.plan()
+        self.assertEqual(self.db("select id, status, title from tasks order by id"), tasks)
+        self.assertEqual(self.db("select count(*) from requests"), [(0,)], "nobody wrote anything")
+        f.write_text("# all of it written again by hand\n", encoding="utf-8")
+        self.hook("SessionStart", source="startup")
+        self.assertIn("written again by hand", self.plan(), "what is in no commit is somebody's own")
+
     def test_free_notes_stay_and_are_not_an_edit(self):
         self.mp("start")
         f = self.root / "MASTER_PLAN.md"
