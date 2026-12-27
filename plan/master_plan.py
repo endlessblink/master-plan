@@ -284,12 +284,19 @@ def cmd_start(args, root: Path) -> int:
                 other = [r[0] for r in c.execute("select distinct status from tasks") if r[0] not in plan_db.VALID_STATUSES]
             except sqlite3.OperationalError:
                 n, other = 0, []
+            try:
+                own = c.execute("select value from plan_meta where key = 'mode'").fetchone() == ("db_first",)
+            except sqlite3.OperationalError:
+                own = False
         if n and not args.adopt:
             raise Refused(f"refused: this project already has a task database with {n} tasks (Watchpost or plan-db). Moving it is a step "
                           "of its own, with a backup and the owner's yes; then add --adopt.")
-        if other:
+        args.board = bool(n) and not own and set(other) <= set(BOARD_STATUS) and (bool(other) or (root / "MASTER_PLAN.md").exists())  # the plan file is the source here, and the database is the board's copy of it
+        if other and not args.board:
             raise Refused(f"refused: tasks here have the status {', '.join(sorted(other))}, which this version does not list as open work, so they "
                           "would drop out of sight. Nothing was changed.")
+    if getattr(args, "board", False) and (args.from_file or not (root / "MASTER_PLAN.md").exists()):
+        raise Refused("refused: the board keeps a copy here of MASTER_PLAN.md in this folder, which has to be there and is what is read. Nothing was changed.")
     src = Path(args.from_file) if args.from_file else next((root / x for x in ("MASTER_PLAN.md", "docs/MASTER_PLAN.md") if (root / x).exists()), None)
     if src and not src.is_absolute():
         src = root / src
@@ -357,7 +364,7 @@ def start_in(args, root: Path, src: Path | None, out: dict) -> None:
                 rules.set_meta(conn, "how_to_work", args.how_to_work)
         try:
             if src and not already:
-                out["import"] = import_plan(conn, src, args.by or "master-plan")
+                out["import"] = import_plan(conn, src, args.by or "master-plan", board=getattr(args, "board", False))
         except Exception:
             with conn:
                 rules.set_meta(conn, "mode", "plan_file")
@@ -368,14 +375,31 @@ def start_in(args, root: Path, src: Path | None, out: dict) -> None:
         out["tasks"] = conn.execute("select count(*) from tasks").fetchone()[0]
 
 
-def import_plan(conn: sqlite3.Connection, src: Path, by: str, dry: bool = False) -> dict:
-    """All or nothing: what was read is compared with what was stored, task by task, before it is saved."""
+BOARD_STATUS = {"planned": "open", "paused": "blocked", "review": "in_progress", "open": "open", "in_progress": "in_progress", "blocked": "blocked", "done": "done", "dropped": "dropped"}
+
+
+def import_plan(conn: sqlite3.Connection, src: Path, by: str, dry: bool = False, board: bool = False) -> dict:
+    """All or nothing: what was read is compared with what was stored, task by task, before it is saved.
+    With `board` the database is a board's copy of this same file: its dates, claims and history stay, and everything the file says comes from the file."""
     text = src.read_text(encoding="utf-8", errors="replace")
     p = importer.parse(text)
     lost = importer.ids_in(text) - {t["id"] for t in p.tasks}
     if lost:
         raise Refused(f"refused: these ids are in {src.name} but were not understood: {', '.join(sorted(lost)[:20])}. Nothing was imported.")
     report = {"imported": 0, "already_there": 0, "conflicts": p.conflicts, "lines_that_are_not_tasks": len(p.leftovers), "by_status": {}}
+    if board:  # what the board never had as a task is text of the file, such as the steps inside a task: no new tasks come of it
+        for t in [t for t in p.tasks if not t["id"]]:
+            at = t["parent"]
+            while at and not at["id"]:
+                at = at["parent"]
+            line = f"- [{'x' if t['status'] in plan_db.DONE_STATES else ' '}] {t['title']}"
+            if at:
+                at["details"] += [line, *t["details"]]
+            else:
+                p.leftovers.append((t["line"], " ".join([line, *t["details"]])))
+        p.tasks[:] = [t for t in p.tasks if t["id"]]
+        p.leftovers.sort()
+        report["lines_that_are_not_tasks"] = len(p.leftovers)
     if p.leftovers:
         report["not_understood"] = [f"line {n}: {plan_db.one_line(x, 160)}" for n, x in p.leftovers[:20]]
         report["ask"] = "show the owner the lines in not_understood that may be work, and ask once which of them to add"
@@ -401,6 +425,25 @@ def import_plan(conn: sqlite3.Connection, src: Path, by: str, dry: bool = False)
     with conn:
         for t in p.tasks:
             parent = t["parent"]["id"] if t["parent"] else None
+            if board and t["id"] in have:
+                was = conn.execute("select status from tasks where id = ?", (t["id"],)).fetchone()[0]
+                if was in BOARD_STATUS and was != "review":
+                    if t["status"] != BOARD_STATUS[was] and t["status"] != "dropped":
+                        report["conflicts"].append(f"{t['id']}: the board says {was}, the file reads as {t['status']}; kept {BOARD_STATUS[was]}")
+                        t["status"] = BOARD_STATUS[was]
+                else:
+                    t["status"] = "in_progress"
+                    t["details"].append("It was in review when the list moved here.")
+                conn.execute("update tasks set title = ?, status = ?, priority = ?, lane = ?, closed_at = case when ? then coalesce(closed_at, updated_at) end where id = ?",
+                             (t["title"], t["status"], PRIORITY.get(t["priority"] or "", "normal"), t["lane"] or "general", t["status"] in plan_db.DONE_STATES, t["id"]))
+                conn.execute("delete from deps where task_id = ?", (t["id"],))
+                rules.set_details(conn, t["id"], parent=parent, details="\n".join(t["details"]).strip(), done_when=t["done_when"], priority_raw=t["priority"] or "")
+                for d in t["deps"]:
+                    conn.execute("insert or ignore into deps (task_id, depends_on) values (?, ?)", (t["id"], d))
+                rules.event(conn, t["id"], "import", was, t["status"], by, f"from {src.name}, line {t['line']}, which was the source until now")
+                new.append(t)
+                report["by_status"][t["status"]] = report["by_status"].get(t["status"], 0) + 1
+                continue
             if t["id"] in have or (not t["id"] and (t["title"].strip().casefold(), parent or "") in titles):
                 report["already_there"] += 1
                 if not t["id"]:
@@ -427,6 +470,13 @@ def import_plan(conn: sqlite3.Connection, src: Path, by: str, dry: bool = False)
             if not r or (r[0], r[1]) != (t["title"], t["status"]) or d["details"] != "\n".join(t["details"]).strip() \
                     or (d["parent"] or None) != (t["parent"]["id"] if t["parent"] else None):
                 raise Refused(f"refused: {t['id']} was not stored as it was read; nothing was imported")
+        for t in new:  # the name another tool has for it: that tool finds the same task from now on, and does not write a second one
+            if (m := re.search(r"(?m)^\W*Key\W*:\W*([\w.-]+)", "\n".join(t["details"]))) and rules.KEY.fullmatch(m[1]) and not rules.by_key(conn, m[1]):
+                rules.event(conn, t["id"], "add", None, None, by, f"key:{m[1]} the name it had in {src.name}")
+        if board and (rest := sorted(have - {t["id"] for t in p.tasks})):
+            for tid, was in [(r[0], r[1]) for r in conn.execute("select id, status from tasks").fetchall() if r[0] in rest]:
+                conn.execute("update tasks set status = ? where id = ?", (BOARD_STATUS.get(was, "open"), tid))
+            report["only_on_the_board"] = rest
         # A dependency on an id nobody has would hold its task back for ever: keep it as a note.
         for a, b in conn.execute("select task_id, depends_on from deps where depends_on not in (select id from tasks)").fetchall():
             conn.execute("delete from deps where task_id = ? and depends_on = ?", (a, b))

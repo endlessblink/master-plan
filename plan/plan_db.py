@@ -1374,6 +1374,11 @@ def change_status(conn, tasks: Tasks, tid: str, new: str, by: str, token: str | 
         return 0, {"ok": True, "id": tid, "old": t["status"], "status": "waiting_for_owner", "tell_the_owner_to_try": asked}, new
     if ruled and new == "done":
         rules.say_status(conn, "finished", [tid], by, unasked)
+        if rules.on(conn, "offer") and not identity_problem(by):
+            with conn:
+                more = rules.offer(conn, by, tid)
+            if more:
+                return 0, {"ok": True, "id": tid, "old": t["status"], "status": new, "next_for_you": more}, new
     return 0, {"ok": True, "id": tid, "old": t["status"], "status": new}, new
 
 

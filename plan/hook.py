@@ -462,6 +462,8 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opene
                 source = "automated"
             from_owner = from_owner or source == "typed"
             r = rules.record_request(conn, text, me, source, key, quoted=quoted)
+            if source == "typed":
+                rules.keep_pictures(root, text)
             if r and r.get("also"):
                 also.append(r)
             elif r and r["state"] == "new":
@@ -645,6 +647,13 @@ def on_stop(conn, me: str, t: str, answer: str = "") -> None:
         with conn:
             for x in links:
                 rules.pass_link_on(conn, x[0], x[1], me)
+            free = rules.offer_after(conn, me) if gate and not mine_now else None
+        if free:  # it finished a task with another tool, and nothing else is left here
+            first = (f"מאסטר פלן: הסוכן סיים, ומקבל הצעה למשימה שביקשת ואף אחד לא לקח: {free['title'][:120]}. אין לך מה לעשות. ההמשך מיועד לסוכן." if hebrew else
+                     f"Master Plan: this agent is done, so it is offered a task you asked for that nobody took: {free['title'][:120]}. Nothing for you to do; the rest is for the agent.")
+            how = rules.meta(conn, "how_to_work") or f"Claim it with {t} claim {free['id']} --by {me}."
+            print(json.dumps({"decision": "block", "reason": f"{first}\n{free['id']}: {plan_db.one_line(free['title'], 300)}\n{free['say']} {how} If you leave it, just finish, without repeating your answer.", **show}, ensure_ascii=False))
+            return
         if show:
             print(json.dumps(show, ensure_ascii=False))
         return

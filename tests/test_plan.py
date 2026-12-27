@@ -471,6 +471,47 @@ Why it matters.
         self.no("start", "--adopt", says="drop out of sight")
         self.assertEqual(state(), before)
 
+    BOARD_FILE = """# Plan
+
+- [ ] a loose line that is no task of the board
+
+### TASK-1: Fix the door (PR 4)
+
+**Priority**: High
+**Status**: In Progress
+
+**Key**: fix-the-door
+
+The hinge squeaks.
+- [ ] oil it
+
+### ~~TASK-2~~: Paint the wall
+
+**Status**: Done
+
+### BUG-3: Cold radiator
+
+**Status**: Backlog
+"""
+
+    def test_a_list_whose_board_reads_the_plan_file_is_taken_over_whole(self):
+        self.run_mp("init")
+        (self.root / "MASTER_PLAN.md").write_text(self.BOARD_FILE, encoding="utf-8")
+        for t, title, status in (("TASK-1", "Fix the door", "review"), ("TASK-2", "Paint the wall", "done"), ("BUG-3", "Cold radiator", "planned"), ("BUG-4", "Only on the board", "paused")):
+            self.sql("insert into tasks (id, title, status, created_at, updated_at) values (?, ?, ?, '2026-01-02T03:04:05Z', '2026-01-03T03:04:05Z')", t, title, status)
+        self.sql("insert into leases (task_id, holder, token, generation) values ('TASK-1', 'claude:other-one', '1.x', 1)")
+        self.sql("update plan_meta set value = 'plan_file' where key = 'mode'")
+        self.no("start", says="step of its own")
+        out = self.mp("start", "--adopt")
+        self.assertEqual(self.db("select id, status, created_at from tasks order by id"), [(i, s, "2026-01-02T03:04:05Z") for i, s in (("BUG-3", "open"), ("BUG-4", "blocked"), ("TASK-1", "in_progress"), ("TASK-2", "done"))])
+        self.assertEqual(self.db("select holder, token from leases where task_id = 'TASK-1'"), [("claude:other-one", "1.x")])
+        self.assertEqual(self.db("select task_id from plan_events where action = 'add' and reason like 'key:fix-the-door %'"), [("TASK-1",)], "the other tool finds it by its key")
+        d = self.mp("show", "TASK-1")
+        self.assertIn("The hinge squeaks.", json.dumps(d))
+        self.assertIn("oil it", json.dumps(d), "a step inside a task stays its text and is no new task")
+        self.assertEqual(out["import"]["only_on_the_board"], ["BUG-4"])
+        self.assertIn("a loose line", json.dumps(out["import"]["not_understood"]))
+
     def test_start_with_only_some_rules(self):
         self.mp("start", "--only", "capture", "stop_gate", "session_start", "backup", "--how-to-work", "Claim with other-tool.")
         t = self.ready_task()
