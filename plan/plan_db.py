@@ -1358,6 +1358,8 @@ def change_status(conn, tasks: Tasks, tid: str, new: str, by: str, token: str | 
                 return refused(tp)
         elif is_closer(by) and new in DONE_STATES:
             pass  # logged below as an override
+        elif ruled and new == "dropped" and (proof or {}).get("request") and conn.execute("select 1 from request_tasks where task_id = ?", (tid,)).fetchone():
+            pass  # the owner cancels it, whoever works on it: their words are checked below, and the one who holds it is told
         elif new not in DONE_STATES and (l["state"] == "expired" or is_closer(by)):
             pass
         else:
@@ -1366,6 +1368,11 @@ def change_status(conn, tasks: Tasks, tid: str, new: str, by: str, token: str | 
     proof = dict(proof or {})
     asked = None
     shown = ruled and (rules.on(conn, "proof") or rules.on(conn, "own_proof"))
+    if ruled and new == "done" and ident and rules.on(conn, "worker_hears"):
+        with conn:
+            news = rules.changed_for(conn, by)
+        if news := [x for x in news if x.startswith(f"- {tid} ")]:
+            return 2, "refused: this changed while you worked on it. Read it, do what is missing, and close it again:\n" + "\n".join(news), None
     if ruled:
         try:
             if new == "done" and shown:

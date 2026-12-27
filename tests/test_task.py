@@ -238,6 +238,35 @@ class Task(Case):
         self.assertIn("T-001: Paint the fence blue", out["reason"])
         self.assertEqual(self.hook("Stop"), {}, "asked once")
 
+    def working(self):
+        self.mp("settle", self.ask("paint the fence blue"), "--by", A, "--task", "Paint the fence blue :: the street side is blue")
+        self.mp("claim", "T-001", "--by", A)
+        (self.tmp / "home" / "seen").mkdir(parents=True, exist_ok=True)
+
+    def after_a_step(self, me=A):
+        for f in (self.tmp / "home" / "seen").glob("*.touch"):
+            f.unlink()
+        return self.hook("PostToolUse", me=me).get("hookSpecificOutput", {}).get("additionalContext", "")
+
+    def test_the_worker_hears_that_the_task_was_changed(self):
+        self.working()
+        self.assertEqual(self.after_a_step(), "")
+        self.mp("edit", "T-001", "--title", "Paint the fence green", "--why", "the owner chose green", "--by", B)
+        self.assertIn("Paint the fence green", self.after_a_step())
+        self.assertEqual(self.after_a_step(), "", "said once")
+        r = self.ask("the fence: the garden side too", me=B)
+        self.mp("settle", r, "--by", B, "--link", "T-001", "--because", "the same fence, one more side")
+        self.no("done", "T-001", *self.PROOF, *self.HIDDEN, "--by", A, says="the garden side too")
+        self.mp("done", "T-001", *self.PROOF, *self.HIDDEN, "--by", A)
+
+    def test_the_owner_cancels_a_task_somebody_works_on(self):
+        self.working()
+        self.no("drop", "T-001", "--by", B, "--why", "I think it is not needed", says="held")
+        r = self.ask("cancel the task paint the fence blue", me=B)
+        self.mp("drop", "T-001", "--by", B, "--request", r, "--words", "cancel the task paint the fence blue", "--why", "the owner cancelled it")
+        self.assertIn("cancelled", self.hook("Stop")["reason"])
+        self.assertEqual(self.hook("Stop"), {})
+
     def test_nothing_is_offered_that_waits_or_when_it_is_off(self):
         self.mp("settle", self.ask("paint the fence blue"), "--by", A, "--task", "Paint the fence blue :: the street side is blue")
         self.write("update tasks set created_at = strftime('%Y-%m-%dT%H:%M:%SZ', created_at, '-20 minutes')")
