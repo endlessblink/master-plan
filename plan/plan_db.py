@@ -753,13 +753,53 @@ def render_markdown(conn: sqlite3.Connection, root: Path) -> Path:
         return root / "MASTER_PLAN.md"
 
 
+FILE_TASK = re.compile(r"^#{2,4}[ \t]+(?:~~)?([A-Z][A-Z0-9]*-\d+)(?:~~)?[ \t]*:[ \t]*(\S.*)$", re.M)  # we write no colon after an id: such a line is never ours
+
+FILE_SECTION = re.compile(FILE_TASK.pattern + r"\n?(?:(?!#{1,4} ).*\n?)*", re.M)
+
+
+def file_tasks(conn: sqlite3.Connection, root: Path) -> list[str]:
+    """Tasks that another program added to the written MASTER_PLAN.md and not to the list. Only in a file that we (or plan-db) wrote:
+    an old plan file that came back from git is no news. Returns the ids they have in the list."""
+    try:
+        text = backup.read_text(root / "MASTER_PLAN.md")
+    except OSError:
+        return []
+    if "\n> Last rendered: " not in text[:2000] or not is_db_first(conn):
+        return []
+    text = re.sub(rf"{re.escape(NOTES_START)}.*?{re.escape(NOTES_END)}", "", text, flags=re.S)
+    norm = lambda s: " ".join(s.replace("~~", "").split()).casefold()
+    taken, ts = [], now_iso()
+    for m in FILE_TASK.finditer(text):
+        end = re.compile(r"^#{1,4} ", re.M).search(text, m.end())
+        for t in master_plan.importer.parse(text[m.start():end.start() if end else len(text)]).tasks[:1]:
+            said = f"it was only in MASTER_PLAN.md, as {m[1]}: {one_line(m[2], 200)}"
+            if conn.execute("select 1 from plan_events where action = 'add' and agent = 'file' and reason = ?", (said,)).fetchone():
+                continue
+            row = conn.execute("select title from tasks where id = ?", (m[1],)).fetchone()
+            if row and norm(row[0]) in (norm(t["title"]), norm(m[2])):
+                continue
+            tid = next_id(conn) if row else m[1]  # the other program counted the numbers in the file only
+            with conn:
+                status = "open" if t["status"] == "in_progress" else t["status"]  # nobody holds it here
+                conn.execute("insert into tasks (id, title, status, priority, lane, created_at, updated_at, closed_at) values (?, ?, ?, ?, ?, ?, ?, ?)",
+                             (tid, t["title"], status, master_plan.PRIORITY.get(t["priority"] or "", "normal"), t["lane"] or "general", ts, ts, ts if status in DONE_STATES else None))
+                rules.set_details(conn, tid, details="\n".join(t["details"]).strip(), done_when=t["done_when"], priority_raw=t["priority"] or "")
+                log_event(conn, tid, "add", None, status, "file", said, ts)
+            taken.append(tid)
+    return taken
+
+
 def render(conn: sqlite3.Connection, root: Path) -> Path:
     plan_path = root / "MASTER_PLAN.md"
     ruled = rules.rules_on(conn)
+    if ruled and rules.on(conn, "file_tasks"):
+        file_tasks(conn, root)
     last_path = root / ".watchpost" / "last-render.md"
     if ruled and rules.on(conn, "hand_edits"):
         with conn:
-            rules.take_hand_edits(conn, plan_path, last_path, comparable)
+            taken = rules.on(conn, "file_tasks")  # what is a task of the list by now is no open question as well
+            rules.take_hand_edits(conn, plan_path, last_path, (lambda x: comparable(FILE_SECTION.sub("", x))) if taken else comparable)
     notes = extract_notes(plan_path)
     rows = [
         dict(r)

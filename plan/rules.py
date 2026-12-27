@@ -32,6 +32,7 @@ RULES = {
     "status_line": "an agent says in one short line which task it took, or finished and what was done",
     "offer": "an agent that finished a task is offered one the owner asked for and nobody took",
     "worker_hears": "an agent hears when the task it works on was changed, cancelled, closed or taken by somebody else",
+    "file_tasks": "a task that another program wrote only in MASTER_PLAN.md is taken into the list, not wiped with the next change",
     "hand_edits": "a line written by hand in MASTER_PLAN.md is kept and shown, never overwritten silently",
     "backup": "a copy after every write and a checked copy every day, outside the project",
 }
@@ -767,7 +768,7 @@ def changed_for(conn, by: str) -> list[str]:
                          "claim": f"{e['agent']} took it, so stop working on it. Leave them a note with what you have", "take": f"{e['agent']} took it, so stop working on it. Leave them a note with what you have"}.get(e["action"])
                         or {"dropped": f"it was cancelled ({why}). Stop working on it, and tell the owner in one line if something of it stands half done", "done": f"it was closed by {e['agent']} ({why}). Stop working on it",
                             "blocked": f"it waits now ({why})", "open": f"it was given back to the list by {e['agent']} ({why})"}[e["new_status"]])
-        for r in conn.execute("select r.id, r.text from request_tasks q join requests r on r.id = q.request_id where q.task_id = ? and r.at > ? and r.session != ? and r.source in ('typed', 'reported')", (tid, at, by)).fetchall():
+        for r in conn.execute("select r.id, r.text from request_tasks q join requests r on r.id = q.request_id where q.task_id = ? and r.at >= ? and r.session != ? and r.source in ('typed', 'reported')", (tid, at, by)).fetchall():
             if mark(conn, by, f"news:{r['id']}:{tid}") == 1:
                 news.append(f"the owner wrote about it in another conversation ({r['id']}): \"{' '.join(plain(r['text']).split())[:400]}\"")
         if news:

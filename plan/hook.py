@@ -873,6 +873,8 @@ def on_event(p: dict, event: str, me: str, root: Path, t: str, first: bool) -> N
                 plan_db.render_markdown(conn, root)
         if drain(conn, root):
             plan_db.render_markdown(conn, root)
+        if event != "PostToolUse" and not os.environ.get("MASTER_PLAN_ROOT") and rules.on(conn, "file_tasks") and plan_db.file_tasks(conn, root):
+            plan_db.render_markdown(conn, root)
         if me and rules.on(conn, "held_note"):
             renew(conn, me)
         if me and rules.rules_on(conn):

@@ -521,6 +521,31 @@ The hinge squeaks.
         self.mp("done", t, *self.PROOF, *self.HIDDEN, "--by", A)
         self.assertEqual(len(self.db("select 1 from receipts")), 1)
 
+    def test_a_task_that_is_only_in_the_file_is_taken_into_the_list(self):
+        self.mp("start")
+        first = self.mp("add", "Paint the fence", "--by", A)["id"]
+        f = self.root / "MASTER_PLAN.md"
+        more = lambda s: f.write_text(f.read_text(encoding="utf-8") + s, encoding="utf-8")
+        more("\n### TASK-7: Oil the gate\n\n**Priority**: P1\n**Status**: Todo\n**Lane**: AI Work Factory\n\nIt squeaks.\n")
+        more(f"\n### {first}: Another thing under a used number\n\n**Status**: In Progress\n")
+        f.write_text(f.read_text(encoding="utf-8").replace("<!-- NOTES -->", "<!-- NOTES -->\n### TASK-8: only a note"), encoding="utf-8")
+        self.mp("add", "One more", "--by", A)
+        self.assertEqual([r for r in self.db("select text from requests") if "squeaks" in r[0]], [], "not a question to the owner as well")
+        rows = self.db("select id, title, status, priority from tasks order by created_at, rowid")
+        self.assertIn(("TASK-7", "Oil the gate", "open", "high"), rows)
+        self.assertIn(("Another thing under a used number", "open"), [(r[1], r[2]) for r in rows])
+        self.assertIn((first, "Paint the fence"), [r[:2] for r in rows])
+        self.assertEqual(len({r[0] for r in rows}), 4, rows)
+        self.assertIn("It squeaks.", json.dumps(self.mp("show", "TASK-7")))
+        self.mp("render")
+        self.assertEqual(self.db("select count(*) from tasks")[0][0], 4, "taken once")
+        more("\n### TASK-9: Found by the next message\n\n**Status**: Todo\n")
+        self.hook("UserPromptSubmit", prompt="hello there, how is it going")
+        self.assertEqual(self.db("select title from tasks where id = 'TASK-9'"), [("Found by the next message",)])
+        f.write_text("# An old plan that came back from git\n\n### TASK-3: Long gone\n\n**Status**: Todo\n", encoding="utf-8")
+        self.mp("render")
+        self.assertEqual(self.db("select 1 from tasks where id = 'TASK-3'"), [])
+
     def test_start_with_only_some_rules(self):
         self.mp("start", "--only", "capture", "stop_gate", "session_start", "backup", "--how-to-work", "Claim with other-tool.")
         t = self.ready_task()
