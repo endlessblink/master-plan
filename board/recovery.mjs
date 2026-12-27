@@ -21,7 +21,7 @@ export function captureRecovery(board, claim, { maxFileBytes = 1024 * 1024, maxT
   const git = (...args) => {
     const left = maxMs - (Date.now() - started);
     if (left <= 0) throw Error('time limit');
-    const r = spawnSync('git', ['--literal-pathspecs', '-C', root, ...args], { timeout: Math.min(500, left), maxBuffer: maxFileBytes + 65536 });
+    const r = spawnSync('git', ['--literal-pathspecs', '-C', root, ...args], { timeout: Math.min(maxMs / 2, left), maxBuffer: maxFileBytes + 65536 });
     if (r.status === 1 && !r.error && args.join(' ') === 'rev-parse --verify --quiet HEAD') return Buffer.alloc(0);
     if (r.status !== 0) throw Error(r.error ? 'read limit' : 'git read failed');
     return r.stdout;
