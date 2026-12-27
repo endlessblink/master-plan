@@ -543,7 +543,7 @@ def cmd_approve(args, root: Path) -> int:
         said = rules.exact_words(r, args.words or (r["text"] if yes and not others else None), f"say that {args.id} works" + (f" ({others} more wait for a yes)" if others else ""),
                                  rules.says_no, f"If it does not work, `status {args.id} open --why …`. The rest of the message stays open and is settled by itself.")
         rules.one_for_one(conn, r, args.id, said, about)
-        rules.doubt(conn, args.id, args.by, f"{args.id} was closed on the owner's words \"{plan_db.one_line(said, 160)}\" in {r['id']}")
+        rules.doubt(conn, args.id, args.by, f"{args.id} was closed on the owner's words \"{plan_db.one_line(said, 160)}\" in {r['id']}", quiet=rules.says_status(conn, args.by))
         more = not yes and any(w not in rules.YES and not rules.share_a_word(rules.subject(w) or {w}, about) for w in rules.words(r["text"]))
         ts = plan_db.now_iso()
         with conn:
@@ -553,6 +553,7 @@ def cmd_approve(args, root: Path) -> int:
             if r["state"] == "new" and not more:
                 conn.execute("update requests set state = 'linked', closed_at = ? where id = ?", (ts, r["id"]))
             rules.event(conn, args.id, "approve", "blocked", "done", args.by, f"the owner wrote ({r['id']}): {plan_db.one_line(r['text'], 300)}")
+        rules.say_status(conn, "finished", [args.id], args.by, quote=plan_db.one_line(said, 160))
         plan_db.render_markdown(conn, root)
     return say({"ok": True, "id": args.id, "status": "done", "owner_wrote": r["text"][:300],
                 **({"next": f"{r['id']} may ask for something else too, so it is still open: settle it"} if more and r["state"] == "new" else {})})

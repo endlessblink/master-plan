@@ -1067,6 +1067,8 @@ def grant(conn, tasks: Tasks, t: dict, by: str, display: str, why: str, now: flo
         lease = issue_lease(conn, t["id"], by, display, now, note="")
         tasks.bind_scope(t)
         log_event(conn, t["id"], "claim", t["status"], t["status"] if tasks.canonical else "in_progress", by, f"{why} (generation {lease['generation']})", ts)
+    if tasks.db_mode:
+        rules.say_status(conn, "took", [t["id"]], by)
     if rules.rules_on(conn):
         master_plan.save_token(tasks.root, by, t["id"], lease["token"])
     problem = tasks.write_plan_file(t["id"], "in_progress") if t["status"] != "in_progress" else None
@@ -1340,6 +1342,7 @@ def change_status(conn, tasks: Tasks, tid: str, new: str, by: str, token: str | 
             with conn:
                 log_event(conn, tid, "refused", t["status"], new, by, str(e), ts)
             return 2, str(e), None
+    unasked = False
     with conn:
         if ruled and new == "done" and rules.on(conn, "proof"):
             receipt = rules.write_receipt(conn, tid, by, proof)
@@ -1358,12 +1361,15 @@ def change_status(conn, tasks: Tasks, tid: str, new: str, by: str, token: str | 
             log_event(conn, tid, "override" if l["state"] == "live" else "unheld", t["status"], new, by,
                       f"{by} set {new} while {l['holder']} held it (generation {l['generation']}, lease {l['state']})", ts)
         if ruled and new == "done" and proof.get("not_visible") and rules.asked_for(conn, tid):
-            rules.doubt(conn, tid, by, f"{tid} \"{rules.title_of(conn, tid)}\" was closed without asking the owner to try it ({' '.join(str(proof['not_visible']).split())[:160]})")
+            unasked = True
+            rules.doubt(conn, tid, by, f"{tid} \"{rules.title_of(conn, tid)}\" was closed without asking the owner to try it ({' '.join(str(proof['not_visible']).split())[:160]})", quiet=rules.says_status(conn, by))
         log_event(conn, tid, "status", t["status"], new, by, why or "", ts)
         if why and tasks.db_mode:
             conn.execute("insert into comments (task_id, content, created_at) values (?, ?, ?)", (tid, f"[{by} -> {new}] {why}", ts))
     if asked:
         return 0, {"ok": True, "id": tid, "old": t["status"], "status": "waiting_for_owner", "tell_the_owner_to_try": asked}, new
+    if ruled and new == "done":
+        rules.say_status(conn, "finished", [tid], by, unasked)
     return 0, {"ok": True, "id": tid, "old": t["status"], "status": new}, new
 
 
