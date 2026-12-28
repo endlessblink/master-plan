@@ -503,6 +503,9 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opene
         ended = rules.finished_elsewhere(conn) if listed and rules.on(conn, "status_line") else []
         for e in ended:
             rules.mark(conn, me, f"said:finished:{e['id']}")
+        news = rules.changed_for(conn, me) if me and rules.on(conn, "worker_hears") else []
+    if news:
+        lines.append(NEWS + "\n".join(news))
     if left:
         lines.append("Another conversation ended and left these messages of the owner open. They are yours now, after what you were asked here:\n"
                      + "\n".join(f"- {r['id']} ({r['at'][:10]}): {plan_db.one_line(r['text'], 300)}" for r in left)
@@ -523,6 +526,7 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opene
         context("UserPromptSubmit", "\n\n".join(lines))
 
 
+NEWS = "Master Plan: something changed in a task you work on.\n"
 ONE_BY_ONE = "Run each as one plain command, with nothing joined to it."  # a guard on the owner's computer may refuse a bundle, and then no answer is saved
 
 
@@ -647,7 +651,12 @@ def on_stop(conn, me: str, t: str, answer: str = "") -> None:
         with conn:
             for x in links:
                 rules.pass_link_on(conn, x[0], x[1], me)
-            free = rules.offer_after(conn, me) if gate and not mine_now else None
+            news = rules.changed_for(conn, me) if gate and rules.on(conn, "worker_hears") else []
+            free = rules.offer_after(conn, me) if gate and not mine_now and not news else None
+        if news:
+            first = "מאסטר פלן: משהו השתנה במשימה שהסוכן עובד עליה, אז הוא קורא את זה לפני שהוא מסיים. אין לך מה לעשות." if hebrew else "Master Plan: something changed in a task this agent works on, so it reads that before it finishes. Nothing for you to do."
+            print(json.dumps({"decision": "block", "reason": first + "\n" + "\n".join(news) + "\nThen finish, without repeating your answer.", **show}, ensure_ascii=False))
+            return
         if free:  # it finished a task with another tool, and nothing else is left here
             first = (f"מאסטר פלן: הסוכן סיים, ומקבל הצעה למשימה שביקשת ואף אחד לא לקח: {free['title'][:120]}. אין לך מה לעשות. ההמשך מיועד לסוכן." if hebrew else
                      f"Master Plan: this agent is done, so it is offered a task you asked for that nobody took: {free['title'][:120]}. Nothing for you to do; the rest is for the agent.")
@@ -864,6 +873,10 @@ def on_event(p: dict, event: str, me: str, root: Path, t: str, first: bool) -> N
                 plan_db.render_markdown(conn, root)
         if drain(conn, root):
             plan_db.render_markdown(conn, root)
+        if event != "PostToolUse" and not os.environ.get("MASTER_PLAN_ROOT"):
+            plan_db.put_file_back(conn, root)
+        if event != "PostToolUse" and not os.environ.get("MASTER_PLAN_ROOT") and rules.on(conn, "file_tasks") and plan_db.file_tasks(conn, root):
+            plan_db.render_markdown(conn, root)
         if me and rules.on(conn, "held_note"):
             renew(conn, me)
         if me and rules.rules_on(conn):
@@ -875,6 +888,11 @@ def on_event(p: dict, event: str, me: str, root: Path, t: str, first: bool) -> N
                 and not conn.execute("select 1 from requests where session = ? and source != 'typed'", (me,)).fetchone():
             with conn:
                 opened = rules.expect(conn, opening.group(1), me)
+        if event == "PostToolUse" and me and rules.on(conn, "worker_hears"):
+            with conn:
+                news = rules.changed_for(conn, me)
+            if news:
+                context(event, NEWS + "\n".join(news))
         if event == "SessionStart" and rules.on(conn, "session_start"):
             with conn:
                 rules.mark(conn, me, "how")

@@ -521,6 +521,31 @@ The hinge squeaks.
         self.mp("done", t, *self.PROOF, *self.HIDDEN, "--by", A)
         self.assertEqual(len(self.db("select 1 from receipts")), 1)
 
+    def test_a_task_that_is_only_in_the_file_is_taken_into_the_list(self):
+        self.mp("start")
+        first = self.mp("add", "Paint the fence", "--by", A)["id"]
+        f = self.root / "MASTER_PLAN.md"
+        more = lambda s: f.write_text(f.read_text(encoding="utf-8") + s, encoding="utf-8")
+        more("\n### TASK-7: Oil the gate\n\n**Priority**: P1\n**Status**: Todo\n**Lane**: AI Work Factory\n\nIt squeaks.\n")
+        more(f"\n### {first}: Another thing under a used number\n\n**Status**: In Progress\n")
+        f.write_text(f.read_text(encoding="utf-8").replace("<!-- NOTES -->", "<!-- NOTES -->\n### TASK-8: only a note"), encoding="utf-8")
+        self.mp("add", "One more", "--by", A)
+        self.assertEqual([r for r in self.db("select text from requests") if "squeaks" in r[0]], [], "not a question to the owner as well")
+        rows = self.db("select id, title, status, priority from tasks order by created_at, rowid")
+        self.assertIn(("TASK-7", "Oil the gate", "open", "high"), rows)
+        self.assertIn(("Another thing under a used number", "open"), [(r[1], r[2]) for r in rows])
+        self.assertIn((first, "Paint the fence"), [r[:2] for r in rows])
+        self.assertEqual(len({r[0] for r in rows}), 4, rows)
+        self.assertIn("It squeaks.", json.dumps(self.mp("show", "TASK-7")))
+        self.mp("render")
+        self.assertEqual(self.db("select count(*) from tasks")[0][0], 4, "taken once")
+        more("\n### TASK-9: Found by the next message\n\n**Status**: Todo\n")
+        self.hook("UserPromptSubmit", prompt="hello there, how is it going")
+        self.assertEqual(self.db("select title from tasks where id = 'TASK-9'"), [("Found by the next message",)])
+        f.write_text("# An old plan that came back from git\n\n### TASK-3: Long gone\n\n**Status**: Todo\n", encoding="utf-8")
+        self.mp("render")
+        self.assertEqual(self.db("select 1 from tasks where id = 'TASK-3'"), [])
+
     def test_start_with_only_some_rules(self):
         self.mp("start", "--only", "capture", "stop_gate", "session_start", "backup", "--how-to-work", "Claim with other-tool.")
         t = self.ready_task()
@@ -546,6 +571,31 @@ The hinge squeaks.
         self.assertIn("call the bank", next((self.root / ".watchpost" / "hand-edits").iterdir()).read_text(encoding="utf-8"))
         self.ready_task("A third one")
         self.assertEqual(self.db("select count(*) from requests"), [(1,)], "one edit, one entry")
+
+    def test_git_that_takes_the_file_away_or_brings_an_old_one_changes_nothing(self):
+        f = self.root / "MASTER_PLAN.md"
+        f.write_text("# Plan\n\n### TASK-1: From long ago\n\n**Status**: Todo\n", encoding="utf-8")
+        self.git("add", "MASTER_PLAN.md"), self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "the plan of long ago")
+        self.mp("start", "--adopt", "--untrack")
+        t = self.ready_task()
+        f.write_text(re.sub(r"<!-- NOTES -->.*?<!-- /NOTES -->", "<!-- NOTES -->\nmy own words\n<!-- /NOTES -->", self.plan(), flags=re.S), encoding="utf-8")
+        self.ready_task("Another one")
+        was, tasks = self.plan(), self.db("select id, status, title from tasks order by id")
+        self.assertIn("my own words", was)
+        old = subprocess.run(["git", "-C", str(self.root), "show", "HEAD:MASTER_PLAN.md"], capture_output=True, check=True).stdout
+        for lost in (lambda: f.write_bytes(old), f.unlink):
+            lost()
+            self.hook("SessionStart", source="startup")
+            self.assertEqual(self.plan(), was, "it is back when a conversation opens")
+            lost()
+            self.mp("edit", t, "--priority", "P1", "--by", A, "--why", "it matters")
+            self.assertIn("my own words", self.plan(), "and a change to a task keeps the notes")
+            was = self.plan()
+        self.assertEqual(self.db("select id, status, title from tasks order by id"), tasks)
+        self.assertEqual(self.db("select count(*) from requests"), [(0,)], "nobody wrote anything")
+        f.write_text("# all of it written again by hand\n", encoding="utf-8")
+        self.hook("SessionStart", source="startup")
+        self.assertIn("written again by hand", self.plan(), "what is in no commit is somebody's own")
 
     def test_free_notes_stay_and_are_not_an_edit(self):
         self.mp("start")

@@ -753,13 +753,87 @@ def render_markdown(conn: sqlite3.Connection, root: Path) -> Path:
         return root / "MASTER_PLAN.md"
 
 
+FILE_TASK = re.compile(r"^#{2,4}[ \t]+(?:~~)?([A-Z][A-Z0-9]*-\d+)(?:~~)?[ \t]*:[ \t]*(\S.*)$", re.M)  # we write no colon after an id: such a line is never ours
+
+FILE_SECTION = re.compile(FILE_TASK.pattern + r"\n?(?:(?!#{1,4} ).*\n?)*", re.M)
+
+
+def written_at(p: Path) -> str:
+    """When we wrote this plan file, by its own line; empty when it is not one of ours."""
+    try:
+        m = re.search(r"^> Last rendered: (\S+)", backup.read_text(p)[:2000], re.M)
+    except OSError:
+        return ""
+    return m.group(1) if m else ""
+
+
+def put_file_back(conn: sqlite3.Connection, root: Path) -> bool:
+    """Git took MASTER_PLAN.md away, or put an old one in its place (a folder that switched to a branch that still has the file, or
+    took the commit that stops following it): what we wrote last takes its place, the owner's notes included. Only a file whose
+    very text git has, and that is older than ours, is replaced: what somebody wrote in it is in no commit."""
+    plan, last = root / "MASTER_PLAN.md", root / ".watchpost" / "last-render.md"
+    if not rules.rules_on(conn) or not is_db_first(conn) or not written_at(last):
+        return False
+    at, before = written_at(plan), written_at(last.with_name("last-render.before.md"))
+    if at and (not before or at >= before):  # as old as the one before: the writing was cut off, and what was edited in it still counts
+        return False
+    if plan.exists():
+        blob = master_plan.git(root, "hash-object", "--", "MASTER_PLAN.md")
+        if not blob or master_plan.git(root, "cat-file", "-t", blob) != "blob":
+            return False
+    tmp = plan.with_name(f"{plan.name}.{os.getpid()}.tmp")
+    try:
+        shutil.copyfile(last, tmp)
+        backup.put(tmp, plan)
+    except OSError:  # it is written again with the next change
+        tmp.unlink(missing_ok=True)
+        return False
+    return True
+
+
+def file_tasks(conn: sqlite3.Connection, root: Path) -> list[str]:
+    """Tasks that another program added to the written MASTER_PLAN.md and not to the list. Only in a file that we (or plan-db) wrote:
+    an old plan file that came back from git is no news. Returns the ids they have in the list."""
+    try:
+        text = backup.read_text(root / "MASTER_PLAN.md")
+    except OSError:
+        return []
+    if "\n> Last rendered: " not in text[:2000] or not is_db_first(conn):
+        return []
+    text = re.sub(rf"{re.escape(NOTES_START)}.*?{re.escape(NOTES_END)}", "", text, flags=re.S)
+    norm = lambda s: " ".join(s.replace("~~", "").split()).casefold()
+    taken, ts = [], now_iso()
+    for m in FILE_TASK.finditer(text):
+        end = re.compile(r"^#{1,4} ", re.M).search(text, m.end())
+        for t in master_plan.importer.parse(text[m.start():end.start() if end else len(text)]).tasks[:1]:
+            said = f"it was only in MASTER_PLAN.md, as {m[1]}: {one_line(m[2], 200)}"
+            if conn.execute("select 1 from plan_events where action = 'add' and agent = 'file' and reason = ?", (said,)).fetchone():
+                continue
+            row = conn.execute("select title from tasks where id = ?", (m[1],)).fetchone()
+            if row and norm(row[0]) in (norm(t["title"]), norm(m[2])):
+                continue
+            tid = next_id(conn) if row else m[1]  # the other program counted the numbers in the file only
+            with conn:
+                status = "open" if t["status"] == "in_progress" else t["status"]  # nobody holds it here
+                conn.execute("insert into tasks (id, title, status, priority, lane, created_at, updated_at, closed_at) values (?, ?, ?, ?, ?, ?, ?, ?)",
+                             (tid, t["title"], status, master_plan.PRIORITY.get(t["priority"] or "", "normal"), t["lane"] or "general", ts, ts, ts if status in DONE_STATES else None))
+                rules.set_details(conn, tid, details="\n".join(t["details"]).strip(), done_when=t["done_when"], priority_raw=t["priority"] or "")
+                log_event(conn, tid, "add", None, status, "file", said, ts)
+            taken.append(tid)
+    return taken
+
+
 def render(conn: sqlite3.Connection, root: Path) -> Path:
     plan_path = root / "MASTER_PLAN.md"
     ruled = rules.rules_on(conn)
+    put_file_back(conn, root)
+    if ruled and rules.on(conn, "file_tasks"):
+        file_tasks(conn, root)
     last_path = root / ".watchpost" / "last-render.md"
     if ruled and rules.on(conn, "hand_edits"):
         with conn:
-            rules.take_hand_edits(conn, plan_path, last_path, comparable)
+            taken = rules.on(conn, "file_tasks")  # what is a task of the list by now is no open question as well
+            rules.take_hand_edits(conn, plan_path, last_path, (lambda x: comparable(FILE_SECTION.sub("", x))) if taken else comparable)
     notes = extract_notes(plan_path)
     rows = [
         dict(r)
@@ -1358,6 +1432,8 @@ def change_status(conn, tasks: Tasks, tid: str, new: str, by: str, token: str | 
                 return refused(tp)
         elif is_closer(by) and new in DONE_STATES:
             pass  # logged below as an override
+        elif ruled and new == "dropped" and (proof or {}).get("request") and conn.execute("select 1 from request_tasks where task_id = ?", (tid,)).fetchone():
+            pass  # the owner cancels it, whoever works on it: their words are checked below, and the one who holds it is told
         elif new not in DONE_STATES and (l["state"] == "expired" or is_closer(by)):
             pass
         else:
@@ -1366,6 +1442,11 @@ def change_status(conn, tasks: Tasks, tid: str, new: str, by: str, token: str | 
     proof = dict(proof or {})
     asked = None
     shown = ruled and (rules.on(conn, "proof") or rules.on(conn, "own_proof"))
+    if ruled and new == "done" and ident and rules.on(conn, "worker_hears"):
+        with conn:
+            news = rules.changed_for(conn, by)
+        if news := [x for x in news if x.startswith(f"- {tid} ")]:
+            return 2, "refused: this changed while you worked on it. Read it, do what is missing, and close it again:\n" + "\n".join(news), None
     if ruled:
         try:
             if new == "done" and shown:
