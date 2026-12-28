@@ -14,6 +14,7 @@ MASTER_PLAN=off switches the hook off.
 """
 from __future__ import annotations
 
+import contextlib
 import html
 import json
 import os
@@ -821,7 +822,7 @@ def handle(p: dict) -> None:
     if event == "PostToolUse":
         mark = backup.home() / "seen" / (re.sub(r"[^A-Za-z0-9._-]", "_", me) + ".touch")
         try:
-            if not p.get("shows") and not p.get("took") and not p.get("spoke") and time.time() - mark.stat().st_mtime < 300:
+            if not p.get("shows") and not p.get("took") and not p.get("spoke") and not p.get("chose") and time.time() - mark.stat().st_mtime < 300:
                 return
         except OSError:
             pass
@@ -878,6 +879,53 @@ def showed(p: dict) -> str:
     given = given if isinstance(given, dict) else {}
     sent = given.get("files") if tool == "SendUserFile" else given.get("attached_outputs") if tool == "post_message" else None
     return "a picture" if tool == "post_widget" or sent and PICTURE.search(json.dumps(sent, ensure_ascii=False)) else ""
+
+
+READS = ("read_messages_by_id", "read_thread", "read_project_chat")
+
+
+def chosen(p: dict) -> str:
+    """What the owner chose on a card, out of what the project's own reading tool has just returned: the card with its question and options, and the
+    record of the option that was pressed. A choice often reaches an agent only as a colleague's note, and a note is not the owner's word."""
+    tool = str(p.get("tool_name") or "")
+    if "hearthbot" not in tool or tool.rsplit("__", 1)[-1] not in READS:
+        return ""
+    def texts(x):
+        return [x] if isinstance(x, str) else [t for y in (x.values() if isinstance(x, dict) else x if isinstance(x, list) else []) for t in texts(y)]
+    def inside(text, start):
+        for m in re.finditer(re.escape(start), text):
+            with contextlib.suppress(ValueError):
+                yield json.JSONDecoder().raw_decode(text, m.start())[0]
+    def cards(rows):
+        out = {}
+        for m in rows:
+            with contextlib.suppress(ValueError, TypeError, AttributeError):
+                b = json.loads(m["body"]) if m.get("author") == "agent" else {}
+                if b.get("kind") == "activity" and b.get("tool") == "ask_decision":
+                    out[m["id"]] = b["decision"]
+                elif b.get("kind") == "activity" and b.get("tool") == "decide" and b.get("chosen_by"):
+                    picked.append((m["id"], str(m.get("created_at") or ""), b["decision_id"], b.get("option_index")))
+        return out
+    picked = []
+    known = cards([m for t in texts(p.get("tool_response")) for d in inside(t, '{"messages"') for m in d.get("messages") or [] if isinstance(m, dict)])
+    if any(c not in known for _, _, c, _ in picked):  # the card was read in an earlier step
+        want = [c for _, _, c, _ in picked if c not in known]
+        with contextlib.suppress(OSError, TypeError), open(p["transcript_path"], encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if "ask_decision" in line and any(c in line for c in want):
+                    with contextlib.suppress(ValueError):
+                        found, picked_before = texts(json.loads(line)), list(picked)
+                        known.update(cards([m for t in found for d in inside(t, '{"messages"') for m in d.get("messages") or [] if isinstance(m, dict)]))
+                        picked[:] = picked_before
+    out = []
+    for key, at, card, n in picked:
+        d = known.get(card)
+        with contextlib.suppress(LookupError, TypeError, AttributeError):
+            o = d["options"][n] if isinstance(n, int) and n >= 0 else None
+            if o:
+                out.append({"key": key, "at": at[:19] + "Z", "card": card, "picked": str(o["label"])[:300],
+                            "text": f"(chosen on a card) {str(d['question'])[:600]}\n{str(o['label'])[:300]}" + (f"\n({str(o['consequence'])[:400]})" if o.get("consequence") else "")})
+    return json.dumps(out[-6:], ensure_ascii=False) if out else ""
 
 
 OUR_LINE = re.compile(r"[^\n]*(?:מאסטר פלן|Master Plan|[📌✅][^\n]*[A-Z]-\d)[^\n]*")
@@ -980,9 +1028,10 @@ def on_event(p: dict, event: str, me: str, root: Path, t: str, first: bool) -> N
             with conn:
                 news = rules.changed_for(conn, me) if rules.on(conn, "worker_hears") else []
                 took = rules.took_elsewhere(conn, me)
+                chose = rules.chose(conn, me, t, p["chose"]) if p.get("chose") and rules.on(conn, "capture") and not is_automated_run(p) else ""
                 whose = rules.yours_or_free(conn, me, t) if rules.rules_on(conn) and not is_automated_run(p) else ""
                 forgot = rules.left_out(conn, me, str(p.get("said") or "")) if p.get("spoke") and rules.says_status(conn, me) else ""
-            lines = [NEWS + "\n".join(news)] * bool(news) + ([rules.SAY_IT + rules.status_line(conn, "took", took)] if took else []) + [x for x in [may_wait(conn, me, t, str(p.get("shows") or "")) if rules.rules_on(conn) else "", whose, forgot] if x]
+            lines = [NEWS + "\n".join(news)] * bool(news) + ([rules.SAY_IT + rules.status_line(conn, "took", took)] if took else []) + [x for x in [may_wait(conn, me, t, str(p.get("shows") or "")) if rules.rules_on(conn) else "", chose, whose, forgot] if x]
             if lines:
                 context(event, "\n\n".join(lines))
         if event == "SessionStart" and rules.on(conn, "session_start"):
@@ -1014,6 +1063,7 @@ def main() -> int:
             tool, given = str(p["tool_name"]).rsplit("__", 1)[-1], p.get("tool_input") if isinstance(p.get("tool_input"), dict) else {}
             if tool in SPOKE and (tool != "send_message" or "parent" in (given.get("to"), str(given.get("session_id")).lstrip("@"))):
                 p["spoke"], p["said"] = "yes", our_lines(given.get(SPOKE[tool]))
+            p["chose"] = chosen(p)
             p["took"] = "yes" if CLAIMS.search(str((p.get("tool_input") or {}).get("command") or "")) else ""
         if isinstance(p, dict) and p.get("hook_event_name") == "Stop" and (lines := posted(p)) is not None:
             p["posted"], p["ended_with"] = lines, our_lines(p.get("last_assistant_message"))
