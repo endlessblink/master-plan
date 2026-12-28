@@ -78,7 +78,8 @@ create table if not exists outbox (seq integer primary key autoincrement, op_id 
 GUARD = "".join(f"""
 create trigger if not exists only_master_plan_{t}_{w} before {w} on {t} when master_plan_here() = 0
 begin select raise(abort, 'this list is a copy of the one on the server; use the master-plan command'); end;
-""" for t, w in (("tasks", "insert"), ("tasks", "update"), ("tasks", "delete"), ("plan_events", "insert")))
+""" for t, w in (("tasks", "insert"), ("tasks", "update"), ("tasks", "delete"), ("plan_events", "insert"),
+                       ("leases", "insert"), ("leases", "update"), ("comments", "insert"), ("deps", "insert"), ("deps", "delete")))
 
 
 class Unreachable(Exception):

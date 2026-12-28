@@ -169,6 +169,10 @@ class Shared(Case):
         c = sqlite3.connect(self.root / ".watchpost" / "db.sqlite")
         with self.assertRaises(sqlite3.OperationalError):
             c.execute("update tasks set title = 'x'")
+        with self.assertRaises(sqlite3.OperationalError):  # a claim, a note or a link would be gone with the next exchange, without a word
+            c.execute("insert into leases (task_id, holder) values (?, 'x')", (self.first,))
+        with self.assertRaises(sqlite3.OperationalError):
+            c.execute("insert into comments (task_id, content, created_at) values (?, 'x', 'x')", (self.first,))
         self.assertEqual(c.execute("select count(*) from tasks").fetchone(), (1,))
         c.close()
         self.no("import", "--by", A, says="on the server")
