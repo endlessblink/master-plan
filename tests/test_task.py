@@ -135,6 +135,22 @@ class Task(Case):
         self.write("update shown set last_at = ?", ago(3))
         self.assertIn("Show them again", look(C))
 
+    def test_the_holder_is_asked_in_the_same_step_when_it_shows_something(self):
+        t = self.mp("settle", self.ask("a new menu"), "--by", A, "--task", "A new menu :: it is live")["tasks"][0]
+        shot = lambda tool="mcp__x__SendUserFile", me=A, **i: said(self.hook("PostToolUse", me=me, tool_name=tool, tool_input=i or {"files": ["/tmp/private/menu.png"]}))
+        self.assertEqual(shot(), "", "it holds nothing")
+        self.mp("claim", t, "--by", A)
+        self.assertEqual(shot(files=["/tmp/list.csv"]), "", "no picture")
+        self.assertEqual(shot("Bash", command="ls menu.png"), "")
+        text = shot()
+        self.assertIn(f"you showed the owner a picture and you hold {t}", text)
+        self.assertIn("ask T-", text)
+        self.assertEqual((shot(), self.state(t)), ("", "in_progress"), "once for each message of the owner, and nothing is changed")
+        self.assertNotIn("private", str(self.db("select reason from plan_events")))
+        self.ask("and a new clock")
+        self.assertIn("a card", shot("AskUserQuestion", questions=[{"question": "which one?"}]))
+        self.assertEqual(shot(me=B), "")
+
     def test_a_design_needs_something_to_look_at_and_can_be_taken_back(self):
         r = self.ask("a new icon")
         t = self.mp("settle", r, "--by", A, "--task", "A new icon :: it is live")["tasks"][0]

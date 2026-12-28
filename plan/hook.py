@@ -813,7 +813,7 @@ def handle(p: dict) -> None:
     if event == "PostToolUse":
         mark = backup.home() / "seen" / (re.sub(r"[^A-Za-z0-9._-]", "_", me) + ".touch")
         try:
-            if time.time() - mark.stat().st_mtime < 300:
+            if not p.get("shows") and time.time() - mark.stat().st_mtime < 300:
                 return
         except OSError:
             pass
@@ -859,6 +859,37 @@ def handle(p: dict) -> None:
         print(f"master-plan: {e}", file=sys.stderr)
 
 
+PICTURE = re.compile(r"\.(?:png|jpe?g|webp|gif|svg|html?|pdf|mp4)\b|claude\.ai/\S*artifact", re.I)
+
+
+def showed(p: dict) -> str:
+    """What this step put in front of the owner: "a card", "a picture" or nothing. Only that goes on from here, never the words or the files."""
+    tool, given = str(p.get("tool_name") or "").rsplit("__", 1)[-1], p.get("tool_input")
+    if tool in ("AskUserQuestion", "request_decision"):
+        return "a card"
+    given = given if isinstance(given, dict) else {}
+    sent = given.get("files") if tool == "SendUserFile" else given.get("attached_outputs") if tool == "post_message" else None
+    return "a picture" if tool == "post_widget" or sent and PICTURE.search(json.dumps(sent, ensure_ascii=False)) else ""
+
+
+def may_wait(conn, me: str, t: str, what: str) -> str:
+    """The one who works on a task has just shown the owner something: it is asked in the same step whether the task waits for their word.
+    Only asked. Three of four pictures show what is built already, so nothing is changed on this alone."""
+    import plan_db
+    import rules
+    if what not in ("a card", "a picture") or not rules.on(conn, "design_waits"):
+        return ""
+    last = conn.execute("select id from requests where session = ? and source = 'typed' order by rowid desc limit 1", (me,)).fetchone()
+    held = conn.execute("select t.id, t.title from leases l join tasks t on t.id = l.task_id where l.holder = ? and t.status = 'in_progress' order by l.claimed_at desc", (me,)).fetchall()
+    with conn:
+        held = [h for h in held if rules.mark(conn, me, f"shows:{h[0]}:{last[0] if last else ''}") == 1]
+        for h in held:
+            rules.event(conn, h[0], "showed", None, None, me, f"the owner was shown {what} while this was worked on")
+    return (f"Master Plan: you showed the owner {what} and you hold " + "; ".join(f"{h[0]} \"{plan_db.one_line(h[1], 80)}\"" for h in held[:4])
+            + f". If one of them waits for the owner's choice or yes before it is built: {t} ask T-… --by {me} --what \"what you showed\" --at \"its link, card or file\". "
+            "If it only shows what is done, or asks about something else, do nothing.") if held else ""
+
+
 def on_event(p: dict, event: str, me: str, root: Path, t: str, first: bool) -> None:
     """The event itself, against the database in `root`."""
     import plan_db
@@ -900,11 +931,12 @@ def on_event(p: dict, event: str, me: str, root: Path, t: str, first: bool) -> N
                 and not conn.execute("select 1 from requests where session = ? and source != 'typed'", (me,)).fetchone():
             with conn:
                 opened = rules.expect(conn, opening.group(1), me)
-        if event == "PostToolUse" and me and rules.on(conn, "worker_hears"):
+        if event == "PostToolUse" and me:
             with conn:
-                news = rules.changed_for(conn, me)
-            if news:
-                context(event, NEWS + "\n".join(news))
+                news = rules.changed_for(conn, me) if rules.on(conn, "worker_hears") else []
+            lines = [NEWS + "\n".join(news)] * bool(news) + [x for x in [may_wait(conn, me, t, str(p.get("shows") or "")) if rules.rules_on(conn) else ""] if x]
+            if lines:
+                context(event, "\n\n".join(lines))
         if event == "SessionStart" and rules.on(conn, "session_start"):
             with conn:
                 rules.mark(conn, me, "how")
@@ -926,6 +958,8 @@ def main() -> int:
         os.environ["MASTER_PLAN_BEGAN"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         os.environ.setdefault("MASTER_PLAN_LOCK_WAIT", "6")  # the program ends a hook after 20 s; what waits longer is stored at the next step
         p = whole(json.loads(sys.stdin.read() or "{}"))
+        if isinstance(p, dict) and p.get("hook_event_name") == "PostToolUse" and p.get("tool_name"):
+            p["shows"] = showed(p)
         if isinstance(p, dict) and os.environ.get("MASTER_PLAN_URL"):
             import master_plan
             import remote
