@@ -21,7 +21,7 @@ class Install(Case):
     def test_one_step_and_the_next_conversation_is_recorded_by_the_line_it_wrote(self):
         self.assertEqual(self.mp("install", "--check")["state"], "ready")
         self.assertEqual(self.files(), {}, "looking changes nothing")
-        got = self.mp("install", "--by", "noam")
+        got = self.mp("install", "--by", "dana")
         self.assertEqual((got["state"], got["new"]), ("installed", True))
         self.assertEqual(self.mp("install", "--check"), {"ok": True, "root": str(self.root), "state": "installed", "connected": True})
         hooks = json.loads(self.settings.read_text(encoding="utf-8"))["hooks"]

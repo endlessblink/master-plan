@@ -1,4 +1,4 @@
-// S2.123, Noam's follow-up (R-37049, R-37050: "בתיקייה משלו אבל איך זה מתחבר לפרויקט? זה לא סתם יתפוס ים מקום וייצור בעיות?"): the door
+// S2.123, the follow-up on work folders (R-37049, R-37050: how do they join the project, and do they not just fill the disk): the door
 // shows, from what the board and git already record (no new store), which work folders are finished (nobody holds them, nothing
 // uncommitted, their branch is already in the main line) and which must stay and why. It only lists; it never removes anything. And a
 // claim says out loud when its owner already holds another folder: one folder per active agent, not one per task.
@@ -60,7 +60,7 @@ test('the door lists every work folder and says which are finished and why the o
   assert.equal(git(p.main, 'worktree', 'list').split('\n').length, 7);
 });
 
-// R-37061 ("אבל אין לי איך לעקוב אחרי המיזוגים האלו ולהבין אותם"): he never follows merges. One plain line per piece of work: who, what
+// R-37061: the owner never follows merges. One plain line per piece of work: who, what
 // in the plan's own words, and exactly one of three states. No branch names, no hashes, no git words.
 test('the door answers, one plain line per piece of work, where it stands: in the agent\'s folder, inside the project, or needing a decision', (t) => {
   const p = project(t);

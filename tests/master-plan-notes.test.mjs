@@ -1,4 +1,4 @@
-// S2.123, the other half of Noam's sentence (R-37031: "...ותוך כדי תקשורת בצורה אמינה"): an agent leaves a note for the others through
+// S2.123, the other half of the request (R-37031: and they tell each other things reliably): an agent leaves a note for the others through
 // the door, on the same board, and every other agent is told it: listed when its session starts, and once before its next step if it
 // is already working. An agent with no hooks reads the notes through the door. No second store: a note is a board record.
 import test from 'node:test';

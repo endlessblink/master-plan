@@ -1,10 +1,10 @@
-// The project board's claims (S2.123; his words R-36538 "אני רוצה שכמה סוכנים יוכלו לעבוד במקביל בביטחון בלי לדרוס אחד את השני").
+// The project board's claims (S2.123, R-36538): several agents work side by side without overwriting each other.
 // Self-contained on purpose: it is meant to move into the master-plan plugin unchanged (R-36578), so it knows nothing about any one
 // project. The project is found from where the agent stands (its git repository); every worktree of that repository reads one board.
 // The board lives in the user's home data folder (MASTER_PLAN_HOME, default ~/.local/share/master-plan/boards), keyed by the
 // repository's real git folder (R-36867): no stash, checkout, reset, re-clone or deletion of a repo can remove it, a backup of .git
 // never catches it half-written, and it is never synced even if a project moves into a synced folder. One open claim per worktree and per branch; the
-// main checkout is claimable like any worktree (R-36715, "סוכן אחד בכל פעם").
+// main checkout is claimable like any worktree (R-36715), by one agent at a time.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
