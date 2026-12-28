@@ -1130,6 +1130,19 @@ def cmd_add(args, root: Path) -> int:
     with open_db(root) as conn:
         if rules.rules_on(conn) and args.status in ("done", "dropped"):
             raise rules.Refused(f"refused: a task does not start as {args.status}. Add it, then close it with `done` or `drop`, which say what was checked.")
+        if not args.opener and (known := rules.opened_by(root)):
+            args = argparse.Namespace(**{**vars(args), "opener": known[0].split("=", 1)[1], "opened_in": known[1].split("=", 1)[1], "program": "--program" in known})
+        subject = rules.subject_of(conn, args.opened_in or "") if args.opener and args.program and rules.rules_on(conn) else ""
+        if args.status == "open" and (tid := rules.same_attempt(conn, subject, now_s())):
+            status = conn.execute("select status from tasks where id = ?", (tid,)).fetchone()[0]
+            with conn:  # its key stands at the start of the line, so whoever looks by that key finds this task
+                log_event(conn, tid, "add", status, status, args.by, f"{args.why} | another attempt at {subject}: {args.title.strip()}", ts)
+                rules.keep_attempt(conn, tid, args, subject, conn.execute("select last_insert_rowid()").fetchone()[0], ts)
+                conn.execute("update tasks set updated_at = ? where id = ?", (ts, tid))
+            if is_db_first(conn):
+                render_markdown(conn, root)
+            print(json.dumps({"ok": True, "id": tid, "status": status, "joined": f"{tid} is the open task of the earlier attempts at {subject}; this attempt is a line in it"}, ensure_ascii=False))
+            return 0
         tid = next_id(conn)
         with conn:
             conn.execute(
@@ -1140,6 +1153,8 @@ def cmd_add(args, root: Path) -> int:
                 "insert into plan_events (task_id, action, old_status, new_status, agent, reason, at) values (?, 'add', null, ?, ?, ?, ?)",
                 (tid, args.status, args.by, args.why, ts),
             )
+            if args.opener and rules.rules_on(conn):
+                rules.keep_attempt(conn, tid, args, subject, conn.execute("select last_insert_rowid()").fetchone()[0], ts)
             if args.status == "in_progress":
                 if identity_problem(args.by) is None:
                     issue_lease(conn, tid, args.by, "", now_s())
@@ -1148,6 +1163,37 @@ def cmd_add(args, root: Path) -> int:
         if is_db_first(conn):
             render_markdown(conn, root)
     print(json.dumps({"ok": True, "id": tid, "status": args.status}, ensure_ascii=False))
+    return 0
+
+
+def cmd_attempts(args, root: Path) -> int:
+    with open_db(root) as conn:
+        if not rules.rules_on(conn):
+            raise rules.Refused("refused: this works in a project whose tasks Master Plan keeps")
+        if args.pattern and (args.pattern.count("{what}") != 1 or args.pattern.startswith("/") or "/{what}" not in f"/{args.pattern}" or not re.search(r"\{what\}(/|$)", args.pattern)):
+            raise rules.Refused("refused: write the folder inside the project with {what} as the one part that names the subject, such as out/*/{what}/*")
+        if args.apart:
+            a = conn.execute("select * from attempts where id = ?", (args.apart,)).fetchone()
+            first = a and conn.execute("select min(id) from attempts where task_id = ?", (a["task_id"],)).fetchone()[0]
+            if not a or a["id"] == first:
+                raise rules.Refused("refused: no such later attempt; `attempts --of T-…` lists them")
+            tid, ts = next_id(conn), now_iso()
+            with conn:
+                conn.execute("insert into tasks (id, title, status, priority, lane, created_at, updated_at) select ?, ?, 'open', priority, lane, ?, ? from tasks where id = ?", (tid, a["title"], a["at"], ts, a["task_id"]))
+                conn.execute("update plan_events set task_id = ?, old_status = null, new_status = 'open' where id = ?", (tid, a["event_id"]))
+                conn.execute("update attempts set task_id = ? where id = ?", (tid, a["id"]))
+                log_event(conn, a["task_id"], "note", None, None, args.by, f"the attempt \"{a['title']}\" is a task of its own now: {tid}. {args.why}", ts)
+                log_event(conn, tid, "note", None, None, args.by, f"taken out of {a['task_id']}: {args.why}", ts)
+            if is_db_first(conn):
+                render_markdown(conn, root)
+            print(json.dumps({"ok": True, "id": tid, "from": a["task_id"]}, ensure_ascii=False))
+            return 0
+        if args.pattern or args.none:
+            with conn:
+                rules.set_meta(conn, "attempts", args.pattern or "")
+                rules.event(conn, "-", "attempts", None, None, args.by, f"a program's attempts are kept in one task by the folder {args.pattern}" if args.pattern else "each attempt of a program is a task of its own")
+        rows = conn.execute("select * from attempts where task_id = ? order by id", (args.of,)).fetchall() if args.of else []
+        print(json.dumps({"ok": True, "folder": rules.meta(conn, "attempts") or "", **({"attempts": [{k: r[k] for k in ("id", "title", "subject", "opener", "at")} for r in rows]} if args.of else {})}, ensure_ascii=False))
     return 0
 
 
@@ -1819,7 +1865,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--status", default="open", choices=VALID_STATUSES)
     p.add_argument("--by", required=True)
     p.add_argument("--why", default="added")
+    p.add_argument("--opener", help="the agent session that opened it; kept beside the task, it does not hold it")
+    p.add_argument("--opened-in", help="the folder inside the project where that session works")
+    p.add_argument("--program", action="store_true", help="that session is a program's run, not a conversation")
     p.set_defaults(fn=cmd_add)
+
+    p = sub.add_parser("attempts", help="Keep a program's repeated attempts at one subject in one task, by the folder it runs in: out/*/{what}/*")
+    p.add_argument("pattern", nargs="?")
+    p.add_argument("--none", action="store_true", help="each attempt is a task of its own again")
+    p.add_argument("--of", metavar="T-…", help="the attempts kept in this task")
+    p.add_argument("--apart", type=int, metavar="N", help="make attempt N of `--of` a task of its own")
+    p.add_argument("--by", required=True)
+    p.add_argument("--why", default="it was not the same work")
+    p.set_defaults(fn=cmd_attempts)
 
     p = sub.add_parser("claim", help="Claim a task: a lease and a token (exit 3: someone else holds it)")
     p.add_argument("id")

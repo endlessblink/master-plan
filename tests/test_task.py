@@ -151,6 +151,51 @@ class Task(Case):
         self.assertIn("a card", shot("AskUserQuestion", questions=[{"question": "which one?"}]))
         self.assertEqual(shot(me=B), "")
 
+    def run_adds(self, n, subject="Box_Squat", origin="codex_exec", title=None, key=None):
+        run, where = f"0000-{n}", self.root / "out" / "batch" / subject / f"r{n}"
+        f = self.tmp / "codex" / "sessions" / "2026" / "12" / "28" / f"rollout-x-{run}.jsonl"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps({"type": "session_meta", "payload": {"id": run, "originator": origin}}) + "\n", encoding="utf-8")
+        env = {"MASTER_PLAN_OPENER": f"codex:{run}", "MASTER_PLAN_OPENED_IN": str(where), "CODEX_HOME": str(self.tmp / "codex")}
+        return self.mp("add", title or f"Draw {subject} r{n}", "--by", "watchpost-api", "--why", f"key:{key or f'{subject}-r{n}'.lower()} added via a board", env=env)
+
+    def test_a_programs_attempts_at_one_subject_are_lines_in_one_task(self):
+        a, b = self.run_adds(1), self.run_adds(2)
+        self.assertNotEqual(a["id"], b["id"], "no folder named: as always")
+        self.mp("attempts", "out/*/{what}/*", "--by", A)
+        a = self.run_adds(3)["id"]
+        self.assertNotIn(a, (b["id"],), "the earlier ones had no subject")
+        b = self.run_adds(4)
+        self.assertEqual((b["id"], b["status"]), (a, "open"))
+        self.assertIn("a line in it", b["joined"])
+        self.assertNotEqual(self.run_adds(5, "Good_Morning")["id"], a, "another subject")
+        self.assertNotEqual(self.run_adds(6, origin="codex-tui")["id"], a, "a conversation, not a program")
+        with closing(sqlite3.connect(self.root / ".watchpost" / "db.sqlite")) as c:  # as a board looks its task up
+            self.assertEqual(c.execute("select task_id from plan_events where action = 'add' and reason like 'key:box_squat-r4 %'").fetchall(), [(a,)])
+        self.mp("claim", a, "--by", B)
+        self.assertNotEqual(self.run_adds(7)["id"], a, "somebody works on it now")
+
+    def test_an_attempt_never_joins_a_finished_or_an_owners_task_and_can_be_taken_out(self):
+        self.mp("attempts", "out/*/{what}/*", "--by", A)
+        a = self.run_adds(1)["id"]
+        self.assertEqual(self.run_adds(2)["id"], a)
+        n = self.mp("attempts", "--of", a, "--by", A)["attempts"]
+        self.assertEqual([x["title"] for x in n], ["Draw Box_Squat r1", "Draw Box_Squat r2"])
+        self.no("attempts", "--apart", str(n[0]["id"]), "--by", A)
+        b = self.mp("attempts", "--apart", str(n[1]["id"]), "--by", A)["id"]
+        self.assertEqual(self.db(f"select title, status from tasks where id = '{b}'")[0][:2], ("Draw Box_Squat r2", "open"))
+        self.assertEqual(self.db("select task_id from plan_events where action = 'add' and reason like 'key:box_squat-r2 %'")[0][0], b)
+        for t in (a, b):
+            self.mp("edit", t, "--done-when", "the picture is right", "--why", "to close it", "--by", A)
+            self.mp("claim", t, "--by", A)
+            self.mp("done", t, "--by", A, "--checked", "looked at it", "--result", "it is right", "--evidence", "https://example.com/squat", "--not-visible", "nothing on a screen", "--no-code", "a picture has no code")
+        c = self.run_adds(3)["id"]
+        self.assertNotIn(c, (a, b))
+        r = self.ask("the box squat drawing is crooked")
+        self.write("insert into request_tasks (request_id, task_id) values (?, ?)", r, c)
+        self.assertNotEqual(self.run_adds(4)["id"], c)
+        self.no("attempts", "/out/{what}", "--by", A)
+
     def test_a_design_needs_something_to_look_at_and_can_be_taken_back(self):
         r = self.ask("a new icon")
         t = self.mp("settle", r, "--by", A, "--task", "A new icon :: it is live")["tasks"][0]

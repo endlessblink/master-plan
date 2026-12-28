@@ -610,6 +610,9 @@ def command(argv: list, root: Path, l: dict, me: str, oid: str = "") -> int:
               + (". A rule is switched on the computer of the task server, in that project's folder; the owner can ask an agent there" if name == "rule" else ""), file=sys.stderr)
         return 2
     argv, given = spoken_for(argv)
+    if name == "add":
+        import rules
+        argv += rules.opened_by(root)
     by = given or me
     try:
         with one_at_a_time(root, 60):
@@ -974,14 +977,14 @@ def cmd_take_message(args, root: Path) -> int:
 def contents(conn) -> dict:
     """What must be the same on both sides after a move."""
     out = {}
-    for t in ("tasks", "task_details", "deps", "requests", "request_tasks", "receipts", "approvals", "shown", "comments", "plan_events"):
+    for t in ("tasks", "task_details", "deps", "requests", "request_tasks", "receipts", "approvals", "shown", "attempts", "comments", "plan_events"):
         rows = sorted(json.dumps([x for x in r], ensure_ascii=False, default=str) for r in conn.execute(f"select * from {t}"))
         out[t] = [len(rows), hashlib.sha256("\n".join(rows).encode()).hexdigest()]
     return out
 
 
 def rows(conn) -> set:
-    return {f"{t}:{json.dumps(list(r), ensure_ascii=False, default=str)}" for t in ("tasks", "task_details", "deps", "requests", "request_tasks", "receipts", "approvals", "shown", "comments", "plan_events") for r in conn.execute(f"select * from {t}")}
+    return {f"{t}:{json.dumps(list(r), ensure_ascii=False, default=str)}" for t in ("tasks", "task_details", "deps", "requests", "request_tasks", "receipts", "approvals", "shown", "attempts", "comments", "plan_events") for r in conn.execute(f"select * from {t}")}
 
 
 def cmd_host(args, root: Path) -> int:
