@@ -2,6 +2,7 @@
 import json
 import sqlite3
 import sys
+import time
 import unittest
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -270,7 +271,7 @@ class Task(Case):
         self.no("settle", r, "--by", A, "--did", "Save the rule :: ok", says="write it as --did")
         run = self.run_mp("settle", r, "--by", A, "--did", "Save the rule in the notes :: it stands in the notes file :: read the file again")
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn("finished the task", run.stderr)
+        self.assertIn("· finished", run.stderr)
         self.assertEqual(self.db("select status from tasks"), [("done",)])
         self.assertEqual(self.db("select count(*) from request_tasks"), [(1,)])
 
@@ -391,7 +392,7 @@ class Task(Case):
         self.no("settle", r, "--by", A, "--link", "T-001", "--because", "it is about that button", says="--again T-001")
         self.no("settle", r, "--by", A, "--task", "Export button on the page fails :: the file downloads", says="--again")
         run = self.run_mp("settle", r, "--by", A, "--again", "T-001")
-        self.assertIn("opened the task again", run.stderr)
+        self.assertIn("· opened again", run.stderr)
         self.assertEqual(self.db("select status from tasks"), [("open",)])
         self.assertIn("does not work again", str(self.mp("claim", "T-001", "--by", A)))
         self.no("done", "T-001", "--by", A, "--why", "it works", says="does not close without proof")
@@ -415,7 +416,7 @@ class Task(Case):
         self.write("update tasks set status = 'done', closed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') where id = 'T-001'")
         self.write("insert into plan_events (task_id, action, old_status, new_status, agent, reason, at) values ('T-001', 'status', 'open', 'done', 'watchpost-api', 'done', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))")
         self.assertEqual(len(self.mp("track")["finished_and_not_said"]), 1)
-        self.assertIn('finished: "Download of the reports is faster"', said(self.hook("UserPromptSubmit", me=B, prompt="paint the fence")))
+        self.assertIn("Download of the reports is faster · finished", said(self.hook("UserPromptSubmit", me=B, prompt="paint the fence")))
         self.assertNotIn("Download of the reports", said(self.hook("UserPromptSubmit", me=C, prompt="paint the roof")))
         self.assertEqual(self.mp("track")["finished_and_not_said"], [])
 
@@ -444,49 +445,49 @@ class Task(Case):
         self.hook("Stop", me=A)  # the round there was before: it closed them without asking the owner to try
         self.assertEqual(self.talk(), {}, "no extra round")
         self.assertEqual(len(self.mp("track")["finished_and_not_said"]), 2)
-        self.assertNotIn('finished: "Paint the fence', said(self.hook("UserPromptSubmit", me=B, prompt="<task-notification>x</task-notification>")), "only beside a message of the owner")
+        self.assertNotIn("Paint the fence blue · finished", said(self.hook("UserPromptSubmit", me=B, prompt="<task-notification>x</task-notification>")), "only beside a message of the owner")
         told = said(self.hook("UserPromptSubmit", me=B, prompt="buy soil"))
-        self.assertIn('Master Plan: finished: "Paint the fence blue", "Oil the gate"', told, "one line for both")
-        self.assertNotIn('finished: "Paint the fence', said(self.hook("UserPromptSubmit", me=C, prompt="paint the roof")), "one conversation at a time")
+        self.assertRegex(told, "✅ T-\\d+ · Paint the fence blue · finished\n✅ T-\\d+ · Oil the gate · finished")
+        self.assertNotIn("Paint the fence blue · finished", said(self.hook("UserPromptSubmit", me=C, prompt="paint the roof")), "one conversation at a time")
         self.assertIn("leave that line out", said(self.hook("UserPromptSubmit", me=A, prompt="<task-notification>x</task-notification>")))
         self.assertNotIn("leave that line out", said(self.hook("UserPromptSubmit", me=A, prompt="<task-notification>y</task-notification>")))
         self.talk('Soil is bought.\nMaster Plan: finished: "Paint the fence blue", "Oil the gate"', me=B)
         self.talk(me=A)
-        self.assertNotIn('finished: "Oil the gate', said(self.hook("UserPromptSubmit", me=C, prompt="sweep the yard")))
+        self.assertNotIn("Oil the gate · finished", said(self.hook("UserPromptSubmit", me=C, prompt="sweep the yard")))
         self.assertEqual(self.mp("track")["finished_and_not_said"], [])
 
     def test_a_line_that_was_posted_is_not_said_again(self):
         self.finished()
         self.talk('Done.\nMaster Plan: finished the task "Paint the fence blue". What was done: it is blue')
-        self.assertNotIn('finished: "Paint the fence', said(self.hook("UserPromptSubmit", me=B, prompt="buy soil")))
+        self.assertNotIn("Paint the fence blue · finished", said(self.hook("UserPromptSubmit", me=B, prompt="buy soil")))
         self.finished("Oil the gate", me=B)
         self.talk('Master Plan: took the task "Oil the gate"', me=B)
         self.assertEqual(self.db("select count(*) from gate_blocks where what like 'unheard:%'"), [(1,)], "that it was taken does not say that it is finished")
         self.talk(me=B, last='Master Plan: finished the task "Oil the gate"')
-        self.assertIn('finished: "Oil the gate', said(self.hook("UserPromptSubmit", me=C, prompt="sweep")), "in a claude.ai project the owner does not see the last words")
+        self.assertIn("Oil the gate · finished", said(self.hook("UserPromptSubmit", me=C, prompt="sweep")), "in a claude.ai project the owner does not see the last words")
 
     def test_outside_a_chat_the_last_words_are_what_the_owner_reads(self):
         self.finished()
         self.talk(chat=False, last='It is blue. Master Plan: finished the task "Paint the fence blue"')
-        self.assertNotIn('finished: "Paint the fence', said(self.hook("UserPromptSubmit", me=B, prompt="buy soil")))
+        self.assertNotIn("Paint the fence blue · finished", said(self.hook("UserPromptSubmit", me=B, prompt="buy soil")))
 
     def test_the_line_in_other_words_counts_too(self):
         self.finished("Paint the garden fence blue again")
         self.talk("Master Plan: the garden fence is blue again, paint is dry")
-        self.assertNotIn('finished: "Paint the garden', said(self.hook("UserPromptSubmit", me=B, prompt="buy soil")))
+        self.assertNotIn("Paint the garden fence blue again · finished", said(self.hook("UserPromptSubmit", me=B, prompt="buy soil")))
 
     def test_when_nobody_can_know_what_was_posted_nothing_is_repeated(self):
         self.finished()
         self.hook("Stop", me=A)
-        self.assertNotIn('finished: "Paint the fence', said(self.hook("UserPromptSubmit", me=B, prompt="buy soil")))
+        self.assertNotIn("Paint the fence blue · finished", said(self.hook("UserPromptSubmit", me=B, prompt="buy soil")))
 
     def test_a_line_nobody_passes_on_is_given_up_after_three(self):
         self.finished()
         self.talk()
         for me in (B, C):
-            self.assertIn('finished: "Paint the fence', said(self.hook("UserPromptSubmit", me=me, prompt=f"buy soil, {me}")))
+            self.assertIn("Paint the fence blue · finished", said(self.hook("UserPromptSubmit", me=me, prompt=f"buy soil, {me}")))
             self.talk(me=me)
-        self.assertNotIn('finished: "Paint the fence', said(self.hook("UserPromptSubmit", me="claude:session-dddd", prompt="sweep")))
+        self.assertNotIn("Paint the fence blue · finished", said(self.hook("UserPromptSubmit", me="claude:session-dddd", prompt="sweep")))
 
     def test_a_task_opened_again_and_finished_again_is_said_again(self):
         t = self.finished()
@@ -503,9 +504,55 @@ class Task(Case):
         self.write("update tasks set status = 'in_progress' where id = ?", t)
         self.write("insert into plan_events (task_id, action, old_status, new_status, agent, reason, at) values (?, 'claim', 'open', 'in_progress', ?, 'started', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))", t, B)
         step = {"tool_name": "Bash", "tool_response": "ok"}
-        self.assertNotIn("took the task", said(self.hook("PostToolUse", me=A, tool_input={"command": "wp-task claim --id X"}, **step)), "somebody else's")
-        self.assertIn('Master Plan: took the task "Oil the gate"', said(self.hook("PostToolUse", me=B, tool_input={"command": f"wp-task claim --project x --id {t}"}, **step)))
-        self.assertNotIn("took the task", said(self.hook("PostToolUse", me=B, tool_input={"command": f"wp-task claim --project x --id {t}"}, **step)), "once")
+        self.assertNotIn("I'm on it", said(self.hook("PostToolUse", me=A, tool_input={"command": "wp-task claim --id X"}, **step)), "somebody else's")
+        self.assertIn("· Oil the gate · I'm on it", said(self.hook("PostToolUse", me=B, tool_input={"command": f"wp-task claim --project x --id {t}"}, **step)))
+        self.assertNotIn("I'm on it", said(self.hook("PostToolUse", me=B, tool_input={"command": f"wp-task claim --project x --id {t}"}, **step)), "once")
+
+    def test_a_line_that_was_left_out_is_asked_for_once_with_the_same_step(self):
+        t = self.mp("settle", self.ask("paint the fence blue"), "--by", A, "--task", "Paint the fence blue :: it is blue")["tasks"][0]
+        self.mp("claim", t, "--by", A)
+        line = f"📌 {t} · Paint the fence blue · I'm on it"
+        wrote = lambda text, tool="mcp__h__post_message", **i: said(self.hook("PostToolUse", me=A, tool_name=tool, tool_input={"text": text, **i}))
+        self.assertEqual(wrote("", "mcp__r__send_message", message="hello", session_id="cse_1"), "", "a note to somebody who does not write to the owner")
+        self.assertIn(line, wrote("Paint is bought."))
+        self.assertEqual(wrote("Still painting."), "", "once")
+        self.write("delete from gate_blocks where what like 'owed:%'")
+        self.mp("release", t, "--by", A, "--note", "the paint has to dry first")
+        self.mp("claim", t, "--by", A)
+        self.assertEqual(wrote("Painting\n" + line + "\n\n✱ paint", "mcp__h__update_progress_checklist"), "", "it stands in the checklist")
+        self.assertEqual(wrote("Still painting."), "", "it was said")
+        self.mp("done", t, *self.PROOF, *self.HIDDEN, "--by", A)
+        self.assertEqual(wrote("", "mcp__r__send_message", message=f"Dry.\n✅ {t} · Paint the fence blue · finished", session_id="@parent"), "", "the coordinator passes it on")
+
+    def test_a_number_the_owner_writes_brings_the_task(self):
+        t = self.mp("settle", self.ask("paint the fence blue"), "--by", A, "--task", "Paint the fence blue :: it is blue on both sides")["tasks"][0]
+        self.mp("claim", t, "--by", A)
+        for text in (f"what about {t}?", f"מה עם משימה {int(t[2:])}?", f"מה עם {t.lower()}"):
+            told = said(self.hook("UserPromptSubmit", me=B, prompt=text))
+            self.assertIn(f'{t} "Paint the fence blue": in_progress, held by {A}. Done when: it is blue on both sides', told)
+        self.assertNotIn("named these", said(self.hook("UserPromptSubmit", me=B, prompt="what about T-9999?")))
+        self.assertNotIn("named these", said(self.hook("UserPromptSubmit", me=B, prompt="buy 12 sacks")))
+
+    def test_every_part_of_a_message_is_shown_where_it_is_settled(self):
+        r = self.ask("The top is too crowded. In the basket I see only two shops. What about Green Fields? And when it fits, the bakery too. Thanks!")
+        raw = self.run_mp("settle", r, "--by", A, "--task", "The top of the basket has room :: the top is not crowded", "--task", "All shops stand in the basket :: Green Fields too").stdout
+        out = json.loads(raw)
+        self.assertEqual([x[:3] for x in out["asked"]], ["1. ", "2. ", "3. ", "4. "])
+        self.assertEqual(out["asked"][3], "4. And when it fits, the bakery too. Thanks!")
+        self.assertLess(raw.index("the bakery"), 700, "agents cut long answers, so it stands first")
+        one, two = self.ask("a tool that gives the replies a score"), self.ask("and how do we follow whether it gets better?")
+        out = self.mp("settle", one, two, "--by", A, "--task", "A score for the replies :: a reply gets a score")
+        self.assertEqual(out["asked"], [f"1. ({one}) a tool that gives the replies a score", f"2. ({two}) and how do we follow whether it gets better?"])
+        self.assertNotIn("before this message", out["check"])
+        t = out["settled"][0]["tasks"][0]
+        time.sleep(1.1)
+        late = self.ask("run the score for two weeks and then ask me whether to go on")
+        self.assertIn(f"{t} had its goal before this message", self.mp("settle", late, "--by", A, "--link", t)["check"])
+        self.assertEqual(self.mp("show", t)["after_the_goal_was_written"], late)
+        time.sleep(1.1)
+        self.mp("edit", t, "--by", A, "--done-when", "a reply gets a score, for two weeks, and then the owner is asked", "--why", f"{late} adds the two weeks")
+        self.assertNotIn("after_the_goal_was_written", self.mp("show", t))
+        self.assertNotIn("asked", self.mp("settle", self.ask("a red door"), "--by", A, "--task", "A red door :: the door is red"), "nothing to compare in a few words")
 
     def test_a_free_agent_is_offered_one_that_nobody_took(self):
         for text, spec in (("paint the fence blue", "Paint the fence blue :: the street side is blue"), ("buy soil for the garden", "Buy soil for the garden :: four sacks stand in the shed"),

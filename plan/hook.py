@@ -513,6 +513,7 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opene
             rules.carry(conn, e["id"], me)
         taken_from_me = rules.carried_away(conn, me) if me else []
         took = rules.took_elsewhere(conn, me) if me else []
+        about = [x for f in found if f[1] == "typed" for x in rules.named(conn, f[0], me)][:4] if person else []
         news = rules.changed_for(conn, me) if me and rules.on(conn, "worker_hears") else []
         again = rules.show_again(conn) if listed else []
     if again:
@@ -530,10 +531,11 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opene
                      f"For each: {t} link R-… T-… (or none) --by {me} --right or --wrong, with --why \"…\". "
                      f"If you may not or cannot answer here: --cannot, with what you saw in --why, and another conversation is asked. {ONE_BY_ONE} In the same step as other commands of yours, not in one of its own. Nothing to write to the owner.")
     if ended:
-        lines.append("Finished, and nobody told the owner here. " + rules.SAY_IT
-                     + rules.status_line("elsewhere", [rules.title_of(conn, e["id"])[:80] for e in ended], rules.hebrew(conn)))
+        lines.append("Finished, and nobody told the owner here. " + rules.SAY_IT + rules.status_line(conn, "finished", [e["id"] for e in ended]))
     if took:
-        lines.append(rules.SAY_IT + rules.status_line("took", took, rules.hebrew(conn)))
+        lines.append(rules.SAY_IT + rules.status_line(conn, "took", took))
+    if about:
+        lines.append(f"The owner named these tasks (the whole of one: {t} show T-…):\n" + "\n".join(about))
     if taken_from_me:
         lines.append("Another conversation tells the owner that these are finished, so leave that line out of your messages: " + ", ".join(f'"{x}"' for x in taken_from_me))
     if twins:
@@ -659,7 +661,7 @@ def on_stop(conn, me: str, t: str, answer: str = "") -> None:
     rule = lambda e: (re.search(r"`undo (\w+)`", e["reason"]) or ["", e["task_id"]])[1] if e["task_id"] == "-" else e["task_id"]
     # In a claude.ai project the owner sees only what the agent posts there: neither this program's line nor the agent's last words.
     unseen = bool(conn.execute("select 1 from from_chat f join requests r on r.id = f.request_id where r.session = ? union select 1 from from_chat f join request_also a on a.request_id = f.request_id where a.session = ? limit 1", (me, me)).fetchone())
-    news = [e for e in news if unseen or not (says_so(answer, rule(e), e["reason"] or "") or (e["task_id"].startswith("T") and rules.status_line("finished", [rules.title_of(conn, e["task_id"])[:80]], rules.hebrew(conn)) in answer and " was closed " in (e["reason"] or "")))]
+    news = [e for e in news if unseen or not (says_so(answer, rule(e), e["reason"] or "") or (e["task_id"].startswith("T") and rules.status_line(conn, "finished", [e["task_id"]]) in answer and " was closed " in (e["reason"] or "")))]
     # An answered message is only shown, where the program shows it itself: another round of the agent reads the whole conversation again.
     done_on = [e for e in news if gate and not rules.only_answered(e) and (unseen or e["action"] in ("doubt", "not-theirs"))]
     hebrew = rules.hebrew(conn)
@@ -819,7 +821,7 @@ def handle(p: dict) -> None:
     if event == "PostToolUse":
         mark = backup.home() / "seen" / (re.sub(r"[^A-Za-z0-9._-]", "_", me) + ".touch")
         try:
-            if not p.get("shows") and not p.get("took") and time.time() - mark.stat().st_mtime < 300:
+            if not p.get("shows") and not p.get("took") and not p.get("spoke") and time.time() - mark.stat().st_mtime < 300:
                 return
         except OSError:
             pass
@@ -878,7 +880,8 @@ def showed(p: dict) -> str:
     return "a picture" if tool == "post_widget" or sent and PICTURE.search(json.dumps(sent, ensure_ascii=False)) else ""
 
 
-OUR_LINE = re.compile(r"[^\n]*(?:מאסטר פלן|Master Plan)[^\n]*")
+OUR_LINE = re.compile(r"[^\n]*(?:מאסטר פלן|Master Plan|[📌✅][^\n]*[A-Z]-\d)[^\n]*")
+SPOKE = {"post_message": "text", "post_widget": "text", "edit_message": "text", "update_progress_checklist": "text", "send_message": "message"}  # what the owner reads, or the one that writes to them
 CLAIMS = re.compile(r"\b(?:wp-task|plan-db)\b.*\b(?:claim|next)\b", re.S)
 
 
@@ -977,7 +980,8 @@ def on_event(p: dict, event: str, me: str, root: Path, t: str, first: bool) -> N
             with conn:
                 news = rules.changed_for(conn, me) if rules.on(conn, "worker_hears") else []
                 took = rules.took_elsewhere(conn, me)
-            lines = [NEWS + "\n".join(news)] * bool(news) + ([rules.SAY_IT + rules.status_line("took", took, rules.hebrew(conn))] if took else []) + [x for x in [may_wait(conn, me, t, str(p.get("shows") or "")) if rules.rules_on(conn) else ""] if x]
+                forgot = rules.left_out(conn, me, str(p.get("said") or "")) if p.get("spoke") and rules.says_status(conn, me) else ""
+            lines = [NEWS + "\n".join(news)] * bool(news) + ([rules.SAY_IT + rules.status_line(conn, "took", took)] if took else []) + [x for x in [may_wait(conn, me, t, str(p.get("shows") or "")) if rules.rules_on(conn) else "", forgot] if x]
             if lines:
                 context(event, "\n\n".join(lines))
         if event == "SessionStart" and rules.on(conn, "session_start"):
@@ -1006,6 +1010,9 @@ def main() -> int:
         p = whole(json.loads(sys.stdin.read() or "{}"))
         if isinstance(p, dict) and p.get("hook_event_name") == "PostToolUse" and p.get("tool_name"):
             p["shows"] = showed(p)
+            tool, given = str(p["tool_name"]).rsplit("__", 1)[-1], p.get("tool_input") if isinstance(p.get("tool_input"), dict) else {}
+            if tool in SPOKE and (tool != "send_message" or "parent" in (given.get("to"), str(given.get("session_id")).lstrip("@"))):
+                p["spoke"], p["said"] = "yes", our_lines(given.get(SPOKE[tool]))
             p["took"] = "yes" if CLAIMS.search(str((p.get("tool_input") or {}).get("command") or "")) else ""
         if isinstance(p, dict) and p.get("hook_event_name") == "Stop" and (lines := posted(p)) is not None:
             p["posted"], p["ended_with"] = lines, our_lines(p.get("last_assistant_message"))

@@ -680,7 +680,7 @@ def hook(p: dict, root: Path, l: dict, tool: str, first: bool, run) -> None:
     missed = [] if automated or event not in ("UserPromptSubmit", "Stop") else [(i, t) for i, t in h.from_the_conversation(p) if i not in known]
     missed = [(i, remote.shorten(t)) for i, t in missed]
     p = {**p, **{k: remote.shorten(p[k]) for k in ("prompt", "user_prompt") if isinstance(p.get(k), str)}}
-    sent = {k: p[k] for k in ("hook_event_name", "session_id", "prompt", "user_prompt", "agent_id", "delivery", "source", "turn_id", "stop_hook_active", "shows", "took", "posted", "ended_with") if k in p}
+    sent = {k: p[k] for k in ("hook_event_name", "session_id", "prompt", "user_prompt", "agent_id", "delivery", "source", "turn_id", "stop_hook_active", "shows", "took", "posted", "ended_with", "spoke", "said") if k in p}
     op = new_op("hook", me, at=rules.began(), event={**sent, "first": first, "missed": list(dict.fromkeys(t for _, t in missed)), "codex": me.startswith("codex:")}, tool=tool, automated=automated)
     p["missed"] = op["event"]["missed"]
     with one_at_a_time(root, 6):

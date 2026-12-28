@@ -841,20 +841,25 @@ class Chat(test_plan.Elsewhere):
         self.assertEqual(kept()[2][2:4], ("cmsg_AAAAold", None))
         self.mp("compare", "--list=yes", **far)
 
-    def test_the_owner_sees_in_one_line_what_was_taken_and_finished(self):
+    def test_the_owner_sees_in_one_line_what_was_written_taken_and_finished(self):
         self.hook("UserPromptSubmit", prompt="תוסיף כפתור ייצוא לדף")
         said = lambda *a: self.run_mp(*a).stderr
-        first = said("settle", "R-001", "--by", A, "--task", "כפתור ייצוא בדף :: the button is on the page")
-        self.assertEqual(first, "")
-        self.assertEqual(said("claim", "T-001", "--by", A), 'In your next message to the owner, not in one of its own, as it is: מאסטר פלן: לקחתי את המשימה "כפתור ייצוא בדף"\n')
+        first = said("settle", "R-001", "--by", A, "--task", "כפתור ייצוא בדף, גם בטלפון :: the button is on the page")
+        self.assertIn("\n📌 T-001 · כפתור ייצוא בדף · נרשמה, עוד לא התחילה\n", first)
+        took = said("claim", "T-001", "--by", A)
+        self.assertIn("In your next message to the owner, not in one of its own", took)
+        self.assertIn("\n📌 T-001 · כפתור ייצוא בדף · אני על זה\n(In place of the earlier line", took)
         self.assertEqual(said("claim", "T-001", "--by", A), "", "it was theirs already")
-        self.assertNotIn("לקחתי", said("claim", "T-001", "--by", B), "refused, so nobody says they took it")
-        self.assertNotIn("סיימתי", said("done", "T-001", "--by", A, "--checked", "x", "--result", "y"), "refused, so nobody says it is finished")
+        self.assertNotIn("אני על זה", said("claim", "T-001", "--by", B), "refused, so nobody says they took it")
+        self.assertNotIn("הסתיימה", said("done", "T-001", "--by", A, "--checked", "x", "--result", "y"), "refused, so nobody says it is finished")
         r = said("done", "T-001", "--by", A, "--checked", "opened the page and pressed it", "--result", "a file came down", "--evidence", "export.csv 12 KB", "--no-code", "it was there already", "--not-visible", "an inner page")
-        line = 'מאסטר פלן: סיימתי את המשימה "כפתור ייצוא בדף", בלי לבקש ממך לנסות'
-        self.assertIn(line + ". מה נעשה: a file came down (say what was done in Hebrew, in a few plain words) (in place of the earlier line", r)
-        self.assertEqual(r.count("\n"), 1, "one line for one closing")
-        self.assertEqual(self.hook("Stop", last_assistant_message=f"הכפתור כבר היה שם.\n{line}. מה נעשה: הקובץ יורד"), {}, "who wrote it is not asked again, and nobody is stopped for the first line")
+        line = "✅ T-001 · כפתור ייצוא בדף · הסתיימה"
+        self.assertEqual(r.count(line + "\n"), 1, "one line for one closing")
+        self.assertIn("undo T-001", r)
+        self.assertEqual(self.hook("Stop", last_assistant_message=f"הכפתור כבר היה שם.\n{line}"), {}, "who wrote it is not asked again, and nobody is stopped for the first line")
+
+    def test_a_task_that_a_tool_opens_gets_no_line(self):
+        self.assertNotIn("T-001 ·", self.run_mp("add", "Unstable: a test", "--by", "assembly-line", "--key", "unstable-a").stderr)
 
     def test_the_line_says_what_was_done_also_when_the_owner_closed_it(self):
         self.hook("UserPromptSubmit", prompt="add an export button")
@@ -865,8 +870,7 @@ class Chat(test_plan.Elsewhere):
         self.assertNotIn("finished", r, "it waits for the owner's yes")
         self.hook("UserPromptSubmit", prompt="the export button works")
         r = self.run_mp("approve", "T-001", "--by", A, "--request", "R-002", "--words", "the export button works").stderr
-        self.assertIn('Master Plan: finished the task "export button", as you wrote: "the export button works". What was done: a file came down', r)
-        self.assertNotIn("in a few plain words", r, "it is in their language already")
+        self.assertIn('✅ T-001 · export button · finished, as you wrote: "the export button works". To try: press the button', r)
 
     def test_the_status_line_can_be_switched_off_and_is_not_for_a_person(self):
         self.hook("UserPromptSubmit", prompt="add an export button")
