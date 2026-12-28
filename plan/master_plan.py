@@ -1331,6 +1331,8 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
         out.append(f"Open ({len(rows)}), most important first:")
         out += [f"- {r[0]}{' P0' if r[3] == 0 else ''} {line(r[1], 100)}" for r in rows[:limit]]
         out += [f"- and {len(rows) - limit} more in MASTER_PLAN.md"] if len(rows) > limit else []
+    if tooled := [r for r in rows if r[3] >= 10]:
+        out.append(f"Of these, a tool opened {len(tooled)} by itself, so they come after the others: " + ", ".join(f"{r[0]} ({r[2]}) {line(r[1], 60)}" for r in tooled[:3]) + (", ..." if len(tooled) > 3 else ""))
     old = rules.stalled_or_old(conn)
     if old:
         out.append("Not touched for over a week: " + ", ".join(f"{o['id']} {line(o['title'], 50)}" for o in old))

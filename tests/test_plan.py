@@ -345,6 +345,32 @@ class Closing(Case):
         self.assertEqual(self.mp("next", "--by", A)["id"], first)
         self.no("edit", t, "--parent", part, "--by", A, "--why", "a circle of parts", says="part of itself")
 
+    def test_a_tools_own_task_comes_after_the_owners(self):
+        mine = self.ready_task()
+        own = self.mp("add", "An idea of an agent", "--by", A, "--priority", "low")["id"]
+        made = [self.mp("add", f"Unstable test: number {i}", "--by", by, "--priority", "high", "--why", f"key:{key}-{i}")["id"]
+                for i, (by, key) in enumerate((("robot:watch", "x"), ("robot", "x"), ("robotic:s1", "x"), ("import", "unstable-app")))]
+        self.assertEqual(self.mp("tools")["tools"], [])
+        self.assertEqual(self.mp("tools", "robot", "key:unstable-")["open_tasks_after_the_others"], 3)
+        text = (self.root / "MASTER_PLAN.md").read_text(encoding="utf-8")
+        self.assertLess(text.index("An idea of an agent"), text.index("number 0"))
+        self.assertIn("number 0 | P1 |", text)
+        today = self.run_mp("today").stdout
+        self.assertIn(f"a tool opened 3 by itself, so they come after the others: {made[0]} (high)", today)
+        got = [self.mp("next", "--by", A) for _ in range(6)]
+        self.assertEqual([g["id"] for g in got], [made[2], mine, own, made[0], made[1], made[3]])
+        self.assertEqual([g.get("opened_by_tools_waiting") for g in got], [3, 3, 3, 2, 1, None])
+
+    def test_a_tools_task_the_owner_asked_for_is_the_owners(self):
+        self.mp("tools", "robot")
+        t = self.mp("add", "Unstable test: prices", "--by", "robot:watch", "--priority", "high")["id"]
+        low = self.mp("add", "Something small", "--by", A, "--priority", "low")["id"]
+        self.hook("UserPromptSubmit", prompt="please fix the unstable prices test first")
+        self.mp("settle", self.db("select max(id) from requests")[0][0], "--link", t, "--because", "that is the test they mean", "--by", A)
+        self.assertEqual(self.mp("tools")["open_tasks_after_the_others"], 0)
+        self.assertEqual([self.mp("next", "--by", A)["id"] for _ in range(2)], [t, low])
+        self.assertEqual(self.mp("tools", "--none")["tools"], [])
+
     def test_changing_what_is_asked_cancels_the_proof(self):
         t = self.ready_task()
         self.mp("done", t, "--by", A, *self.PROOF, *self.HIDDEN)

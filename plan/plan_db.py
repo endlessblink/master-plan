@@ -248,7 +248,23 @@ def id_order(tid: str) -> str:
 def by_priority(conn) -> str:
     """The order of importance in SQL, with P0 before every other high one."""
     first = "case when exists (select 1 from task_details x where x.task_id = tasks.id and x.priority_raw = 'P0') then 0 else 1 end" if rules.rules_on(conn) else "1"
-    return f"case priority when 'high' then {first} when 'normal' then 2 else 3 end"
+    return f"case when {by_tool(conn)} then 10 else 0 end + case priority when 'high' then {first} when 'normal' then 2 else 3 end"
+
+
+def tools(conn) -> list:
+    """The tools that open tasks by themselves in this list (`tools`): a name (`assembly-line`), or the beginning of the key they give (`key:unstable-`)."""
+    row = conn.execute("select value from plan_meta where key = 'tools'").fetchone()
+    return json.loads(row["value"]) if row else []
+
+
+def by_tool(conn) -> str:
+    """In SQL: a tool opened this task by itself, and no message of the owner is linked to it. It comes after every other task, whatever priority the tool gave it."""
+    q = lambda x: "'" + x.replace("'", "''") + "'"
+    who = [f"substr(coalesce(e.reason, ''), 1, {len(x)}) = {q(x)}" if x.startswith("key:") else f"e.agent = {q(x)} or substr(e.agent, 1, {len(x) + 1}) = {q(x + ':')}" for x in tools(conn)]
+    if not who:
+        return "0"
+    asked = " and not exists (select 1 from request_tasks l join requests r on r.id = l.request_id where l.task_id = tasks.id and r.source in ('typed', 'reported'))" if rules.rules_on(conn) else ""
+    return f"(exists (select 1 from plan_events e where e.task_id = tasks.id and e.action = 'add' and ({' or '.join(who)})){asked})"
 
 
 def next_id(conn: sqlite3.Connection, prefix: str = "T") -> str:
@@ -1375,7 +1391,8 @@ def cmd_next(args, root: Path) -> int:
                 for tid in start_clock:
                     free_lease(conn, tid, now)
         first = {r[0] for r in conn.execute("select task_id from task_details where priority_raw = 'P0'")} if rules.rules_on(conn) else set()
-        cands.sort(key=lambda c: (c[0]["prio"], 0 if c[0]["id"] in first and c[0]["prio"] == 0 else 1, 0 if (c[1] or {}).get("wanted_reason") else 1,
+        tooled = {x[0] for x in conn.execute(f"select id from tasks where {by_tool(conn)}")} if tasks.db_mode else set()
+        cands.sort(key=lambda c: (c[0]["id"] in tooled, c[0]["prio"], 0 if c[0]["id"] in first and c[0]["prio"] == 0 else 1, 0 if (c[1] or {}).get("wanted_reason") else 1,
                                   0 if c[0]["status"] == "open" else 1, id_key(c[0]["id"])))
         if not cands:
             print(json.dumps({"ok": False, "none_free": True, "message": "none free: no open task without a holder, a block "
@@ -1387,6 +1404,8 @@ def cmd_next(args, root: Path) -> int:
             render_markdown(conn, root)
             if rules.rules_on(conn):
                 out = {**out, **rules.pack(conn, root, out["id"])}
+        if waiting := sum(c[0]["id"] in tooled for c in cands[1:]):
+            out["opened_by_tools_waiting"] = waiting
     print(json.dumps(out, ensure_ascii=False))
     return 0
 
@@ -1820,6 +1839,20 @@ def cmd_lease_seconds(args, root: Path) -> int:
     return 0
 
 
+def cmd_tools(args, root: Path) -> int:
+    with open_db(root) as conn:
+        if args.names or args.none:
+            with conn:
+                conn.execute("insert into plan_meta (key, value) values ('tools', ?) on conflict(key) do update set value = excluded.value",
+                             (json.dumps(sorted({n.strip() for n in args.names if n.strip()}), ensure_ascii=False),))
+            if is_db_first(conn):
+                render_markdown(conn, root)
+        names = tools(conn)
+        open_ones = conn.execute(f"select count(*) from tasks where status = 'open' and archived_at is null and {by_tool(conn)}").fetchone()[0]
+    print(json.dumps({"ok": True, "tools": names, "open_tasks_after_the_others": open_ones}, ensure_ascii=False))
+    return 0
+
+
 def cmd_status_cmd(args, root: Path) -> int:
     """Markdown mode: the project's own tool that changes a task's status ({id}, {status} filled in)."""
     with open_db(root) as conn:
@@ -1993,6 +2026,11 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("stale-hours", help="Old name of lease-seconds, in hours")
     p.add_argument("hours", type=float)
     p.set_defaults(fn=lambda a, r: cmd_lease_seconds(argparse.Namespace(seconds=a.hours * 3600), r))
+
+    p = sub.add_parser("tools", help="The tools that open tasks by themselves here, by name or by `key:<beginning>`; such a task comes after all others")
+    p.add_argument("names", nargs="*")
+    p.add_argument("--none", action="store_true", help="no tool: every task by its priority alone")
+    p.set_defaults(fn=cmd_tools)
 
     p = sub.add_parser("status-cmd", help="Markdown mode: the project's own status tool, argv with {id} and {status}")
     p.add_argument("argv", nargs=argparse.REMAINDER)
