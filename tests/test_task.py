@@ -659,6 +659,21 @@ class Task(Case):
         self.assertEqual(self.hook("Stop"), {}, "asked once, and that a tool closed it is no reason for a round")
         self.assertIn("it was closed by assembly-line", self.after_a_step())
 
+    def test_the_one_that_did_the_work_says_it_is_finished_when_a_tool_closed_it(self):
+        self.write("insert or replace into plan_meta (key, value) values ('rule.proof', 'off')")
+        for n, title in ((1, "Paint the fence blue"), (2, "Water the garden")):
+            self.mp("settle", self.ask(f"{title}, please"), "--by", A, "--task", f"{title} :: it is seen there")
+            self.mp("claim", f"T-00{n}", "--by", A)
+            self.write(f"insert into plan_events (task_id, action, old_status, new_status, agent, reason, at) values ('T-00{n}', 'status', 'in_progress', 'done', 'assembly-line', 'live', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))")
+            self.write(f"update tasks set status = 'done', closed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') where id = 'T-00{n}'")
+            self.write(f"update leases set holder = null, token = null where task_id = 'T-00{n}'")
+            if n == 1:
+                self.assertNotIn("✅ T-001", json.dumps(self.hook("UserPromptSubmit", me=B, prompt="what is new here?"), ensure_ascii=False), "the one that did it is still there")
+                self.assertIn("✅ T-001 · Paint the fence blue · finished", self.after_a_step())
+                self.assertNotIn("✅ T-001", self.after_a_step(), "once")
+        self.write("update session_seen set at = strftime('%Y-%m-%dT%H:%M:%SZ', at, '-3 hours') where session = ?", A)
+        self.assertIn("✅ T-002", json.dumps(self.hook("UserPromptSubmit", me=B, prompt="and what else is new?"), ensure_ascii=False), "it ended, so the next one says it")
+
     def working(self):
         self.mp("settle", self.ask("paint the fence blue"), "--by", A, "--task", "Paint the fence blue :: the street side is blue")
         self.mp("claim", "T-001", "--by", A)

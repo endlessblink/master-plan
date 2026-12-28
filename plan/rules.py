@@ -1037,13 +1037,16 @@ def offer_after(conn, by: str) -> dict | None:
     return offer(conn, by, done[0])
 
 
-def finished_elsewhere(conn, limit: int = 3) -> list:
-    """What the owner asked for and another tool closed, so no agent was told to say it here."""
+def finished_elsewhere(conn, me: str, own: bool = False, limit: int = 3) -> list:
+    """What the owner asked for and another tool closed, so no agent was told to say it here. The one that did the work says it, at its next step (`own`).
+    Another one does only when that one was not heard of for a while: in its own conversation the line stands beside other work."""
     import plan_db
-    rows = conn.execute("select distinct t.id, t.title, (select e.agent from plan_events e where e.task_id = t.id and e.new_status = 'done' order by e.id desc limit 1) who from tasks t join request_tasks q on q.task_id = t.id "
+    rows = conn.execute("select distinct t.id, t.title, (select e.agent from plan_events e where e.task_id = t.id and e.new_status = 'done' order by e.id desc limit 1) who, "
+                        "(select e.agent from plan_events e where e.task_id = t.id and e.action = 'claim' order by e.id desc limit 1) did from tasks t join request_tasks q on q.task_id = t.id "
                         "join requests r on r.id = q.request_id where t.status = 'done' and r.source in ('typed', 'reported') and t.closed_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-3 days') and t.closed_at >= r.at "
                         "and not exists (select 1 from gate_blocks g where g.what = 'said:finished:' || t.id) order by t.closed_at").fetchall()
-    return [r for r in rows if r["who"] and plan_db.identity_problem(r["who"])][:limit]
+    awake = {r[0] for r in conn.execute("select session from session_seen where at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)", (QUIET,))}
+    return [r for r in rows if r["who"] and plan_db.identity_problem(r["who"]) and (r["did"] == me or not own and r["did"] not in awake)][:limit]
 
 
 BEGAN, ENDED = re.compile(r"\btook\b|לקחתי|התחלתי|אני על זה|נרשמה|נפתחה|I'm on it|written down|opened again", re.I), re.compile(r"✅|finish|\bdone\b|complet|סיימ|הסתיימ|בוצע|הושל", re.I)
