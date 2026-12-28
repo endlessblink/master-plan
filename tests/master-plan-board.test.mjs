@@ -1,4 +1,4 @@
-// S2.123, his words R-36538 "אני רוצה שכמה סוכנים יוכלו לעבוד במקביל בביטחון בלי לדרוס אחד את השני" and R-36715 ("סוכן אחד בכל פעם":
+// S2.123, R-36538 (several agents side by side, none overwrites another) and R-36715 (one agent at a time:
 // the main checkout is claimable like any worktree). Phase 1: what an agent holds is a stored claim on its project's board, written only
 // through the door. The board is found from the repo itself (any project, not only this one) and lives where no stash, checkout or
 // reset can remove it. 28 Nov showed why: nothing recorded who held coach-record while three other agents changed it.

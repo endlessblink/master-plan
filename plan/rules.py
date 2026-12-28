@@ -936,15 +936,18 @@ def hand_out_copies(conn, session: str, limit: int = 2) -> list[dict]:
     return out
 
 
-def changed_for(conn, by: str) -> list[str]:
+def changed_for(conn, by: str, at_end: bool = False) -> list[str]:
     """What others did to the tasks this conversation took and has not finished, each once: what is asked was changed, the owner wrote about it,
     it was cancelled, closed or taken over. Merged changes are one line, however many."""
+    import plan_db
     out, merged = [], []
     for tid, since, at in conn.execute("select e.task_id, max(e.id), max(e.at) from plan_events e where e.agent = ? and e.action in ('claim', 'take') and e.at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 days') "
                                        "and not exists (select 1 from plan_events x where x.task_id = e.task_id and x.agent = e.agent and x.id > e.id and (x.action in ('release', 'handoff') or x.new_status in ('done', 'dropped'))) group by e.task_id", (by,)).fetchall():
         news = []
         for e in conn.execute("select id, action, new_status, agent, reason from plan_events where task_id = ? and id > ? and agent != ? and (action in ('edit', 'claim', 'take', 'merged') "
                               "or action = 'status' and new_status in ('done', 'dropped', 'blocked', 'open')) order by id", (tid, since, by)).fetchall():
+            if at_end and e["new_status"] == "done" and plan_db.identity_problem(e["agent"]):
+                continue  # a tool closed it when it went live: no reason for another round, and the next message or step brings it
             if mark(conn, by, f"news:{e['id']}") > 1:
                 continue
             why = " ".join((e["reason"] or "").split())[:200]
@@ -993,9 +996,11 @@ def offer(conn, by: str, after: str) -> dict | None:
 
 
 def offer_after(conn, by: str) -> dict | None:
-    """The same, for one that finished with another tool: once for each task it finished in the last hour."""
-    done = conn.execute("select task_id from plan_events e where agent = ? and new_status = 'done' and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour') "
-                        "and not exists (select 1 from gate_blocks g where g.session = ? and g.what = 'after:' || e.task_id) order by id desc limit 1", (by, by)).fetchone() if on(conn, "offer") else None
+    """The same, for one that finished with another tool, or whose task a tool closed when it went live: once for each task it finished in the last hour."""
+    held = ("exists (select 1 from plan_events c where c.task_id = e.task_id and c.id < e.id and c.agent = ? and c.action in ('claim', 'take') "
+            "and not exists (select 1 from plan_events x where x.task_id = c.task_id and x.id > c.id and x.id < e.id and x.action in ('claim', 'take', 'release', 'handoff')))")
+    done = conn.execute(f"select task_id from plan_events e where (agent = ? or {held}) and new_status = 'done' and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour') "
+                        "and not exists (select 1 from gate_blocks g where g.session = ? and g.what = 'after:' || e.task_id) order by id desc limit 1", (by, by, by)).fetchone() if on(conn, "offer") else None
     if not done:
         return None
     mark(conn, by, f"after:{done[0]}")

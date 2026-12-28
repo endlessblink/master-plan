@@ -138,18 +138,31 @@ class Task(Case):
     def test_the_holder_is_asked_in_the_same_step_when_it_shows_something(self):
         t = self.mp("settle", self.ask("a new menu"), "--by", A, "--task", "A new menu :: it is live")["tasks"][0]
         shot = lambda tool="mcp__x__SendUserFile", me=A, **i: said(self.hook("PostToolUse", me=me, tool_name=tool, tool_input=i or {"files": ["/tmp/private/menu.png"]}))
-        self.assertEqual(shot(), "", "it holds nothing")
+        self.assertEqual(shot(me=B), "", "it holds nothing and opened nothing")
         self.mp("claim", t, "--by", A)
         self.assertEqual(shot(files=["/tmp/list.csv"]), "", "no picture")
         self.assertEqual(shot("Bash", command="ls menu.png"), "")
         text = shot()
-        self.assertIn(f"you showed the owner a picture and you hold {t}", text)
+        self.assertIn(f"you showed the owner a picture and you hold or opened {t}", text)
         self.assertIn("ask T-", text)
         self.assertEqual((shot(), self.state(t)), ("", "in_progress"), "once for each message of the owner, and nothing is changed")
         self.assertNotIn("private", str(self.db("select reason from plan_events")))
         self.ask("and a new clock")
         self.assertIn("a card", shot("AskUserQuestion", questions=[{"question": "which one?"}]))
         self.assertEqual(shot(me=B), "")
+
+    def test_the_one_that_opened_a_task_and_shows_designs_without_taking_it_is_asked_too(self):
+        t = self.mp("settle", self.ask("a view of the month"), "--by", A, "--task", "A view of the month :: the chosen design is live")["tasks"][0]
+        other = self.mp("settle", self.ask("a clock", B), "--by", B, "--task", "A clock :: it is live")["tasks"][0]
+        shot = lambda me: said(self.hook("PostToolUse", me=me, tool_name="mcp__x__SendUserFile", tool_input={"files": ["/tmp/one.png"]}))
+        text = shot(A)
+        self.assertIn(t, text)
+        self.assertNotIn(other, text)
+        self.assertEqual(shot(A), "", "once for each message of the owner")
+        self.mp("claim", other, "--by", A)
+        self.assertEqual(shot(B), "", "somebody holds it, and that one is asked")
+        self.mp("ask", t, "--by", A, "--what", "three designs of the month", "--at", "one.png")
+        self.assertNotEqual(self.state(t), "open")
 
     def test_a_merged_change_waits_for_a_check_and_closes_nothing(self):
         sys.path.insert(0, str(PLAN))
@@ -516,6 +529,22 @@ class Task(Case):
         out = self.hook("Stop")
         self.assertIn("T-001: Paint the fence blue", out["reason"])
         self.assertEqual(self.hook("Stop"), {}, "asked once")
+
+    def test_one_whose_task_was_closed_when_it_went_live_is_offered_the_next(self):
+        self.mp("settle", self.ask("paint the fence blue"), "--by", A, "--task", "Paint the fence blue :: the street side is blue")
+        self.write("update tasks set created_at = strftime('%Y-%m-%dT%H:%M:%SZ', created_at, '-20 minutes')")
+        t = self.ready_task("One")
+        self.write("insert or replace into plan_meta (key, value) values ('rule.proof', 'off')")
+        self.mp("claim", t, "--by", C)
+        self.mp("release", t, "--by", C, "--note", "not mine")
+        self.mp("claim", t, "--by", A)
+        self.write(f"insert into plan_events (task_id, action, old_status, new_status, agent, reason, at) values ('{t}', 'status', 'in_progress', 'done', 'assembly-line', 'live', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))")
+        self.write("update tasks set status = 'done' where id = ?", t)
+        self.write("update leases set holder = null, token = null where task_id = ?", t)
+        self.assertEqual(self.hook("Stop", me=C), {}, "it gave the task back before")
+        self.assertIn("T-001: Paint the fence blue", self.hook("Stop")["reason"])
+        self.assertEqual(self.hook("Stop"), {}, "asked once, and that a tool closed it is no reason for a round")
+        self.assertIn("it was closed by assembly-line", self.after_a_step())
 
     def working(self):
         self.mp("settle", self.ask("paint the fence blue"), "--by", A, "--task", "Paint the fence blue :: the street side is blue")

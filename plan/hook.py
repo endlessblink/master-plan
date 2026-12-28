@@ -669,7 +669,7 @@ def on_stop(conn, me: str, t: str, answer: str = "") -> None:
         with conn:
             for x in links:
                 rules.pass_link_on(conn, x[0], x[1], me)
-            news = rules.changed_for(conn, me) if gate and rules.on(conn, "worker_hears") else []
+            news = rules.changed_for(conn, me, at_end=True) if gate and rules.on(conn, "worker_hears") else []
             free = rules.offer_after(conn, me) if gate and not mine_now and not news else None
         if news:
             first = "מאסטר פלן: משהו השתנה במשימה שהסוכן עובד עליה, אז הוא קורא את זה לפני שהוא מסיים. אין לך מה לעשות." if hebrew else "Master Plan: something changed in a task this agent works on, so it reads that before it finishes. Nothing for you to do."
@@ -920,11 +920,14 @@ def may_wait(conn, me: str, t: str, what: str) -> str:
         return ""
     last = conn.execute("select id from requests where session = ? and source = 'typed' order by rowid desc limit 1", (me,)).fetchone()
     held = conn.execute("select t.id, t.title from leases l join tasks t on t.id = l.task_id where l.holder = ? and t.status = 'in_progress' order by l.claimed_at desc", (me,)).fetchall()
+    # designs are often shown before anybody takes the task: the one that opened it is asked too, or it stays free to build
+    mine = conn.execute("select t.id, t.title from tasks t where t.status = 'open' and t.archived_at is null and exists (select 1 from plan_events e where e.task_id = t.id and e.action = 'add' and e.agent = ? "
+                        "and cast(strftime('%s', e.at) as integer) > cast(strftime('%s','now') as integer) - 86400) and not exists (select 1 from leases l where l.task_id = t.id and l.holder is not null) order by t.rowid desc", (me,)).fetchall()
     with conn:
-        held = [h for h in held if rules.mark(conn, me, f"shows:{h[0]}:{last[0] if last else ''}") == 1]
+        held = [h for h in [*held, *mine] if rules.mark(conn, me, f"shows:{h[0]}:{last[0] if last else ''}") == 1]
         for h in held:
             rules.event(conn, h[0], "showed", None, None, me, f"the owner was shown {what} while this was worked on")
-    return (f"Master Plan: you showed the owner {what} and you hold " + "; ".join(f"{h[0]} \"{plan_db.one_line(h[1], 80)}\"" for h in held[:4])
+    return (f"Master Plan: you showed the owner {what} and you hold or opened " + "; ".join(f"{h[0]} \"{plan_db.one_line(h[1], 80)}\"" for h in held[:4])
             + f". If one of them waits for the owner's choice or yes before it is built: {t} ask T-… --by {me} --what \"what you showed\" --at \"its link, card or file\". "
             "If it only shows what is done, or asks about something else, do nothing.") if held else ""
 

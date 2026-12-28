@@ -178,7 +178,7 @@ class Shared(Case):
         self.no("import", "--by", A, says="on the server")
 
     def test_a_tap_on_the_board_is_taken_back_by_the_one_who_made_it(self):
-        host = {"PLAN_DB_HOST": "1", "PLAN_DB_CLOSERS": "assembly-line,noam"}
+        host = {"PLAN_DB_HOST": "1", "PLAN_DB_CLOSERS": "assembly-line,dana"}
         now = lambda t: self.there("select status from tasks where id = ?", t)[0][0]
         c = sqlite3.connect(self.tmp / "server" / "projects" / "shop" / ".watchpost" / "db.sqlite")
         c.executemany("insert or replace into plan_meta values (?, ?)", [("rule.proof", "off"), ("rule.own_proof", "on")])  # as in a project where a release line closes tasks
@@ -186,19 +186,19 @@ class Shared(Case):
         c.close()
         for to in ("done", "dropped"):
             t = self.mp("add", f"Tapped {to}", "--by", "watchpost-api", "--why", f"key:tap-{to} x", env=host)["id"]
-            self.mp("status", t, to, "--by", "noam", "--why", "a tap", env=host)
+            self.mp("status", t, to, "--by", "dana", "--why", "a tap", env=host)
             self.no("undo", t, "--by", "assembly-line", env=host, says="was not closed by assembly-line")
-            self.assertEqual((self.mp("undo", t, "--by", "noam", env=host)["status"], now(t)), ("open", "open"))
-            self.no("undo", t, "--by", "noam", env=host, says="something happened to it since")
+            self.assertEqual((self.mp("undo", t, "--by", "dana", env=host)["status"], now(t)), ("open", "open"))
+            self.no("undo", t, "--by", "dana", env=host, says="something happened to it since")
         self.mp("status", t, "in_progress", "--by", A, "--why", "started", env=host)
-        self.mp("status", t, "done", "--by", "noam", "--why", "a tap", env=host)
-        self.assertEqual(self.mp("undo", t, "--by", "noam", env=host)["kept_for"], A)
+        self.mp("status", t, "done", "--by", "dana", "--why", "a tap", env=host)
+        self.assertEqual(self.mp("undo", t, "--by", "dana", env=host)["kept_for"], A)
         self.no("claim", t, "--by", B, env=host, says="was handed to")
         self.mp("claim", t, "--by", A, env=host)
         self.same()
 
     def test_a_tool_opens_a_task_with_its_text_and_what_it_waits_for(self):
-        host = {"PLAN_DB_HOST": "1", "PLAN_DB_CLOSERS": "assembly-line,noam"}
+        host = {"PLAN_DB_HOST": "1", "PLAN_DB_CLOSERS": "assembly-line,dana"}
         t = self.mp("add", "Second step", "--by", "factory:shop-line", "--why", "planned", "--details=All of it\nin two lines", f"--depends-on={self.first}", env=host)["id"]
         self.assertEqual(self.there("select d.details, w.depends_on from task_details d join deps w on w.task_id = d.task_id where d.task_id = ?", t), [("All of it\nin two lines", self.first)])
         self.no("add", "Third", "--by", "factory:shop-line", "--depends-on=T-999", env=host, says="no such task to wait for: T-999")
@@ -211,7 +211,7 @@ class Shared(Case):
         """Watchpost and the release line hand their writes over: one list, with the rules of the host application for closing."""
         entry = json.loads((self.tmp / "home" / "config.json").read_text(encoding="utf-8"))["shared"][str(self.root)]["command"]
         self.assertEqual(Path(entry), PLAN / "mp.py")
-        host = {"PLAN_DB_HOST": "1", "PLAN_DB_CLOSERS": "assembly-line,noam"}
+        host = {"PLAN_DB_HOST": "1", "PLAN_DB_CLOSERS": "assembly-line,dana"}
         t = self.mp("add", "From the board", "--by", "watchpost-api", "--why", "key:board-1 x", env=host)["id"]
         self.assertEqual(self.there("select title, status from tasks where id = ?", t), [("From the board", "open")])
         f = self.tmp / "codex" / "sessions" / "2026" / "12" / "28" / "rollout-x-run-0001.jsonl"
@@ -237,7 +237,7 @@ class Shared(Case):
         c.close()
         self.mp("status", t, "done", "--by", "assembly-line", "--why", "merged and live", env=host)
         self.no("status", self.first, "done", "--by", "assembly-line", "--why", "without the host", says="held by")
-        self.mp("status", self.first, "dropped", "--by", "noam", "--why", "cancelled with a tap", env=host)
+        self.mp("status", self.first, "dropped", "--by", "dana", "--why", "cancelled with a tap", env=host)
         self.assertEqual(self.there("select status from tasks where id != ? order by id", d[0]), [("dropped",), ("done",)])
         self.same()
 
