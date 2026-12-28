@@ -517,6 +517,22 @@ class Task(Case):
         self.assertIn("T-001: Paint the fence blue", out["reason"])
         self.assertEqual(self.hook("Stop"), {}, "asked once")
 
+    def test_one_whose_task_was_closed_when_it_went_live_is_offered_the_next(self):
+        self.mp("settle", self.ask("paint the fence blue"), "--by", A, "--task", "Paint the fence blue :: the street side is blue")
+        self.write("update tasks set created_at = strftime('%Y-%m-%dT%H:%M:%SZ', created_at, '-20 minutes')")
+        t = self.ready_task("One")
+        self.write("insert or replace into plan_meta (key, value) values ('rule.proof', 'off')")
+        self.mp("claim", t, "--by", C)
+        self.mp("release", t, "--by", C, "--note", "not mine")
+        self.mp("claim", t, "--by", A)
+        self.write(f"insert into plan_events (task_id, action, old_status, new_status, agent, reason, at) values ('{t}', 'status', 'in_progress', 'done', 'assembly-line', 'live', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))")
+        self.write("update tasks set status = 'done' where id = ?", t)
+        self.write("update leases set holder = null, token = null where task_id = ?", t)
+        self.assertEqual(self.hook("Stop", me=C), {}, "it gave the task back before")
+        self.assertIn("T-001: Paint the fence blue", self.hook("Stop")["reason"])
+        self.assertEqual(self.hook("Stop"), {}, "asked once, and that a tool closed it is no reason for a round")
+        self.assertIn("it was closed by assembly-line", self.after_a_step())
+
     def working(self):
         self.mp("settle", self.ask("paint the fence blue"), "--by", A, "--task", "Paint the fence blue :: the street side is blue")
         self.mp("claim", "T-001", "--by", A)

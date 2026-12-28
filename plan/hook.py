@@ -669,7 +669,7 @@ def on_stop(conn, me: str, t: str, answer: str = "") -> None:
         with conn:
             for x in links:
                 rules.pass_link_on(conn, x[0], x[1], me)
-            news = rules.changed_for(conn, me) if gate and rules.on(conn, "worker_hears") else []
+            news = rules.changed_for(conn, me, at_end=True) if gate and rules.on(conn, "worker_hears") else []
             free = rules.offer_after(conn, me) if gate and not mine_now and not news else None
         if news:
             first = "מאסטר פלן: משהו השתנה במשימה שהסוכן עובד עליה, אז הוא קורא את זה לפני שהוא מסיים. אין לך מה לעשות." if hebrew else "Master Plan: something changed in a task this agent works on, so it reads that before it finishes. Nothing for you to do."
