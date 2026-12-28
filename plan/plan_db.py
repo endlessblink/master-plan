@@ -1146,6 +1146,11 @@ def cmd_add(args, root: Path) -> int:
                 render_markdown(conn, root)
             print(json.dumps({"ok": True, "id": tid, "status": status, "joined": f"{tid} is the open task of the earlier attempts at {subject}; this attempt is a line in it"}, ensure_ascii=False))
             return 0
+        waits = [d.strip() for d in args.depends_on.split(",") if d.strip()]
+        if unknown := [d for d in waits if not conn.execute("select 1 from tasks where id = ?", (d,)).fetchone()]:
+            raise rules.Refused(f"refused: no such task to wait for: {', '.join(unknown)}")
+        if args.details.strip() and not rules.rules_on(conn):
+            raise rules.Refused("refused: a task's text is kept in a project whose tasks Master Plan keeps")
         tid = next_id(conn)
         with conn:
             conn.execute(
@@ -1156,6 +1161,9 @@ def cmd_add(args, root: Path) -> int:
                 "insert into plan_events (task_id, action, old_status, new_status, agent, reason, at) values (?, 'add', null, ?, ?, ?, ?)",
                 (tid, args.status, args.by, args.why, ts),
             )
+            conn.executemany("insert or ignore into deps (task_id, depends_on) values (?, ?)", [(tid, d) for d in waits])
+            if args.details.strip():
+                rules.set_details(conn, tid, details=args.details.strip())
             if args.opener and rules.rules_on(conn):
                 rules.keep_attempt(conn, tid, args, subject, conn.execute("select last_insert_rowid()").fetchone()[0], ts)
             if args.status == "in_progress":
@@ -1891,6 +1899,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--status", default="open", choices=VALID_STATUSES)
     p.add_argument("--by", required=True)
     p.add_argument("--why", default="added")
+    p.add_argument("--details", default="", help="what to do, in full")
+    p.add_argument("--depends-on", default="", help="ids of tasks it waits for, separated by commas")
     p.add_argument("--opener", help="the agent session that opened it; kept beside the task, it does not hold it")
     p.add_argument("--opened-in", help="the folder inside the project where that session works")
     p.add_argument("--program", action="store_true", help="that session is a program's run, not a conversation")

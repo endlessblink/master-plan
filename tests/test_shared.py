@@ -197,6 +197,16 @@ class Shared(Case):
         self.mp("claim", t, "--by", A, env=host)
         self.same()
 
+    def test_a_tool_opens_a_task_with_its_text_and_what_it_waits_for(self):
+        host = {"PLAN_DB_HOST": "1", "PLAN_DB_CLOSERS": "assembly-line,noam"}
+        t = self.mp("add", "Second step", "--by", "factory:shop-line", "--why", "planned", "--details=All of it\nin two lines", f"--depends-on={self.first}", env=host)["id"]
+        self.assertEqual(self.there("select d.details, w.depends_on from task_details d join deps w on w.task_id = d.task_id where d.task_id = ?", t), [("All of it\nin two lines", self.first)])
+        self.no("add", "Third", "--by", "factory:shop-line", "--depends-on=T-999", env=host, says="no such task to wait for: T-999")
+        u = self.mp("add", "The idea", "--by", "factory:shop-line", env=host)["id"]
+        self.mp("edit", u, f"--after={t}", "--by", "factory:shop-line", "--why", "it waits for it", env=host)
+        self.assertEqual(self.there("select depends_on from deps where task_id = ?", u), [(t,)])
+        self.same()
+
     def test_a_board_on_this_computer_writes_through_the_same_command(self):
         """Watchpost and the release line hand their writes over: one list, with the rules of the host application for closing."""
         entry = json.loads((self.tmp / "home" / "config.json").read_text(encoding="utf-8"))["shared"][str(self.root)]["command"]
