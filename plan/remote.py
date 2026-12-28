@@ -22,7 +22,7 @@ from pathlib import Path
 
 import backup
 
-HOOK_FIELDS = ("hook_event_name", "session_id", "prompt", "user_prompt", "turn_id", "agent_id", "stop_hook_active", "source", "shows")
+HOOK_FIELDS = ("hook_event_name", "session_id", "prompt", "user_prompt", "turn_id", "agent_id", "stop_hook_active", "source", "shows", "took", "posted", "ended_with")
 TIMEOUT = float(os.environ.get("MASTER_PLAN_HOOK_WAIT") or 8)  # the program ends a hook after 20 s; the tests give a slow computer more
 LONGEST = 4_000_000  # letters of one message; the server takes no more than this in one request
 
