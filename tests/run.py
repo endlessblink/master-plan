@@ -1,7 +1,9 @@
 """python tests/run.py [JOBS] [PART/PARTS] [module[.Class[.test]] ...]: every test in a process of its own, several at once. Without names: all of them."""
 import os
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -19,14 +21,29 @@ def ids(suite):
             yield t.id()
 
 
+LONGEST = 240
+ONE = ("import faulthandler, sys, unittest; faulthandler.dump_traceback_later(float(sys.argv[2]) - 10); "  # where it stands, just before it is stopped
+       "unittest.main(module=None, argv=['test', sys.argv[1]])")
+
+
 def run(name: str):
     start = time.monotonic()
-    try:
-        r = subprocess.run([sys.executable, "-m", "unittest", name], cwd=HERE, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240,
-                           env={**os.environ, "PYTHONUTF8": "1"})  # for the test itself; the programs it starts get the computer's own setting (test_plan.Case)
-        return name, r.returncode, r.stdout + r.stderr, time.monotonic() - start
-    except subprocess.TimeoutExpired as e:
-        return name, 9, f"stopped after {e.timeout} seconds", time.monotonic() - start
+    # Into a file and not a pipe: a program that a test left behind keeps a pipe open, and on Windows the wait for its end has no end.
+    with tempfile.TemporaryFile() as f:
+        p = subprocess.Popen([sys.executable, "-c", ONE, name, str(LONGEST)], cwd=HERE, stdin=subprocess.DEVNULL, stdout=f, stderr=f, start_new_session=True,
+                             env={**os.environ, "PYTHONUTF8": "1"})  # for the test itself; the programs it starts get the computer's own setting (test_plan.Case)
+        late = ""
+        try:
+            code = p.wait(LONGEST)
+        except subprocess.TimeoutExpired:
+            code, late = 9, f"\nstopped after {LONGEST} seconds"
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+        f.seek(0)
+        return name, code, f.read().decode("utf-8", "replace") + late, time.monotonic() - start
 
 
 def main(argv: list) -> int:
