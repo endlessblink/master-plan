@@ -793,6 +793,22 @@ class Elsewhere(Case):
         self.mp("door", "--remove-key", "cloud")
         self.no("today", says="key was refused", env=self.far, cwd=self.away)
 
+    def test_another_projects_key_writes_nothing_says_so_and_the_message_is_kept_for_the_right_one(self):
+        other = self.tmp / "other"
+        other.mkdir()
+        subprocess.run(["git", "-C", str(other), "init", "-q"], check=True, env=self.env)
+        self.mp("start", cwd=other)
+        self.mp("setup", "--channel", OTHER, "--root", str(other))
+        count = lambda root: sqlite3.connect(root / ".watchpost" / "db.sqlite").execute("select count(*) from requests").fetchone()[0]
+        was, wrong = count(self.root), {"MASTER_PLAN_KEY": self.key}
+        first = wake("a print button there", "cmsg_" + OTHER[5:] + "m1", OTHER)
+        self.assertIn("NOT in the task list", json.dumps([self.there("UserPromptSubmit", env=wrong, prompt=first), self.there("Stop", env=wrong)]))
+        self.no("report", "--message", "cmsg_" + OTHER[5:] + "m1", "--text", "a print button there", says="written in another project", env={**self.far, **wrong}, cwd=self.away)
+        self.assertEqual((count(self.root), count(other)), (was, 0))
+        right = {"MASTER_PLAN_KEY": self.mp("door", "--new-key", "second", "--channel", OTHER)["key"]}
+        self.there("UserPromptSubmit", env=right, prompt=wake("and a search box", "cmsg_" + OTHER[5:] + "m2", OTHER))
+        self.assertEqual((count(self.root), count(other)), (was, 2))
+
     def ask(self, method="POST", path="/run", key=None, came_from="203.0.113.5", proto="https", **body):
         head = {"X-Forwarded-For": came_from, "X-Forwarded-Proto": proto, **({"Authorization": f"Bearer {key}"} if key else {})}
         req = urllib.request.Request(self.url + path, json.dumps(body).encode() if method == "POST" else None, head, method=method)
@@ -869,7 +885,7 @@ class Elsewhere(Case):
         self.assertEqual(last(), [("cloud", "active", "today", mine, True, 200)])
         away = {"MASTER_PLAN_HOME": str(self.tmp / "far2"), "CLAUDE_CODE_SESSION_ID": "another-one-1"}
         self.there("UserPromptSubmit", me="claude:another-one-1", env=away, prompt=wake("theirs", "cmsg_BBBBm1", OTHER))
-        self.assertEqual(last(), [("cloud", "active", "UserPromptSubmit", theirs, False, 200)])
+        self.assertEqual(last(), [("cloud", "active", "UserPromptSubmit", theirs, False, 403)])
         self.there("UserPromptSubmit", me="claude:another-one-2", env=away, prompt=wake("nobody's", "cmsg_CCCCm1", "chan_CCCC"))
         self.assertEqual(last(), [("cloud", "active", "UserPromptSubmit", None, True, 200)])
         self.no("today", says="not connected", env={**self.far, **away}, cwd=self.away)

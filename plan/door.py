@@ -216,6 +216,9 @@ def do_run(p: dict, allowed: list) -> dict:
     root = session_root(me, allowed)
     if not root and argv[0] == "report" and len(allowed) == 1:  # a place without hooks; the key says which project, and a reported message approves nothing
         import master_plan
+        about = next((argv[i + 1] if a == "--message" else a.split("=", 1)[1] for i, a in enumerate(argv) if a.startswith("--message=") or a == "--message" and argv[i + 1:]), "")
+        if about.startswith("cmsg_") and allowed[0].startswith("chan_") and not about[5:].startswith(allowed[0][5:]):  # a message's id begins with its project's
+            return {"code": 2, "err": "refused: that message was written in another project, and the key used here does not open that one. Nothing was recorded\n"}
         root = (master_plan.config().get("channels") or {}).get(allowed[0])
     if not root:
         return {"code": 2, "err": "refused: this conversation is not connected to a project here\n"}
@@ -366,6 +369,8 @@ class Door(BaseHTTPRequestHandler):
             else:
                 self.what = {"what": first if known else "refused command" if argv else str(p.get("hook_event_name"))[:30], "session": me[-12:]}
             self.what["list"], self.opened = meant(self.path.rsplit("/", 1)[-1], p, allowed)
+            if do is do_hook and not self.opened and p.get("hook_event_name") == "UserPromptSubmit":  # a connected project, and another project's key: say so, and the message is kept there until the key is right
+                return self.answer(403, {"error": "project"})
             self.answer(200, do(p, allowed))
         except NotHere:
             self.answer(404, {"error": "project"})
