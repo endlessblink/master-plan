@@ -939,6 +939,9 @@ def waiting_sections(conn: sqlite3.Connection) -> list[str]:
     looks = rules.waits_for_word(conn)
     if looks:
         out += [f"## Designs that wait for your word ({len(looks)})", ""] + [f"- **{w['task_id']}** {one_line(w['title'])}. {one_line(w['what'], 200)}: {one_line(w['seen_at'], 300)}" for w in looks] + [""]
+    merged = rules.waits_for_check(conn)
+    if merged:
+        out += [f"## Merged, waiting for a check ({len(merged)})", ""] + [f"- **{m['id']}** {one_line(m['title'])}: {m['url']} ({m['at'][:10]})" for m in merged] + [""]
     reqs = rules.open_requests(conn)
     if reqs:
         out += [f"## Your messages that are not a task yet ({len(reqs)})", ""] + [f"- **{r['id']}** ({r['at'][:16]}) {one_line(r['text'], 300)}" for r in reqs] + [""]
@@ -1163,6 +1166,25 @@ def cmd_add(args, root: Path) -> int:
         if is_db_first(conn):
             render_markdown(conn, root)
     print(json.dumps({"ok": True, "id": tid, "status": args.status}, ensure_ascii=False))
+    return 0
+
+
+def cmd_merged(args, root: Path) -> int:
+    """Merged pull requests and the tasks each one names, as `merged.py` reads them. The same one twice changes nothing."""
+    new = []
+    with open_db(root) as conn:
+        if not rules.rules_on(conn):
+            raise rules.Refused("refused: this works in a project whose tasks Master Plan keeps")
+        with conn:
+            for p in json.loads(args.found):
+                for tid in p["tasks"]:
+                    t = conn.execute("select status from tasks where id = ? and status in ('open', 'in_progress', 'blocked')", (tid,)).fetchone()
+                    if t and conn.execute("insert or ignore into merges (task_id, url, title, sha, at) values (?, ?, ?, ?, ?)", (tid, p["url"], p["title"][:200], p["sha"], p["at"])).rowcount:
+                        log_event(conn, tid, "merged", None, None, args.by, f"{p['title'][:120]} {p['url']}", now_iso())
+                        new.append(tid)
+        if new and is_db_first(conn):
+            render_markdown(conn, root)
+    print(json.dumps({"ok": True, "new": new}, ensure_ascii=False))
     return 0
 
 
@@ -1869,6 +1891,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--opened-in", help="the folder inside the project where that session works")
     p.add_argument("--program", action="store_true", help="that session is a program's run, not a conversation")
     p.set_defaults(fn=cmd_add)
+
+    p = sub.add_parser("merged", help="Note the merged pull requests and the tasks they name (merged.py calls it)")
+    p.add_argument("found")
+    p.add_argument("--by", required=True)
+    p.set_defaults(fn=cmd_merged)
 
     p = sub.add_parser("attempts", help="Keep a program's repeated attempts at one subject in one task, by the folder it runs in: out/*/{what}/*")
     p.add_argument("pattern", nargs="?")

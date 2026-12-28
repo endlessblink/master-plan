@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_plan import A, B, Case  # noqa: E402
+from test_plan import A, B, PLAN, Case  # noqa: E402
 
 C = "claude:session-cccc"
 
@@ -150,6 +150,25 @@ class Task(Case):
         self.ask("and a new clock")
         self.assertIn("a card", shot("AskUserQuestion", questions=[{"question": "which one?"}]))
         self.assertEqual(shot(me=B), "")
+
+    def test_a_merged_change_waits_for_a_check_and_closes_nothing(self):
+        sys.path.insert(0, str(PLAN))
+        import merged
+        t = self.mp("settle", self.ask("a new menu"), "--by", A, "--task", "A new menu :: it is live")["tasks"][0]
+        self.mp("claim", t, "--by", A)
+        (self.tmp / "home" / "seen").mkdir(parents=True, exist_ok=True)
+        pull = lambda n, body, at="2099-01-01T00:00:00Z": {"url": f"https://example.com/pull/{n}", "title": f"Change {n}", "body": body, "mergedAt": at, "mergeCommit": {"oid": "a" * 40}}
+        found = merged.found([pull(1, f"text\nWatchpost: project#{t} gen 2"), pull(2, f"Watchpost: other#{t} gen 1"), pull(3, f"see {t}"), pull(4, "Watchpost: project#T-999"), pull(5, f"Task: {t}", None)], "project")
+        self.assertEqual([(p["url"][-1], p["tasks"]) for p in found], [("1", [t]), ("4", ["T-999"])])
+        tell = lambda: self.mp("merged", json.dumps(found), "--by", merged.BY)["new"]
+        self.assertEqual((tell(), tell()), ([t], []))
+        self.assertIn("its change was merged", self.after_a_step())
+        plan = lambda: (self.root / "MASTER_PLAN.md").read_text(encoding="utf-8")
+        self.assertNotIn("waiting for a check", plan(), "its agent is at work on it")
+        self.mp("release", t, "--by", A, "--note", "merged")
+        self.assertEqual(self.state(t), "open")
+        self.assertIn("Merged, waiting for a check (1)", plan())
+        self.assertIn(f"nobody has checked it since (1)", self.mp("today", "--by", B))
 
     def run_adds(self, n, subject="Box_Squat", origin="codex_exec", title=None, key=None):
         run, where = f"0000-{n}", self.root / "out" / "batch" / subject / f"r{n}"
