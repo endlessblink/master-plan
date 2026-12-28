@@ -1441,7 +1441,8 @@ def change_status(conn, tasks: Tasks, tid: str, new: str, by: str, token: str | 
                            "token) may " + ("close" if new in DONE_STATES else "move") + " it")
     proof = dict(proof or {})
     asked = None
-    shown = ruled and (rules.on(conn, "proof") or rules.on(conn, "own_proof"))
+    host = os.environ.get("PLAN_DB_HOST") == "1"  # through a host application, which has rules of its own for closing
+    shown = ruled and (rules.on(conn, "proof") or rules.on(conn, "own_proof") and not host)
     if ruled and new == "done" and ident and rules.on(conn, "worker_hears"):
         with conn:
             news = rules.changed_for(conn, by)
@@ -1451,7 +1452,7 @@ def change_status(conn, tasks: Tasks, tid: str, new: str, by: str, token: str | 
         try:
             if new == "done" and shown:
                 proof = rules.check_close(conn, root_of(tasks), tid, proof)
-            elif new == "dropped":
+            elif new == "dropped" and not (host and is_closer(by)):
                 with conn:
                     rules.check_drop(conn, tid, why, proof.get("request"), proof.get("duplicate_of"), proof.get("because"), proof.get("words"), by)
         except rules.Refused as e:

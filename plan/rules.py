@@ -61,6 +61,7 @@ create table if not exists request_also (
 );
 create table if not exists this_place (path text primary key);
 create table if not exists from_chat (request_id text primary key, key text not null);
+create table if not exists no_number (request_id text primary key, why text not null, form text not null default '');
 create table if not exists session_seen (
   session text primary key,
   at text not null
@@ -335,7 +336,37 @@ def clean(text: str) -> str:
     return SECRETS.sub("[a key or token was removed here]", hook.whole(str(text or ""))).strip()
 
 
-def record_request(conn, text: str, session: str, source: str = "typed", key: str | None = None, quoted: bool = False, at: str = "") -> dict | None:
+CARD_ANSWER = re.compile(r'\s*(?:Pressed the button|Chose) "')
+CARD_MORE = ' Beside it, the card said: "'
+
+
+def why_no_number(text: str, key: str | None) -> str:
+    """A message with no number in the chat cannot be looked up there, so what is known about the reason is kept with it."""
+    if CARD_ANSWER.match(text):
+        return "card"  # the app hands the answer to the conversation that asked without a number
+    return "envelope" if key and clean(key) == text else "here"  # it came in the chat's envelope, which always has one, or it was typed on the computer
+
+
+def numberless(conn, why: str, days: int = 10000) -> list:
+    return [r[0] for r in conn.execute("select n.request_id from no_number n join requests r on r.id = n.request_id where n.why = ? and r.source = 'typed' "
+                                       "and r.at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?) order by r.rowid", (why, f"-{days} days"))]
+
+
+def same_answer(conn, text: str, key: str, sent: str):
+    """The record of this very answer on a card that came without its number: the same words, the same two minutes, and only one such record."""
+    if not sent or not CARD_ANSWER.match(text):
+        return None
+    found = conn.execute("select r.* from requests r join no_number n on n.request_id = r.id where n.why = 'card' and r.text = ? "
+                         "and abs(strftime('%s', r.at) - strftime('%s', ?)) <= 120", (text.split(CARD_MORE)[0].rstrip(), sent)).fetchall()
+    if len(found) != 1:
+        return None
+    conn.execute("update requests set text_hash = ? where id = ?", (hashlib.sha256(key.encode()).hexdigest(), found[0]["id"]))
+    conn.execute("insert or ignore into from_chat (request_id, key) values (?, ?)", (found[0]["id"], key))
+    conn.execute("delete from no_number where request_id = ?", (found[0]["id"],))
+    return conn.execute("select * from requests where id = ?", (found[0]["id"],)).fetchone()
+
+
+def record_request(conn, text: str, session: str, source: str = "typed", key: str | None = None, quoted: bool = False, at: str = "", sent: str = "", form: str = "") -> dict | None:
     """Store one message. None: the same message was already stored (a `key` seen before) and there is nothing new to say about it.
 
     One message can reach two conversations, such as a project's main chat and the thread it opened for the work. It stays one
@@ -346,6 +377,8 @@ def record_request(conn, text: str, session: str, source: str = "typed", key: st
     at = at if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", at) else began()
     digest = hashlib.sha256((key or text).encode()).hexdigest()
     was = conn.execute("select * from requests where text_hash = ?", (digest,)).fetchone() if key else None
+    if not was and str(key or "").startswith("cmsg_") and (was := same_answer(conn, text, key, sent)):
+        text = was["text"]  # the copy adds what stood beside the answer; that is no change of the owner's words
     if not was and source == "typed" and session and not str(key or "").startswith("cmsg_") and conn.execute(
             "select 1 from requests where session = ? and text = ? and source = 'typed' and at between strftime('%Y-%m-%dT%H:%M:%SZ', ?, '-5 seconds') and strftime('%Y-%m-%dT%H:%M:%SZ', ?, '+5 seconds')", (session, text, at, at)).fetchone():
         return None  # two hooks of one event (the tool is installed twice), or Enter pressed twice
@@ -380,6 +413,8 @@ def record_request(conn, text: str, session: str, source: str = "typed", key: st
                  (rid, session or "", source, text, digest, at, state))
     if str(key or "").startswith("cmsg_"):
         conn.execute("insert or ignore into from_chat (request_id, key) values (?, ?)", (rid, key))
+    elif source == "typed":
+        conn.execute("insert or ignore into no_number (request_id, why, form) values (?, ?, ?)", (rid, why_no_number(text, key), form))
     return {"id": rid, "state": state, "text": text, "at": at}
 
 
@@ -1305,7 +1340,7 @@ def not_theirs(conn, rid: str) -> bool:
 def to_look_up(conn) -> list:
     """(R-id, number in the chat, is it an answer on a card) of every recorded message of the chat that nobody has seen there yet.
     One that was stored without its words says nothing in the owner's name, and often another agent wrote it, so it is left out. In the order they were stored, not by the time they carry: whoever stores a false one can also give it an old time."""
-    return [(r[0], r[1].split("#")[0], bool(re.match(r'\s*(?:Pressed the button|Chose) "', r[2]))) for r in conn.execute(
+    return [(r[0], r[1].split("#")[0], bool(CARD_ANSWER.match(r[2]))) for r in conn.execute(
         "select f.request_id, f.key, r.text from from_chat f join requests r on r.id = f.request_id where r.at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes') and r.source != 'unseen' "
         "and not exists (select 1 from plan_events e where e.task_id = r.id and e.action in ('not-theirs', 'theirs')) "
         "and not exists (select 1 from gate_blocks g where g.session = 'chat' and g.what = 'there:' || r.id) order by r.rowid")]
