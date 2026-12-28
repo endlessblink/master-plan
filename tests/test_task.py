@@ -181,6 +181,20 @@ class Task(Case):
         self.assertEqual(self.state(mine), "open", "only asked")
         self.assertIn(theirs, step(B), "the other one is asked about its own")
 
+    def test_an_agent_of_another_chat_brings_none_of_its_messages_along(self):
+        line = lambda chan, n, text: json.dumps({"type": "user", "message": {"content": f'<wake reason="mention"><project id="{chan}" type="project"><thread ts="x"><message trigger="true" from="human" trust="principal" author="O" id="cmsg_{chan[5:]}{n}">{text}</message></thread></project></wake>'}}) + "\n"
+        log = self.tmp / "talk.jsonl"
+        log.write_text(line("chan_BBBB", "m1", "paint the other house") + line("chan_AAAA", "m2", "paint this house"))
+        home = Path(self.env["MASTER_PLAN_HOME"])
+        home.mkdir(parents=True, exist_ok=True)
+        f = home / "config.json"
+        f.write_text(json.dumps({**(json.loads(f.read_text()) if f.exists() else {}), "channels": {"chan_AAAA": str(self.root)}}))
+        self.hook("Stop", transcript_path=str(log))
+        self.assertEqual(self.db("select text from requests where source = 'typed'"), [("paint this house",)])
+        f.write_text(json.dumps({**json.loads(f.read_text()), "channels": {}}))
+        self.hook("Stop", transcript_path=str(log))
+        self.assertEqual(len(self.db("select text from requests where source = 'typed'")), 2, "a list with no known chat takes them as before")
+
     def test_a_choice_on_a_card_is_the_owners_answer_and_moves_its_task_on(self):
         now = lambda m=0: (datetime.now(timezone.utc) + timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
         card = lambda i, q, *o: {"id": i, "created_at": now(), "author": "agent", "body": json.dumps({"kind": "activity", "tool": "ask_decision", "decision": {"question": q, "options": [{"label": x, "consequence": f"then {x}"} for x in o]}})}

@@ -241,6 +241,13 @@ def from_the_conversation(p: dict) -> list:
     return found
 
 
+def of_this_chat(found: list, root: Path) -> list:
+    """Earlier messages are taken only from the chat this list belongs to. An agent of another project that just stands in this folder brings none along."""
+    import master_plan
+    own = tuple("cmsg_" + c[5:] for c, r in (master_plan.config().get("channels") or {}).items() if master_plan.store(Path(r)) == root)
+    return [x for x in found if x[0].startswith(own)] if own else found
+
+
 def seen(kind: str, event: str) -> None:
     import backup
     f = backup.home() / "seen" / f"{kind}.json"
@@ -989,7 +996,7 @@ def on_event(p: dict, event: str, me: str, root: Path, t: str, first: bool) -> N
     import rules
     import shared
     found = messages(p) if event == "UserPromptSubmit" else []
-    missed = list(dict.fromkeys(t for _, t in from_the_conversation(p))) if event in ("UserPromptSubmit", "Stop") and not is_automated_run(p) else []
+    missed = list(dict.fromkeys(t for _, t in of_this_chat(from_the_conversation(p), root))) if event in ("UserPromptSubmit", "Stop") and not is_automated_run(p) else []
     missed = [str(m) for m in p["missed"]] if isinstance(p.get("missed"), list) else missed
     with plan_db.open_db(root) as conn:
         if found:
