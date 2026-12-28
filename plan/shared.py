@@ -677,7 +677,7 @@ def hook(p: dict, root: Path, l: dict, tool: str, first: bool, run) -> None:
     log = backup.home() / "sent" / f"{re.sub(r'[^A-Za-z0-9._-]', '_', me)}.jsonl"
     known = {x["id"] for x in remote.read(log)}
     automated = h.is_automated_run(p)
-    missed = [] if automated or event not in ("UserPromptSubmit", "Stop") else [(i, t) for i, t in h.from_the_conversation(p) if i not in known]
+    missed = [] if automated or event not in ("UserPromptSubmit", "Stop") else [(i, t) for i, t in h.of_this_chat(h.from_the_conversation(p), root) if i not in known]
     missed = [(i, remote.shorten(t)) for i, t in missed]
     p = {**p, **{k: remote.shorten(p[k]) for k in ("prompt", "user_prompt") if isinstance(p.get(k), str)}}
     sent = {k: p[k] for k in ("hook_event_name", "session_id", "prompt", "user_prompt", "agent_id", "delivery", "source", "turn_id", "stop_hook_active", "shows", "took", "posted", "ended_with", "spoke", "said", "chose") if k in p}
