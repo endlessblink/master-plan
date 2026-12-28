@@ -692,6 +692,24 @@ def cmd_approve(args, root: Path) -> int:
                 **({"next": f"{r['id']} may ask for something else too, so it is still open: settle it"} if more and r["state"] == "new" else {})})
 
 
+def undo_tap(conn, root: Path, tid: str, args) -> int:
+    """A close or a cancel on a board, taken back by the one who made it, as long as nothing happened to the task since."""
+    t = conn.execute("select status from tasks where id = ?", (tid,)).fetchone()
+    e = conn.execute("select * from plan_events where task_id = ? and action != 'refused' and coalesce(old_status, '') != coalesce(new_status, '') order by id desc limit 1", (tid,)).fetchone()
+    if not t or not e or t[0] not in ("done", "dropped") or e["new_status"] != t[0] or not plan_db.same_agent(e["agent"], args.by):
+        raise Refused(f"refused: {tid} was not closed by {args.by} just now, or something happened to it since")
+    # A task in work goes back to open, kept for the one that had it: its old token ended with the close.
+    had = conn.execute("select agent from plan_events where task_id = ? and action in ('claim', 'take') order by id desc limit 1", (tid,)).fetchone() if e["old_status"] == "in_progress" else None
+    back, why = "blocked" if e["old_status"] == "blocked" else "open", f"{args.by} took it back"
+    with conn:
+        conn.execute("update receipts set void_at = ?, void_reason = ? where task_id = ? and void_at is null", (plan_db.now_iso(), why, tid))
+        conn.execute("update tasks set status = ?, updated_at = ?, closed_at = null where id = ?", (back, plan_db.now_iso(), tid))
+        plan_db.free_lease(conn, tid, plan_db.now_s(), reserved_for=had[0] if had else None)
+        plan_db.log_event(conn, tid, "status", t[0], back, args.by, why, plan_db.now_iso())
+    plan_db.render_markdown(conn, root)
+    return say({"ok": True, "id": tid, "old": t[0], "status": back, "kept_for": had[0] if had else None})
+
+
 def cmd_undo(args, root: Path) -> int:
     """The owner's words were read wrong: what was closed, dropped or switched on them is as it was, and their message is open again."""
     with plan_db.open_db(root) as conn:
@@ -724,6 +742,8 @@ def cmd_undo(args, root: Path) -> int:
                 rules.event(conn, tid, "undo", r["state"], "new", args.by, args.why)
             plan_db.render_markdown(conn, root)
             return say({"ok": True, "id": tid, "status": "open", "next": f"{tid} is open again: read it once more and settle it"})
+        if os.environ.get("PLAN_DB_HOST") == "1" and plan_db.is_closer(args.by):
+            return undo_tap(conn, root, tid, args)
         e = conn.execute("select id, reason from plan_events where task_id = ? and action = 'doubt' order by id desc limit 1", (tid,)).fetchone()
         now = conn.execute("select status from tasks where id = ?", (tid,)).fetchone()
         move = e and conn.execute("select id, action, old_status, new_status from plan_events where task_id = ? and new_status in ('done', 'dropped') and id >= ? order by id desc limit 1", (tid, e[0])).fetchone()

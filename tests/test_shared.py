@@ -177,6 +177,26 @@ class Shared(Case):
         c.close()
         self.no("import", "--by", A, says="on the server")
 
+    def test_a_tap_on_the_board_is_taken_back_by_the_one_who_made_it(self):
+        host = {"PLAN_DB_HOST": "1", "PLAN_DB_CLOSERS": "assembly-line,noam"}
+        now = lambda t: self.there("select status from tasks where id = ?", t)[0][0]
+        c = sqlite3.connect(self.tmp / "server" / "projects" / "shop" / ".watchpost" / "db.sqlite")
+        c.executemany("insert or replace into plan_meta values (?, ?)", [("rule.proof", "off"), ("rule.own_proof", "on")])  # as in a project where a release line closes tasks
+        c.commit()
+        c.close()
+        for to in ("done", "dropped"):
+            t = self.mp("add", f"Tapped {to}", "--by", "watchpost-api", "--why", f"key:tap-{to} x", env=host)["id"]
+            self.mp("status", t, to, "--by", "noam", "--why", "a tap", env=host)
+            self.no("undo", t, "--by", "assembly-line", env=host, says="was not closed by assembly-line")
+            self.assertEqual((self.mp("undo", t, "--by", "noam", env=host)["status"], now(t)), ("open", "open"))
+            self.no("undo", t, "--by", "noam", env=host, says="something happened to it since")
+        self.mp("status", t, "in_progress", "--by", A, "--why", "started", env=host)
+        self.mp("status", t, "done", "--by", "noam", "--why", "a tap", env=host)
+        self.assertEqual(self.mp("undo", t, "--by", "noam", env=host)["kept_for"], A)
+        self.no("claim", t, "--by", B, env=host, says="was handed to")
+        self.mp("claim", t, "--by", A, env=host)
+        self.same()
+
     def test_a_board_on_this_computer_writes_through_the_same_command(self):
         """Watchpost and the release line hand their writes over: one list, with the rules of the host application for closing."""
         entry = json.loads((self.tmp / "home" / "config.json").read_text(encoding="utf-8"))["shared"][str(self.root)]["command"]
