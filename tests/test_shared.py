@@ -184,6 +184,16 @@ class Shared(Case):
         host = {"PLAN_DB_HOST": "1", "PLAN_DB_CLOSERS": "assembly-line,noam"}
         t = self.mp("add", "From the board", "--by", "watchpost-api", "--why", "key:board-1 x", env=host)["id"]
         self.assertEqual(self.there("select title, status from tasks where id = ?", t), [("From the board", "open")])
+        f = self.tmp / "codex" / "sessions" / "2026" / "12" / "28" / "rollout-x-run-0001.jsonl"
+        f.parent.mkdir(parents=True)
+        f.write_text(json.dumps({"payload": {"originator": "codex_exec"}}) + "\n", encoding="utf-8")
+        run = {**host, "MASTER_PLAN_OPENER": "codex:run-0001", "MASTER_PLAN_OPENED_IN": str(self.root / "out" / "squat" / "r1"), "CODEX_HOME": str(self.tmp / "codex")}
+        c = sqlite3.connect(self.tmp / "server" / "projects" / "shop" / ".watchpost" / "db.sqlite")
+        c.execute("insert or replace into plan_meta values ('attempts', 'out/{what}/*')")
+        c.commit()
+        c.close()
+        d = [self.mp("add", f"Draw {n}", "--by", "watchpost-api", "--why", f"key:draw-{n} x", env=run)["id"] for n in (1, 2)]
+        self.assertEqual((d[0], self.there("select opener, subject from attempts where task_id = ?", d[0])), (d[1], [("codex:run-0001", "out/squat")] * 2), "who opened it is read here, not on the server")
         got = self.mp("status", t, "in_progress", "--by", A, "--why", "started", env=host)
         self.assertEqual((got["holder"], self.there("select holder from leases where task_id = ?", t)), (A, [(A,)]))
         self.no("status", t, "done", "--by", B, "--why", "not mine", env=host, says="held by")
@@ -198,7 +208,7 @@ class Shared(Case):
         self.mp("status", t, "done", "--by", "assembly-line", "--why", "merged and live", env=host)
         self.no("status", self.first, "done", "--by", "assembly-line", "--why", "without the host", says="held by")
         self.mp("status", self.first, "dropped", "--by", "noam", "--why", "cancelled with a tap", env=host)
-        self.assertEqual(self.there("select status from tasks order by id"), [("dropped",), ("done",)])
+        self.assertEqual(self.there("select status from tasks where id != ? order by id", d[0]), [("dropped",), ("done",)])
         self.same()
 
     def test_a_board_goes_on_without_connection_and_a_key_for_conversations_cannot_do_it(self):

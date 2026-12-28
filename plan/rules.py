@@ -110,6 +110,16 @@ create table if not exists approvals (
   asked_at text not null,
   asked_by text not null
 );
+create table if not exists attempts (
+  id integer primary key autoincrement,
+  task_id text not null,
+  opener text not null,
+  folder text not null default '',
+  subject text not null default '',
+  title text not null,
+  event_id integer not null,
+  at text not null
+);
 create table if not exists shown (
   task_id text primary key,
   what text not null,
@@ -691,6 +701,57 @@ def by_key(conn, key: str) -> str | None:
     row = conn.execute("select e.task_id from plan_events e join tasks t on t.id = e.task_id where t.status != 'dropped' and (e.action = 'key' and e.reason = ? or e.action = 'add' and (e.reason = ? or e.reason like ? escape '\\')) order by e.id desc limit 1",
                        (key, f"key:{key}", "key:" + re.sub(r"([\\%_])", r"\\\1", key) + " %")).fetchone()
     return row[0] if row else None
+
+
+def opened_by(root: Path) -> list:
+    """Which session opens this task and where, as the board that brought it says (MASTER_PLAN_OPENER), and whether that session is a program's run
+    and not a conversation. Read on the computer where the run is; a list on a server is given the answer."""
+    who, where = os.environ.get("MASTER_PLAN_OPENER", ""), os.environ.get("MASTER_PLAN_OPENED_IN", "")
+    if not re.fullmatch(r"[a-z]+:[A-Za-z0-9._-]{4,80}", who):
+        return []
+    try:
+        where = Path(where).resolve().relative_to(Path(root).resolve()).as_posix() if where else ""
+    except (ValueError, OSError):
+        where = ""
+    return [f"--opener={who}", f"--opened-in={where}", *(["--program"] if is_program(who) else [])]
+
+
+def is_program(who: str) -> bool:
+    """Codex writes at the start of a run's own file how it was started. What cannot be read counts as a conversation."""
+    tool, _, run = who.partition(":")
+    if tool != "codex":
+        return False
+    try:
+        for f in (Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions").glob(f"*/*/*/rollout-*-{run}.jsonl"):
+            with open(f, encoding="utf-8", errors="replace") as h:
+                return (json.loads(h.readline()).get("payload") or {}).get("originator") == "codex_exec"
+    except (OSError, ValueError, AttributeError):
+        pass
+    return False
+
+
+def subject_of(conn, folder: str) -> str:
+    """What a program works on, from the folder it runs in and the project's own pattern (`attempts out/*/{what}/*`). No pattern, no subject."""
+    pattern = meta(conn, "attempts") or ""
+    if not pattern or not folder:
+        return ""
+    head, _, tail = pattern.partition("{what}")
+    piece = lambda s: "[^/]+".join(re.escape(x) for x in s.split("*"))
+    m = re.fullmatch(f"({piece(head)}[^/]+){piece(tail)}", folder)
+    return m[1] if m else ""
+
+
+def same_attempt(conn, subject: str, now: float) -> str | None:
+    """The open task of a program's earlier attempt at this subject. Not one the owner asked for, and not one somebody works on this moment."""
+    row = conn.execute("select a.task_id from attempts a join tasks t on t.id = a.task_id left join leases l on l.task_id = t.id where a.subject = ? and t.status in ('open', 'in_progress') "
+                       "and t.archived_at is null and not (l.holder is not null and coalesce(l.expires_at, 0) > ?) and not exists (select 1 from request_tasks q where q.task_id = t.id) "
+                       "and not exists (select 1 from shown s where s.task_id = t.id) order by a.id desc limit 1", (subject, now)).fetchone() if subject else None
+    return row[0] if row else None
+
+
+def keep_attempt(conn, tid: str, args, subject: str, event_id: int, ts: str) -> None:
+    conn.execute("insert into attempts (task_id, opener, folder, subject, title, event_id, at) values (?, ?, ?, ?, ?, ?, ?)",
+                 (tid, args.opener, args.opened_in or "", subject, args.title.strip(), event_id, ts))
 
 
 NEAR = 2 * 86400  # tasks written this close to a message may be the same work under other words
