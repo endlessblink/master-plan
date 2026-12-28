@@ -1633,6 +1633,39 @@ def owe(conn, me: str, what: str, ids: list) -> list:
     return before
 
 
+def chose(conn, me: str, t: str, found: str) -> str:
+    """The owner chose something on a card, and an agent has just read it in the chat. It is stored as their own answer. When a task waits for that very card, it
+    is tied to it and goes on. Else the agent is told once, with this step. Only for one that has a task under way: who reads old chats collects nothing."""
+    import plan_db
+    try:
+        rows = [x for x in json.loads(found) if all(isinstance(x.get(k), str) for k in ("key", "at", "card", "picked", "text"))]
+    except (ValueError, AttributeError, TypeError):
+        return ""
+    waiting = waits_for_word(conn)
+    mine = [w["task_id"] for w in waiting if w["by"] == me]
+    live = mine or conn.execute("select 1 from leases where holder = ? union select 1 from plan_events e join tasks t on t.id = e.task_id where e.agent = ? and e.action = 'add' and t.status in ('open', 'blocked') "
+                                "and e.at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day') limit 1", (me, me)).fetchone()
+    out = []
+    for x in rows:
+        named = [w["task_id"] for w in waiting if x["card"] in w["seen_at"]]
+        fresh = conn.execute("select ? > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day') and ? >= ?", (x["at"], x["at"], meta(conn, "rules_since") or "")).fetchone()[0]
+        if not fresh or not (named or live) or conn.execute(  # the same choice came with a message, in the owner's name
+                "select 1 from requests where source in ('typed', 'reported') and instr(text, ?) > 0 and at between ? and strftime('%Y-%m-%dT%H:%M:%SZ', ?, '+30 minutes')", (x["picked"], x["at"], x["at"])).fetchone():
+            continue
+        if not (r := record_request(conn, x["text"], me, "typed", x["key"], at=x["at"])):
+            continue
+        event(conn, r["id"], "report", None, r["state"], me, f"chosen on the card {x['card']}, read in the chat")
+        for tid in named:
+            conn.execute("insert or ignore into request_tasks (request_id, task_id) values (?, ?)", (r["id"], tid))
+            word_came(conn, dict(request(conn, r["id"])), tid, me)
+        if named:
+            conn.execute("update requests set state = 'linked', closed_at = ? where id = ?", (now_iso(), r["id"]))
+            event(conn, r["id"], "request", "new", "linked", me, ", ".join(named))
+        out.append(f"- {r['id']} \"{plan_db.one_line(x['text'], 260)}\": " + (f"it was shown for {', '.join(named)}, so it is tied to it and the task goes on" if named else
+                   f"`{t} settle {r['id']} --by {me} --link T-…`" + (f" (waiting for their word: {', '.join(mine[:4])})" if mine else "")))
+    return "Master Plan: the owner chose on a card, and it is stored as their own answer.\n" + "\n".join(out) if out else ""
+
+
 def yours_or_free(conn, me: str, t: str) -> str:
     """Tasks this conversation opened from the owner's words some minutes ago and that nobody ever took, while it goes on working. Asked once for each,
     with what a step gives back anyway: work goes on under such a task, or is finished and told, and the list shows it as free for the next agent."""

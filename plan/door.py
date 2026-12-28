@@ -179,7 +179,7 @@ def meant(do: str, p: dict, allowed: list) -> tuple:
 
 def cleaned(p: dict) -> dict:
     """What the hook here is given of an event: the known fields, and only text."""
-    clean = {k: p[k] for k in ("hook_event_name", "session_id", "prompt", "user_prompt", "agent_id", "delivery", "source", "quoted", "shows", "took", "posted", "ended_with", "spoke", "said") if isinstance(p.get(k), str)}
+    clean = {k: p[k] for k in ("hook_event_name", "session_id", "prompt", "user_prompt", "agent_id", "delivery", "source", "quoted", "shows", "took", "posted", "ended_with", "spoke", "said", "chose") if isinstance(p.get(k), str)}
     if p.get("kind") == "codex":
         clean["turn_id"] = "remote"
     return clean

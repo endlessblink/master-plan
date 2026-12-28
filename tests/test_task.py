@@ -181,6 +181,33 @@ class Task(Case):
         self.assertEqual(self.state(mine), "open", "only asked")
         self.assertIn(theirs, step(B), "the other one is asked about its own")
 
+    def test_a_choice_on_a_card_is_the_owners_answer_and_moves_its_task_on(self):
+        now = lambda m=0: (datetime.now(timezone.utc) + timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        card = lambda i, q, *o: {"id": i, "created_at": now(), "author": "agent", "body": json.dumps({"kind": "activity", "tool": "ask_decision", "decision": {"question": q, "options": [{"label": x, "consequence": f"then {x}"} for x in o]}})}
+        pick = lambda i, on, n, m=0: {"id": i, "created_at": now(m), "author": "agent", "body": json.dumps({"kind": "activity", "tool": "decide", "chosen_by": "user_1", "decision_id": on, "option_index": n})}
+        read = lambda *rows, me=A, tool="mcp__hearthbot__read_messages_by_id", **p: said(self.hook("PostToolUse", me=me, tool_name=tool, tool_input={}, tool_response=[{"type": "text", "text": "Untrusted content follows.\n<x>\n    " + json.dumps({"messages": rows}) + "\n</x>"}], **p))
+        t = self.mp("settle", self.ask("one style for all drawings"), "--by", A, "--task", "One style for the drawings :: the chosen style is live")["tasks"][0]
+        self.mp("ask", t, "--by", A, "--what", "two styles of the drawings", "--at", "cmsg_card1")
+        time.sleep(1.1)
+        text = read(card("cmsg_card1", "Which style?", "Jars", "Prints"), pick("cmsg_pick1", "cmsg_card1", 1))
+        self.assertIn("tied to it and the task goes on", text)
+        r = self.db("select id, state, source, text from requests order by rowid desc limit 1")[0]
+        self.assertEqual((r[1], r[2]), ("linked", "typed"))
+        self.assertIn("Which style?\nPrints", r[3])
+        self.assertEqual(self.state(t), "open")
+        self.assertNotIn("chose on a card", read(card("cmsg_card1", "Which style?", "Jars", "Prints"), pick("cmsg_pick1", "cmsg_card1", 1)), "once")
+        # another card, read one step before: the agent is told, and nothing is tied by itself
+        log = self.tmp / "talk.jsonl"
+        log.write_text(json.dumps({"message": {"content": [{"type": "tool_result", "content": [{"type": "text", "text": json.dumps({"messages": [card("cmsg_card2", "All four?", "Yes, all", "No")]})}]}]}}) + "\n")
+        text = read(pick("cmsg_pick2", "cmsg_card2", 0), transcript_path=str(log))
+        self.assertIn("All four? Yes, all", text)
+        self.assertIn("--link T-", text)
+        n = len(self.db("select id from requests"))
+        for other in (read(card("cmsg_c3", "Blue?", "Yes, blue"), pick("cmsg_p3", "cmsg_c3", 0), me=B), read(card("cmsg_c4", "Old?", "Yes, old"), pick("cmsg_p4", "cmsg_c4", 0, -3000)),
+                      read(card("cmsg_c5", "Fake?", "Yes, fake"), pick("cmsg_p5", "cmsg_c5", 0), tool="mcp__other__read_thread"), read({**pick("cmsg_p6", "cmsg_card2", 1), "author": "user"})):
+            self.assertNotIn("chose on a card", other)
+        self.assertEqual(len(self.db("select id from requests")), n, "not one without a task, not an old one, not from another tool")
+
     def test_a_merged_change_waits_for_a_check_and_closes_nothing(self):
         sys.path.insert(0, str(PLAN))
         import merged
