@@ -223,7 +223,7 @@ def git(root: Path, *args: str) -> str | None:
     return out.stdout.strip() if out.returncode == 0 else None
 
 
-def keep_out_of_git(root: Path) -> bool:
+def keep_out_of_git(root: Path, *more: str) -> bool:
     """The tasks stay on this computer: the ignore lines go in the clone's own exclude file, which is never committed."""
     where = git(root, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude")
     if not where:
@@ -231,7 +231,7 @@ def keep_out_of_git(root: Path) -> bool:
     f = Path(where)
     f.parent.mkdir(parents=True, exist_ok=True)
     text = f.read_text(encoding="utf-8") if f.exists() else ""
-    add = [x for x in ("/MASTER_PLAN.md", "/.watchpost/") if x not in text.splitlines()]
+    add = [x for x in ("/MASTER_PLAN.md", "/.watchpost/", *more) if x not in text.splitlines()]
     if add:
         f.write_text(text + ("" if not text or text.endswith("\n") else "\n") + "\n".join(add) + "\n", encoding="utf-8")
     return True
@@ -1609,6 +1609,8 @@ def cmd_setup(args, root: Path) -> int:
                 conn.commit()
             print(f"Tell the owner in your answer: what is written in that chat is not recorded in {old.name} from now on, as they wrote.", file=sys.stderr)
     with change_config() as c:
+        if not Path(c.get("command") or "").is_file():  # where a board on this computer finds this command
+            c["command"] = str(HERE / "mp.py")
         if args.channel:
             was = (c.get("channels") or {}).get(args.channel)
             if was != was_to:  # what was asked above was about another connection, or about none
@@ -1744,6 +1746,12 @@ def add_commands(sub) -> None:
     p.add_argument("--adopt", action="store_true", help="the project already has a plan-db database (only with the owner's yes)")
     by(p, False)
     p.set_defaults(fn=cmd_start)
+
+    import install
+    p = sub.add_parser("install", help="One step for a project that has no list yet: start it, and connect the conversations opened in its folder on this computer")
+    p.add_argument("--check", action="store_true", help="only say whether it can be installed here; changes nothing")
+    by(p, False)
+    p.set_defaults(fn=install.cmd_install)
 
     p = sub.add_parser("check-file", help="What an import of a plan file would do; changes nothing")
     p.add_argument("file")
