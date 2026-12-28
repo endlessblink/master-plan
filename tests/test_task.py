@@ -1,4 +1,5 @@
 """What the owner asks for is a task, from the message to the line that says it is finished. One test for each way it was seen to go wrong."""
+import json
 import sqlite3
 import sys
 import unittest
@@ -42,6 +43,108 @@ class Task(Case):
             self.write("insert or replace into plan_meta (key, value) values ('rule.proof', 'off')")
             self.write("update tasks set status = 'done', closed_at = ? where id = ?", done, tid)
             self.write("insert into plan_events (task_id, action, old_status, new_status, agent, reason, at) values (?, 'status', 'open', 'done', 'watchpost-api', 'done', ?)", tid, at)
+
+    # ---------- a design waits for the owner's word ----------
+
+    def drawn(self, title="New look for the menu", me=A):
+        r = self.ask(f"I want this: {title}", me)
+        tid = self.mp("settle", r, "--by", me, "--task", f"{title} :: the owner chose a look and it is live")["tasks"][0]
+        self.mp("claim", tid, "--by", me)
+        self.mp("ask", tid, "--by", me, "--what", "three designs of it", "--at", "https://example.com/menu")
+        return tid
+
+    def state(self, tid):
+        return self.db("select status from tasks where id = ?", tid)[0][0]
+
+    def test_a_design_that_was_shown_waits_and_nobody_builds_it(self):
+        t = self.drawn()
+        self.assertEqual((self.state(t), self.db("select holder from leases where task_id = ?", t)), ("blocked", [(None,)]))
+        self.assertEqual(self.hook("Stop", me=A), {}, "nothing pushes the one who showed it")
+        for who in (A, B):
+            self.no("claim", t, "--by", who, says="waits for their word")
+        self.no("claim", t, "--by", B, "--force", "--why", "I want it now", says="waits for their word")
+        self.no("status", t, "open", "--by", A, "--why", "I go on with the first one", says="waits for their word")
+        self.no("done", t, "--by", A, "--checked", "looked at it", "--result", "it looks fine", "--evidence", "https://example.com/x", "--not-visible", "nothing to see", says="waits for their word")
+        self.assertIn("Designs that wait for your word (1)", self.plan())
+        self.assertIn("https://example.com/menu", self.plan())
+        opened = said(self.hook("SessionStart", me=C, source="startup"))
+        self.assertIn("not to be built yet (1)", opened)
+        self.assertNotIn("Blocked (", opened)
+        self.write("update tasks set created_at = '2020-01-01T00:00:00Z'")
+        self.other(B)
+        self.assertNotIn(t, str(self.done_by(B)), "it is not offered as free work")
+
+    def other(self, me):
+        r = self.ask("wash the car", me)
+        self.small = self.mp("settle", r, "--by", me, "--task", "Wash the car :: it is clean")["tasks"][0]
+        self.mp("claim", self.small, "--by", me)
+
+    def done_by(self, me):
+        return self.mp("done", self.small, "--by", me, "--checked", "looked at it", "--result", "it is clean", "--evidence", "https://example.com/car", "--not-visible", "nothing on a screen", "--no-code", "a car has no code").get("next_for_you")
+
+    def test_the_owners_choice_in_another_conversation_moves_it_on(self):
+        t = self.drawn()
+        text = said(self.hook("UserPromptSubmit", me=B, prompt="the second one, with a green button"))
+        self.assertIn(t, text)
+        self.assertIn("picks one or asks for a change", text)
+        r = self.db("select max(id) from requests")[0][0]
+        self.assertIn("open again", self.mp("settle", r, "--by", B, "--link", t, "--because", "it picks the second design of the menu")["next"])
+        self.assertEqual(self.state(t), "open")
+        self.assertIn("with a green button", json.dumps(self.mp("claim", t, "--by", B), ensure_ascii=False))
+        # Asked for a change: drawn anew and shown again, and it waits again.
+        self.mp("ask", t, "--by", B, "--what", "the second one with a green button", "--at", "https://example.com/menu2")
+        self.no("claim", t, "--by", B, says="waits for their word")
+
+    def test_a_chosen_design_that_nobody_builds_is_offered(self):
+        t = self.drawn()
+        r = self.ask("the first one of the menu, please", B)
+        self.mp("settle", r, "--by", B, "--link", t, "--because", "it picks the first design of the menu")
+        self.write("update tasks set created_at = '2020-01-01T00:00:00Z'")
+        self.other(C)
+        self.assertEqual(self.done_by(C)["id"], t)
+
+    def test_only_a_later_message_of_the_owner_moves_it(self):
+        t = self.drawn()
+        self.write("update shown set at = '2090-01-01T00:00:00Z'")
+        r = self.ask("the menu should also work on a phone", B)
+        self.mp("settle", r, "--by", B, "--link", t, "--because", "it is about the menu too")
+        self.assertEqual(self.state(t), "blocked", "written before the design was shown")
+
+    def test_a_message_that_was_no_answer_puts_it_back_to_wait(self):
+        t = self.drawn()
+        r = self.ask("the menu of the restaurant, order the second one", B)
+        self.mp("settle", r, "--by", B, "--link", t, "--because", "it picks the second design")
+        self.mp("claim", t, "--by", B)
+        self.mp("link", r, t, "--by", C, "--wrong", "--why", "it orders food and says nothing of the design")
+        self.assertEqual((self.state(t), self.db("select holder from leases where task_id = ?", t)), ("blocked", [(None,)]))
+        self.assertIn("it waits now", said(self.hook("UserPromptSubmit", me=B, prompt="and what about the weather?")))
+
+    def test_what_was_not_answered_for_long_is_shown_again_after_a_day_and_then_every_three(self):
+        t, u = self.drawn(), self.drawn("Another look for the clock")
+        look = lambda me: said(self.hook("UserPromptSubmit", me=me, prompt=f"hello {me}"))
+        self.assertNotIn("Show them again", look(B))
+        ago = lambda days: (datetime.now(timezone.utc) - timedelta(days=days, minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.write("update shown set last_at = ?", ago(1))
+        self.hook("UserPromptSubmit", me=C, prompt="<task-notification>something ended</task-notification>")
+        text = look(B)
+        for x in (t, u, "https://example.com/menu", "Do not build them"):
+            self.assertIn(x, text.split("Show them again")[1])
+        self.assertNotIn("Show them again", look(C), "one conversation at a time")
+        self.write("update shown set last_at = ?", ago(2))
+        self.assertNotIn("Show them again", look(C))
+        self.write("update shown set last_at = ?", ago(3))
+        self.assertIn("Show them again", look(C))
+
+    def test_a_design_needs_something_to_look_at_and_can_be_taken_back(self):
+        r = self.ask("a new icon")
+        t = self.mp("settle", r, "--by", A, "--task", "A new icon :: it is live")["tasks"][0]
+        self.no("ask", t, "--by", A, "--what", "two icons", says="where they can see it")
+        self.mp("claim", t, "--by", A)
+        self.no("ask", t, "--by", B, "--what", "two icons of the app", "--at", "https://example.com/i", says="held by")
+        self.mp("ask", t, "--by", A, "--what", "two icons of the app", "--at", "https://example.com/i")
+        self.no("ask", t, "--by", A, "--withdraw", says="real sentence")
+        self.mp("ask", t, "--by", A, "--withdraw", "--why", "the owner said yesterday to choose by ourselves")
+        self.assertEqual(self.state(t), "open")
 
     # ---------- a message is settled by a task ----------
 

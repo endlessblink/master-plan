@@ -851,7 +851,7 @@ def render(conn: sqlite3.Connection, root: Path) -> Path:
         holders[r["task_id"]] = f"{l['holder']} ({'lease ran out' if l['state'] == 'expired' else str(int(l['seconds_left'] // 60)) + ' min left'})"
 
     by_status = {s: [r for r in rows if r["status"] == s] for s in VALID_STATUSES}
-    asked = {r[0] for r in conn.execute("select task_id from approvals")} if ruled else set()  # these have a list of their own at the top
+    asked = {r[0] for r in conn.execute("select task_id from approvals")} | {w["task_id"] for w in rules.waits_for_word(conn)} if ruled else set()  # these have a list of their own at the top
     waits_for_you = f"| Waiting for you: {len(asked)} " if asked else ""
     by_status["blocked"] = [r for r in by_status["blocked"] if r["id"] not in asked]
     out = [
@@ -936,6 +936,9 @@ def waiting_sections(conn: sqlite3.Connection) -> list[str]:
     waits = conn.execute("select a.*, t.title from approvals a join tasks t on t.id = a.task_id order by a.asked_at").fetchall()
     if waits:
         out += [f"## Waiting for you ({len(waits)})", ""] + [f"- **{w['task_id']}** {one_line(w['title'])}. Try: {one_line(w['what_to_try'], 300)}" for w in waits] + [""]
+    looks = rules.waits_for_word(conn)
+    if looks:
+        out += [f"## Designs that wait for your word ({len(looks)})", ""] + [f"- **{w['task_id']}** {one_line(w['title'])}. {one_line(w['what'], 200)}: {one_line(w['seen_at'], 300)}" for w in looks] + [""]
     reqs = rules.open_requests(conn)
     if reqs:
         out += [f"## Your messages that are not a task yet ({len(reqs)})", ""] + [f"- **{r['id']}** ({r['at'][:16]}) {one_line(r['text'], 300)}" for r in reqs] + [""]
@@ -1201,6 +1204,11 @@ def do_claim(conn, tasks: Tasks, tid: str, by: str, display: str, why: str, forc
         return 2, f"refused: {tid} is {t['status']}; there is nothing to claim"
     if tasks.canonical and tasks.dep_open(t):
         return 2, f"refused: {tid} has an unfinished dependency"
+    if rules.rules_on(conn):
+        try:
+            rules.hold_for_word(conn, tid, "in_progress")
+        except rules.Refused as e:
+            return 2, str(e)
     now, ts = now_s(), now_iso()
     l = lease_of(conn, tid, now)
     if l and l.get("holder"):
@@ -1450,6 +1458,7 @@ def change_status(conn, tasks: Tasks, tid: str, new: str, by: str, token: str | 
             return 2, "refused: this changed while you worked on it. Read it, do what is missing, and close it again:\n" + "\n".join(news), None
     if ruled:
         try:
+            rules.hold_for_word(conn, tid, new)
             if new == "done" and shown:
                 proof = rules.check_close(conn, root_of(tasks), tid, proof)
             elif new == "dropped" and not (host and is_closer(by)):
@@ -1982,7 +1991,7 @@ def main(argv: list[str] | None = None) -> int:
 # Writes that a project whose plan file is the source would undo on Watchpost's next sync (14.12.2026: two tasks lost).
 # Since 15.12.2026 claims, leases and statuses work in markdown mode too (the lease in the database, the status in the
 # plan file); only adding a task must go through the plan file.
-WRITE_COMMANDS = {"add", "task", "edit", "settle", "approve", "undo", "conflict", "same"}
+WRITE_COMMANDS = {"add", "task", "edit", "settle", "approve", "undo", "conflict", "same", "ask"}
 
 
 def plan_file_owns_tasks(root: Path) -> bool:
