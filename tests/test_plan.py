@@ -970,6 +970,8 @@ class Elsewhere(Case):
         self.assertEqual(self.db("select text from requests where source = 'typed'"), [("buy soil for the plants, it's late",), ("and a pot",)])
         for rid in self.db("select id from requests where source = 'typed'"):
             self.mp("settle", rid[0], "--did", "Buy it :: ordered it in the chat :: the order is confirmed there", env=self.far, cwd=self.away)
+        post = {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "mcp__x__post_message", "input": {"text": 'Both are ordered.\nMaster Plan: finished: "Buy it", "Buy it"'}}]}}
+        full = self.talk(told, tool, old, mid, post)  # without it the owner heard nothing of the two, and the next message brings the line again
         self.assertNotIn("Not settled", str(self.there("Stop", transcript_path=full)))
         self.assertEqual(self.there("UserPromptSubmit", prompt=wake("and a pot", "cmsg_AAAAm4"), transcript_path=full), {})
         self.assertEqual(self.db("select count(*) from requests where source = 'typed'"), [(2,)])
