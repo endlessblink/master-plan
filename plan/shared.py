@@ -42,9 +42,12 @@ from pathlib import Path
 
 import backup
 
-READS = {"today", "requests", "show", "list", "track"}
+READS = {"today", "requests", "show", "list", "track", "context", "holders"}
+# What another tool on this computer (a board, a release line) needs besides the agents' commands. Only a computer sends them, never a
+# conversation with a key.
+FROM_COMPUTER = {"add", "status", "context", "holders"}
 HERE_ONLY = {"setup", "door", "doctor", "backup", "check-file", "share", "join", "unshare", "sync", "host", "off"}
-CHECKED = {"edit", "done", "drop", "approve", "undo", "settle", "same"}  # the rest is guarded by the lease itself
+CHECKED = {"status", "edit", "done", "drop", "approve", "undo", "settle", "same"}  # the rest is guarded by the lease itself
 CHANGES = ("status", "edit", "approve", "undo", "take", "handoff", "release", "override", "unheld", "request")
 TEMP_ID = re.compile(r"\b[TR]-9\d{6,}\b")
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,40}")
@@ -559,6 +562,18 @@ def spoken_for(argv: list) -> tuple[list, str]:
     return rest, by
 
 
+def host_app() -> dict:
+    """The host application this command came through and the names it may close a held task under; empty for an agent's own command."""
+    if os.environ.get("PLAN_DB_HOST") != "1":
+        return {}
+    return {"host": sorted({x.strip().casefold() for x in os.environ.get("PLAN_DB_CLOSERS", "").split(",") if x.strip()})}
+
+
+def entry() -> str:
+    """Where this computer's own command is, so that another tool can hand its writes over instead of writing into the copy."""
+    return str(Path(__file__).resolve().with_name("mp.py"))
+
+
 def seen_commits(argv: list, where: Path) -> dict:
     """The full names and dates of the commits in the command that exist in the code here. The server has no code, so this is checked where the code is."""
     import rules
@@ -589,7 +604,7 @@ def command(argv: list, root: Path, l: dict, me: str, oid: str = "") -> int:
     name = argv[0] if argv else ""
     if name in HERE_ONLY or name.startswith("-") or not name:
         return plan_db.main(["--cwd", str(root), *argv])
-    if name not in door.COMMANDS:
+    if name not in door.COMMANDS | FROM_COMPUTER:
         print(f"refused: this project's list is on the server; from here you can use: {', '.join(sorted(door.COMMANDS))}"
               + (". A rule is switched on the computer of the task server, in that project's folder; the owner can ask an agent there" if name == "rule" else ""), file=sys.stderr)
         return 2
@@ -607,7 +622,7 @@ def command(argv: list, root: Path, l: dict, me: str, oid: str = "") -> int:
                 code, out = run_here(argv, root, by)
                 sys.stdout.write(out)
                 return code
-            op = new_op("command", by, argv=argv, **seen_commits(argv, root), tasks=os.environ.get("MASTER_PLAN_SEEN_TASKS", ""))
+            op = new_op("command", by, argv=argv, **host_app(), **seen_commits(argv, root), tasks=os.environ.get("MASTER_PLAN_SEEN_TASKS", ""))
             op["id"] = oid or op["id"]
             why = ""
             try:
@@ -795,7 +810,7 @@ def apply(root: Path, replica: str, op: dict) -> dict:
     made = [x for x in op.get("made") or [] if isinstance(x, str) and TEMP_ID.fullmatch(x)]
     late, at = bool(op.get("late")), min(str(op.get("at") or rules.now_iso())[:20], rules.now_iso())
     argv = [str(a) for a in op.get("argv") or []]
-    if kind == "command" and (not argv or argv[0] not in door.COMMANDS or argv[0] == "compare" and "--messages" not in argv):
+    if kind == "command" and (not argv or argv[0] not in door.COMMANDS | FROM_COMPUTER or argv[0] == "compare" and "--messages" not in argv):
         return {"id": oid, "code": 2, "out": "", "err": "refused: not a command for here\n"}
 
     def finish(conn, code: int, out: str, err: str) -> dict:
@@ -832,6 +847,8 @@ def apply(root: Path, replica: str, op: dict) -> dict:
                 if why:
                     return conflict(conn, why)
     env = {"MASTER_PLAN_OP": oid, "MASTER_PLAN_AT": at, "MASTER_PLAN_ROOT": str(root)}
+    if isinstance(op.get("host"), list):
+        env.update(PLAN_DB_HOST="1", PLAN_DB_CLOSERS=",".join(re.sub(r"[^A-Za-z0-9:._-]", "", str(x))[:60] for x in op["host"][:10]))
     if kind == "command":
         r = door.child("mp.py", ["--cwd", str(root), *argv], "", {**env, "MASTER_PLAN_BY": session, "MASTER_PLAN_SEEN_COMMITS": seen(op), "MASTER_PLAN_SEEN_DATES": dates(op), "MASTER_PLAN_SEEN_TASKS": str(op.get("tasks") or "")[:20000]})
     elif kind == "hook" and isinstance(op.get("event"), dict) and op["event"].get("hook_event_name") in door.EVENTS:
@@ -1116,7 +1133,7 @@ def cmd_share(args, root: Path) -> int:
                     raise Refused("refused: the server knows this computer, but its key is not here")
                 with master_plan.change_config() as c:
                     c["server"] = {"url": url, "admin": admin, "computer": computer, "key": key}
-                    c.setdefault("shared", {})[str(root)] = {"url": url, "key": key, "project": args.name, "replica": f"{computer}-{secrets.token_hex(4)}"}
+                    c.setdefault("shared", {})[str(root)] = {"url": url, "key": key, "project": args.name, "replica": f"{computer}-{secrets.token_hex(4)}", "command": entry()}
                     (c.get("moving") or {}).pop(str(root), None)
                 set_state(root, rev="", base=0, quiet_until=0, seq=0, gone=False)
             exchange(root, link(root), [], always=True)
@@ -1194,7 +1211,7 @@ def cmd_join(args, root: Path) -> int:
     with master_plan.change_config() as c:
         key = got.get("key") or (c.get("server") or {}).get("key")
         c["server"] = {"url": url, "admin": admin, "computer": computer, "key": key}
-        c.setdefault("shared", {})[str(root)] = {"url": url, "key": key, "project": args.name, "replica": f"{computer}-{secrets.token_hex(4)}"}
+        c.setdefault("shared", {})[str(root)] = {"url": url, "key": key, "project": args.name, "replica": f"{computer}-{secrets.token_hex(4)}", "command": entry()}
         if gone_from and before:
             c.setdefault("bring", {})[str(root)] = {"from": gone_from, "before": str(before), "by": args.by or "", "done": {}}
     set_state(root, rev="", base=0, quiet_until=0, seq=0, gone=False, **({} if again else {"first": first}))

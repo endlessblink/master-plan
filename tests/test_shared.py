@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent / "plan")]
+import door  # noqa: E402
 from test_plan import A, B, CHAN, PLAN, Case, wake  # noqa: E402
 
 C = "claude:session-cccc"
@@ -170,7 +171,41 @@ class Shared(Case):
             c.execute("update tasks set title = 'x'")
         self.assertEqual(c.execute("select count(*) from tasks").fetchone(), (1,))
         c.close()
-        self.no("status", self.first, "done", "--by", A, "--why", "x", says="on the server")
+        self.no("import", "--by", A, says="on the server")
+
+    def test_a_board_on_this_computer_writes_through_the_same_command(self):
+        """Watchpost and the release line hand their writes over: one list, with the rules of the host application for closing."""
+        entry = json.loads((self.tmp / "home" / "config.json").read_text(encoding="utf-8"))["shared"][str(self.root)]["command"]
+        self.assertEqual(Path(entry), PLAN / "mp.py")
+        host = {"PLAN_DB_HOST": "1", "PLAN_DB_CLOSERS": "assembly-line,noam"}
+        t = self.mp("add", "From the board", "--by", "watchpost-api", "--why", "key:board-1 x", env=host)["id"]
+        self.assertEqual(self.there("select title, status from tasks where id = ?", t), [("From the board", "open")])
+        got = self.mp("status", t, "in_progress", "--by", A, "--why", "started", env=host)
+        self.assertEqual((got["holder"], self.there("select holder from leases where task_id = ?", t)), (A, [(A,)]))
+        self.no("status", t, "done", "--by", B, "--why", "not mine", env=host, says="held by")
+        self.on_server("claim", self.first, "--by", C)  # a cloud conversation took it
+        self.no("claim", self.first, "--by", A, env=host, says="held")
+        self.assertEqual({x["id"]: x["holder"] for x in self.mp("holders", "--json")["holders"]}, {t: A, self.first: C})
+        self.no("status", t, "done", "--by", "assembly-line", "--why", "merged and live", env=host, says="does not close without proof")
+        c = sqlite3.connect(self.tmp / "server" / "projects" / "shop" / ".watchpost" / "db.sqlite")
+        c.executemany("insert or replace into plan_meta values (?, ?)", [("rule.proof", "off"), ("rule.own_proof", "on")])  # as in a project where a release line closes tasks
+        c.commit()
+        c.close()
+        self.mp("status", t, "done", "--by", "assembly-line", "--why", "merged and live", env=host)
+        self.no("status", self.first, "done", "--by", "assembly-line", "--why", "without the host", says="held by")
+        self.mp("status", self.first, "dropped", "--by", "noam", "--why", "cancelled with a tap", env=host)
+        self.assertEqual(self.there("select status from tasks order by id"), [("dropped",), ("done",)])
+        self.same()
+
+    def test_a_board_goes_on_without_connection_and_a_key_for_conversations_cannot_do_it(self):
+        self.cut()
+        t = self.mp("add", "Written offline", "--by", "watchpost-api", "--why", "key:board-2 x")["id"]
+        self.mp("status", t, "blocked", "--by", "watchpost-api", "--why", "waits for a part")
+        self.back()
+        self.assertEqual(self.there("select title, status from tasks order by id desc limit 1"), [("Written offline", "blocked")])
+        self.same()
+        for name in ("add", "status", "holders", "context"):
+            self.assertNotIn(name, door.COMMANDS)
 
     def test_a_key_for_conversations_cannot_send_a_computers_operations(self):
         import urllib.error
