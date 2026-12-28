@@ -131,6 +131,7 @@ class Folder(tp.Case):
 
 
 class Chan(tp.Elsewhere):
+    HOOK_WAIT = "8"  # as in use: here the server is silent on purpose
     def test_m1_off_then_on_the_cloud_is_back_or_told(self):
         self.there("UserPromptSubmit",prompt=wake("turn off master plan in project",mid="cmsg_AAAAo1")); r=self.mp("off","--by",A,"--request","R-001","--why","asked by the owner"); s=self.mp("start"); o=self.there("UserPromptSubmit",prompt=wake("please paint the fence blue",mid="cmsg_AAAAo2")); self.assertTrue(self.db("select 1 from requests where text like '%fence%'"),(r,s,o)); self.assertEqual(s["channels"],[CHAN])
     def test_m3_edited_while_the_line_was_down(self):

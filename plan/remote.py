@@ -23,7 +23,7 @@ from pathlib import Path
 import backup
 
 HOOK_FIELDS = ("hook_event_name", "session_id", "prompt", "user_prompt", "turn_id", "agent_id", "stop_hook_active", "source")
-TIMEOUT = 8
+TIMEOUT = float(os.environ.get("MASTER_PLAN_HOOK_WAIT") or 8)  # the program ends a hook after 20 s; the tests give a slow computer more
 LONGEST = 4_000_000  # letters of one message; the server takes no more than this in one request
 
 
@@ -154,7 +154,7 @@ def hook(p: dict, tool: str) -> None:
     event, session = p.get("hook_event_name"), str(p.get("session_id") or "")
     f = waiting(session)
     log, before = f.parent.parent / "sent" / f.name, []
-    sent, until = read(log), time.monotonic() + 9
+    sent, until = read(log), time.monotonic() + TIMEOUT + 1
     down = f.parent.parent / "down" / f.name  # the outage: was it told, and what was stored late since
     outage = read(down)
     body = {k: p[k] for k in HOOK_FIELDS if k in p}

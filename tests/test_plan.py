@@ -706,13 +706,15 @@ def wake(text, mid="cmsg_AAAAm1", chan=CHAN):
 class Elsewhere(Case):
     """A conversation on another computer: only the address and a key, no project folder and no database there."""
 
+    HOOK_WAIT = "40"  # the server answers here, and a slow computer (GitHub's Windows has such minutes) must not look like an outage
+
     def setUp(self):
         super().setUp()
         self.mp("start")
         self.mp("setup", "--channel", CHAN, "--root", str(self.root))
         self.key = self.mp("door", "--new-key", "cloud", "--channel", CHAN)["key"]
         self.open_door()
-        self.far = {"MASTER_PLAN_HOME": str(self.tmp / "far-home"), "MASTER_PLAN_URL": self.url, "MASTER_PLAN_KEY": self.key,
+        self.far = {"MASTER_PLAN_HOOK_WAIT": self.HOOK_WAIT, "MASTER_PLAN_HOME": str(self.tmp / "far-home"), "MASTER_PLAN_URL": self.url, "MASTER_PLAN_KEY": self.key,
                     "CLAUDE_CODE_REMOTE": "true", "CLAUDE_CODE_ENTRYPOINT": "sdk-remote", "CLAUDE_CODE_SESSION_ID": A.split(":")[1]}
         self.away = self.tmp / "vm"
         self.away.mkdir()

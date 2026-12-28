@@ -300,6 +300,7 @@ class Far2(ts.Shared):
         self.assertRegex(str(out)+self.err, "server|settings|config", "stored in an orphan copy as if all is well")
 
 class Cloud2(tp.Elsewhere):
+    HOOK_WAIT = "8"  # as in use: here the server is silent on purpose
     def undelivered(self): return self.tmp/"far-home"/"undelivered"/"session-aaaa.jsonl"
     def test_e01_huge_message_does_not_hold_the_rest(self):
         self.there("UserPromptSubmit",prompt=wake("please read "+"log line of the server\n"*50000))
