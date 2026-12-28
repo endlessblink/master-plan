@@ -47,8 +47,8 @@ READS = {"today", "requests", "show", "list", "track", "context", "holders"}
 # conversation with a key.
 FROM_COMPUTER = {"add", "status", "context", "holders"}
 HERE_ONLY = {"setup", "door", "doctor", "backup", "check-file", "share", "join", "unshare", "sync", "host", "off"}
-CHECKED = {"status", "edit", "done", "drop", "approve", "undo", "settle", "same"}  # the rest is guarded by the lease itself
-CHANGES = ("status", "edit", "approve", "undo", "take", "handoff", "release", "override", "unheld", "request")
+CHECKED = {"status", "edit", "done", "drop", "approve", "undo", "settle", "same", "ask"}  # the rest is guarded by the lease itself
+CHANGES = ("status", "word", "edit", "approve", "undo", "take", "handoff", "release", "override", "unheld", "request")
 TEMP_ID = re.compile(r"\b[TR]-9\d{6,}\b")
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,40}")
 QUIET = 20  # seconds without a new try after the server did not answer, so that offline work is not slow
@@ -974,14 +974,14 @@ def cmd_take_message(args, root: Path) -> int:
 def contents(conn) -> dict:
     """What must be the same on both sides after a move."""
     out = {}
-    for t in ("tasks", "task_details", "deps", "requests", "request_tasks", "receipts", "approvals", "comments", "plan_events"):
+    for t in ("tasks", "task_details", "deps", "requests", "request_tasks", "receipts", "approvals", "shown", "comments", "plan_events"):
         rows = sorted(json.dumps([x for x in r], ensure_ascii=False, default=str) for r in conn.execute(f"select * from {t}"))
         out[t] = [len(rows), hashlib.sha256("\n".join(rows).encode()).hexdigest()]
     return out
 
 
 def rows(conn) -> set:
-    return {f"{t}:{json.dumps(list(r), ensure_ascii=False, default=str)}" for t in ("tasks", "task_details", "deps", "requests", "request_tasks", "receipts", "approvals", "comments", "plan_events") for r in conn.execute(f"select * from {t}")}
+    return {f"{t}:{json.dumps(list(r), ensure_ascii=False, default=str)}" for t in ("tasks", "task_details", "deps", "requests", "request_tasks", "receipts", "approvals", "shown", "comments", "plan_events") for r in conn.execute(f"select * from {t}")}
 
 
 def cmd_host(args, root: Path) -> int:

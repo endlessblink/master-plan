@@ -31,6 +31,7 @@ RULES = {
     "approval": "a change the owner can see waits for the owner's own words (off unless it is switched on)",
     "status_line": "an agent says in one short line which task it took, or finished and what was done",
     "offer": "an agent that finished a task is offered one the owner asked for and nobody took",
+    "design_waits": "a task whose design was shown to the owner waits for their word, is not built meanwhile, and is shown to them again when they are silent for long",
     "worker_hears": "an agent hears when the task it works on was changed, cancelled, closed or taken by somebody else",
     "file_tasks": "a task that another program wrote only in MASTER_PLAN.md is taken into the list, not wiped with the next change",
     "hand_edits": "a line written by hand in MASTER_PLAN.md is kept and shown, never overwritten silently",
@@ -108,6 +109,16 @@ create table if not exists approvals (
   what_to_try text not null,
   asked_at text not null,
   asked_by text not null
+);
+create table if not exists shown (
+  task_id text primary key,
+  what text not null,
+  seen_at text not null,
+  at text not null,
+  by text not null,
+  last_at text not null,
+  times integer not null default 0,
+  answer text
 );
 create table if not exists gate_blocks (
   session text not null,
@@ -574,6 +585,7 @@ def check_link(conn, rid: str, tid: str, by: str, right: bool, why: str) -> dict
     state = r["state"]
     if not right:
         conn.execute("delete from request_tasks where request_id = ? and task_id = ?", (r["id"], tid))
+        word_taken_back(conn, r["id"], tid, by)
         if not conn.execute("select 1 from request_tasks where request_id = ?", (r["id"],)).fetchone():  # nothing carries it now, so it is open again, with whoever saw it
             state = "new"
             conn.execute("update requests set state = 'new', closed_at = null where id = ?", (r["id"],))
@@ -637,6 +649,7 @@ def settle_request(conn, rid: str, by: str, task_ids: list[str], answered: str |
             check_fits(conn, r, [t for t in task_ids if t not in again], own)
     for t in task_ids:
         conn.execute("insert or ignore into request_tasks (request_id, task_id) values (?, ?)", (r["id"], t))
+    go_on = [t for t in task_ids if word_came(conn, r, t, by)]
     state = "linked" if linked else ("answered" if answered else "nothing")
     note = " | ".join(x for x in (f"in the project's own list: {own}" if own else None, answered, nothing, f"covers: {covers}" if covers else None, f"because: {because}" if because else None) if x)
     conn.execute("update request_also set settled_at = ? where request_id = ? and session = ? and settled_at is null", (now_iso(), r["id"], by))
@@ -651,7 +664,7 @@ def settle_request(conn, rid: str, by: str, task_ids: list[str], answered: str |
     if state == "nothing" and r["state"] == "new" and r["source"] == "unseen":  # often another agent's; whoever comes next sees that nobody read it
         event(conn, r["id"], "aside", None, None, by, f"{r['id']} opened a conversation and was put away before anyone read its words ({' '.join((note or '').split())[:160]}). "
               f"If you can read the chat and it is the owner's: report --message {r['text'].rsplit(' ', 1)[-1].rstrip(')')} --text \"…\"")
-    return {"id": r["id"], "state": state, "tasks": sorted(linked)}
+    return {"id": r["id"], "state": state, "tasks": sorted(linked), **({"next": f"{', '.join(go_on)} waited for this word and is open again, with the words on it. Claim it to go on"} if go_on else {})}
 
 
 def check_closing(conn, r: dict, note: str, because: str | None) -> None:
@@ -734,6 +747,54 @@ def triples(text: str) -> set:
 
 def one_similar(t: dict) -> str:
     return f"{t['id']} \"{' '.join(t['title'].split())[:110]}\" ({t['status']}{' ' + t['closed_at'][:10] if t['status'] == 'done' and t['closed_at'] else ''})"
+
+
+AGAIN_AFTER = ("-1 day", "-3 days")  # a design nobody answered is shown again after a day, and then every three
+
+
+def waits_for_word(conn, tid: str | None = None) -> list:
+    """Designs that were shown to the owner and that they have not answered yet, the oldest first."""
+    if not on(conn, "design_waits"):
+        return []
+    return conn.execute("select s.*, t.title from shown s join tasks t on t.id = s.task_id where s.answer is null and t.status = 'blocked' and t.archived_at is null and (? is null or t.id = ?) order by s.at", (tid, tid)).fetchall()
+
+
+def hold_for_word(conn, tid: str, new: str) -> None:
+    """While the owner has not answered, nobody builds it: not the one who drew it, and not another one who finds it."""
+    if new not in ("blocked", "dropped") and (w := waits_for_word(conn, tid)):
+        raise Refused(f"refused: {tid} was shown to the owner {w[0]['at'][:16].replace('T', ' ')} UTC ({' '.join(w[0]['what'].split())[:160]}) and waits for their word, so it is not built yet. "
+                      f"Their message that picks one or asks for a change moves it on: settle R-… --link {tid}. Shown by mistake: ask {tid} --withdraw --why \"…\".")
+
+
+def word_came(conn, r: dict, tid: str, by: str) -> bool:
+    """A message of the owner, written after the design was shown, was tied to its task: the task can be worked on again, with their words on it."""
+    if r["source"] not in ("typed", "reported") or not (w := waits_for_word(conn, tid)) or r["at"] < w[0]["at"]:
+        return False
+    conn.execute("update shown set answer = ? where task_id = ?", (r["id"], tid))
+    conn.execute("update tasks set status = 'open', updated_at = ? where id = ?", (now_iso(), tid))
+    event(conn, tid, "word", "blocked", "open", by, f"the owner answered what they were shown ({r['id']}): {' '.join(plain(r['text']).split())[:300]}")
+    event(conn, tid, "note", None, None, by, f"The owner saw \"{' '.join(w[0]['what'].split())[:160]}\" ({w[0]['seen_at'][:200]}) and wrote: {' '.join(plain(r['text']).split())[:500]}. "
+          "Build only what they said yes to. If they asked for a change, make it and show it again (ask).")
+    return True
+
+
+def word_taken_back(conn, rid: str, tid: str, by: str) -> None:
+    """The message was not about this design after all, so the task waits again, unless it is finished already."""
+    if conn.execute("select 1 from shown s join tasks t on t.id = s.task_id where s.task_id = ? and s.answer = ? and t.status in ('open', 'in_progress')", (tid, rid)).fetchone():
+        import plan_db
+        was = conn.execute("select status from tasks where id = ?", (tid,)).fetchone()[0]
+        conn.execute("update shown set answer = null where task_id = ?", (tid,))
+        conn.execute("update tasks set status = 'blocked', updated_at = ? where id = ?", (now_iso(), tid))
+        if plan_db.lease_of(conn, tid):
+            plan_db.free_lease(conn, tid, plan_db.now_s())
+        event(conn, tid, "status", was, "blocked", by, f"{rid} was not the owner's answer to the design, so it waits for their word again")
+
+
+def show_again(conn) -> list:
+    """What the owner left unanswered for long, all at once to one conversation, and then not again for three days."""
+    rows = [w for w in waits_for_word(conn) if conn.execute("select ? < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)", (w["last_at"], AGAIN_AFTER[min(w["times"], 1)])).fetchone()[0]]
+    conn.executemany("update shown set last_at = ?, times = times + 1 where task_id = ?", [(now_iso(), w["task_id"]) for w in rows])
+    return rows
 
 
 def check_new(conn, r: dict | None, title: str, at: str, made=(), by: str = "") -> str:
@@ -820,7 +881,8 @@ def offer(conn, by: str, after: str) -> dict | None:
     rows = conn.execute("select t.id, t.title, t.priority, t.created_at, coalesce(d.done_when, '') done_when from tasks t left join task_details d on d.task_id = t.id where t.status = 'open' and t.archived_at is null and t.id != ? "
                         "and exists (select 1 from request_tasks q join requests r on r.id = q.request_id where q.task_id = t.id and r.source in ('typed', 'reported')) "
                         "and not exists (select 1 from approvals a where a.task_id = t.id) and not exists (select 1 from leases l where l.task_id = t.id and l.holder is not null) "
-                        "and not exists (select 1 from plan_events e where e.task_id = t.id and (e.action = 'claim' or e.new_status in ('in_progress', 'blocked'))) "
+                        "and not exists (select 1 from plan_events e where e.task_id = t.id and (e.action = 'claim' or e.new_status in ('in_progress', 'blocked')) "
+                        "and e.id > coalesce((select max(w.id) from plan_events w where w.task_id = t.id and w.action = 'word'), 0)) "
                         "and t.created_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes') "
                         "and (select count(*) from gate_blocks g where g.what = 'offer:' || t.id) < ? and not exists (select 1 from gate_blocks g where g.what = 'offer:' || t.id and g.session = ?)", (after, OFFERS, by)).fetchall()
     twins = {c["id"] for c in copies(conn, 100)} if rows else set()

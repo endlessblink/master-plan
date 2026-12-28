@@ -624,6 +624,44 @@ def cmd_edit(args, root: Path) -> int:
     return say(out)
 
 
+def cmd_ask(args, root: Path) -> int:
+    """The owner was shown a design. Its task waits for their word: not free, not built, not done."""
+    with plan_db.open_db(root) as conn:
+        need_rules(conn)
+        tid = args.id.upper()
+        t = conn.execute("select status from tasks where id = ?", (tid,)).fetchone()
+        if not t:
+            raise Refused(f"refused: {tid} does not exist")
+        if not rules.on(conn, "design_waits"):
+            raise Refused("refused: the rule design_waits is off in this project")
+        waits = rules.waits_for_word(conn, tid)
+        if args.withdraw:
+            if not waits:
+                raise Refused(f"refused: {tid} is not waiting for the owner's word")
+            if not rules.says_something(args.why):
+                raise Refused("refused: --withdraw needs a real sentence in --why")
+            with conn:
+                conn.execute("delete from shown where task_id = ?", (tid,))
+                conn.execute("update tasks set status = 'open', updated_at = ? where id = ?", (plan_db.now_iso(), tid))
+                rules.event(conn, tid, "status", "blocked", "open", args.by, f"it does not wait for the owner's word after all: {args.why}")
+                rules.event(conn, tid, "aside", None, None, args.by, f"{tid} \"{rules.title_of(conn, tid)}\" no longer waits for your word on the design: {args.why}")
+            plan_db.render_markdown(conn, root)
+            return say({"ok": True, "id": tid, "status": "open"})
+        if not rules.says_something(args.what) or not (args.at or "").strip():
+            raise Refused("refused: say what the owner was shown (--what \"three designs of the menu\") and where they can see it (--at, the link, the number of the message with the card, or the file)")
+        if not waits:
+            code, res, _ = plan_db.change_status(conn, plan_db.Tasks(conn, root), tid, "blocked", args.by, args.token, f"shown to the owner, waits for their word: {args.what}")
+            if code:
+                print(res if isinstance(res, str) else res.get("message") or json.dumps(res, ensure_ascii=False), file=sys.stderr)
+                return code
+        ts = plan_db.now_iso()
+        with conn:
+            conn.execute("insert or replace into shown (task_id, what, seen_at, at, by, last_at, times, answer) values (?, ?, ?, ?, ?, ?, 0, null)", (tid, args.what, args.at.strip(), ts, args.by, ts))
+            rules.event(conn, tid, "shown", None, None, args.by, f"{args.what} ({args.at.strip()})")
+        plan_db.render_markdown(conn, root)
+    return say({"ok": True, "id": tid, "status": "waiting_for_word", "next": "Nothing to build until the owner answers. Their message that picks one or asks for a change, tied to this task, opens it again; you may go on with other work"})
+
+
 def cmd_approve(args, root: Path) -> int:
     with plan_db.open_db(root) as conn:
         need_rules(conn)
@@ -1220,6 +1258,11 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
         out.append(f"Waiting for the owner to try ({len(waits)}):")
         out += [f"- {w[0]} {line(w[1], 80)}: {line(w[2], 140)}" for w in waits[:limit]]
         out += [f"- and {len(waits) - limit} more"] if len(waits) > limit else []
+    looks = rules.waits_for_word(conn)
+    if looks:
+        out.append(f"Designs shown to the owner, waiting for their word, not to be built yet ({len(looks)}):")
+        out += [f"- {w['task_id']} {line(w['title'], 80)}: {line(w['what'], 120)} ({line(w['seen_at'], 160)}), shown {w['at'][:10]}" for w in looks[:limit]]
+        out += [f"- and {len(looks) - limit} more"] if len(looks) > limit else []
     off = [k for k in RULE_OFF if not rules.on(conn, k)]
     if off:
         out.append("Tell the owner in one line: " + " and ".join({"capture": "their messages are NOT recorded in this project", "stop_gate": "agents are not stopped when something is left open"}[k] for k in off)
@@ -1250,7 +1293,7 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
             note = plan_db.last_note(conn, w["id"])
             out.append(f"- {w['id']} {line(w['title'], 80)} ({who})" + (f". Last note: {line(note, 160)}" if note else ""))
         out += [f"- and {len(work) - limit} more"] if len(work) > limit else []
-    stuck = conn.execute("select id, title from tasks where status = 'blocked' and archived_at is null and id not in (select task_id from approvals) order by updated_at desc").fetchall()
+    stuck = conn.execute("select id, title from tasks where status = 'blocked' and archived_at is null and id not in (select task_id from approvals) and id not in (select task_id from shown where answer is null) order by updated_at desc").fetchall()
     if stuck:
         out.append(f"Blocked ({len(stuck)}), waiting for something:")
         why = "select reason from plan_events where task_id = ? and (action = 'note' or new_status = 'blocked') and coalesce(reason, '') != '' order by id desc limit 1"
@@ -1781,6 +1824,16 @@ def add_commands(sub) -> None:
     p = sub.add_parser("track", help="The owner's measure: is everything they asked for a task, and did each go all the way to being told")
     p.add_argument("--days", type=int, default=7)
     p.set_defaults(fn=cmd_track)
+
+    p = sub.add_parser("ask", help="You showed the owner a design to choose or approve: the task waits for their word, and is not built meanwhile")
+    p.add_argument("id")
+    p.add_argument("--what", help="what they were shown, such as \"three designs of the menu\"")
+    p.add_argument("--at", help="where they see it: the link, the number of the message with the card, or the file")
+    p.add_argument("--withdraw", action="store_true", help="it does not wait for the owner after all (with --why)")
+    p.add_argument("--why")
+    p.add_argument("--token")
+    by(p)
+    p.set_defaults(fn=cmd_ask)
 
     p = sub.add_parser("approve", help="The owner tried it and said yes, in a message of theirs")
     p.add_argument("id")
