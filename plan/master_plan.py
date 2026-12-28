@@ -574,6 +574,8 @@ def cmd_task(args, root: Path) -> int:
                     left = f"{r['id']} lists {items} things and {n} of them have a task; it stays open until each has one (`task … --request {r['id']}`), or `settle {r['id']} --covers` says how they were grouped"
                 else:
                     rules.settle_request(conn, r["id"], args.by, [tid], None, None, "added one by one with task --request")
+        if r and not args.key:
+            rules.say_status(conn, "opened", [tid], args.by)
         plan_db.render_markdown(conn, root)
     out = {"ok": True, "id": tid, **({"message": left} if left else {}), **({"look": near} if near else {})}
     if not args.done_when.strip():
@@ -650,7 +652,8 @@ def cmd_ask(args, root: Path) -> int:
         if not rules.says_something(args.what) or not (args.at or "").strip():
             raise Refused("refused: say what the owner was shown (--what \"three designs of the menu\") and where they can see it (--at, the link, the number of the message with the card, or the file)")
         if not waits:
-            code, res, _ = plan_db.change_status(conn, plan_db.Tasks(conn, root), tid, "blocked", args.by, args.token, f"shown to the owner, waits for their word: {args.what}")
+            mine = conn.execute("select token from leases where task_id = ? and holder = ?", (tid, args.by)).fetchone()  # taken with another tool of the project, which keeps the key itself
+            code, res, _ = plan_db.change_status(conn, plan_db.Tasks(conn, root), tid, "blocked", args.by, args.token or (mine and mine[0]), f"shown to the owner, waits for their word: {args.what}")
             if code:
                 print(res if isinstance(res, str) else res.get("message") or json.dumps(res, ensure_ascii=False), file=sys.stderr)
                 return code
@@ -1137,7 +1140,7 @@ def cmd_settle(args, root: Path) -> int:
             own = rules.meta(conn, "messages_only") == "on"
             if own and (args.task or args.did or args.again):
                 raise Refused("refused: this project keeps its tasks in its own list. Write the task there as usual, then settle with --link <its id>")
-            lines, near = [], []
+            lines, near, written = [], [], []
             again = [x.upper() for x in args.again]
             for x in again:
                 t = conn.execute("select status from tasks where id = ?", (x,)).fetchone()
@@ -1175,7 +1178,8 @@ def cmd_settle(args, root: Path) -> int:
                     continue
                 if not args.because and not args.like and rules.on(conn, "settle_fits"):
                     near.append(rules.check_new(conn, r, spec.replace("::", " "), r["at"], ids, args.by))
-                ids.append(create_task(conn, title, args.by, f"from {r['id']}", done_when=done.strip(), priority=args.priority, key=args.key or "", like=args.like or ""))
+                ids.append(fresh := create_task(conn, title, args.by, f"from {r['id']}", done_when=done.strip(), priority=args.priority, key=args.key or "", like=args.like or ""))
+                written += [fresh] * (not args.key)
             did = [finish_task(conn, spec, args.by, r) for spec in args.did]
             ids += did
             outs = [rules.settle_request(conn, x["id"], args.by, ids, args.answered, args.nothing, args.covers, "; ".join(lines), args.because, tuple(again), args.no_work) for x in asked]
@@ -1186,17 +1190,17 @@ def cmd_settle(args, root: Path) -> int:
                 conn.execute("update tasks set status = 'open', closed_at = null, updated_at = ? where id = ?", (plan_db.now_iso(), x))
                 rules.event(conn, x, "status", was, "open", args.by, f"the owner wrote that it is not right ({r['id']}): \"{plan_db.one_line(r['text'], 300)}\"")
                 conn.execute("delete from gate_blocks where what in (?, ?)", (f"said:finished:{x}", f"said:reopened:{x}"))
+        rules.say_status(conn, "opened", written, args.by)
         rules.say_status(conn, "reopened", again, args.by)
         for x in did:
             rules.say_status(conn, "finished", [x], args.by, unasked=True)
         plan_db.render_markdown(conn, root)
     if near := "; ".join(x for x in near if x):
         out = {**out, "look": near + f". If one is: `same {ids[-1]} T-… --why \"…\"`"}
+    look = rules.to_check(conn, asked, ids, written) if ids and not did else {}
     if len(asked) > 1:
-        return say({"ok": True, "settled": outs, **({"look": out["look"]} if near else {})})
-    if ids and len(r["text"]) > 40:
-        out = {**out, "the_owner_wrote": plan_db.one_line(r["text"], 600), "check": "is each thing they asked covered by these tasks? If not, add it now: `task … --request " + r["id"] + "`"}
-    return say({"ok": True, **out})
+        return say({"ok": True, **look, "settled": outs, **({"look": out["look"]} if near else {})})
+    return say({"ok": True, **look, **out})
 
 
 def cmd_same(args, root: Path) -> int:

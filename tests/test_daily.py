@@ -235,7 +235,7 @@ class ExactWords(tp.Case):
         self.assertIn("Copy the whole sentence", self.approve("--words", "the export works great").stderr)
         r = self.approve("--words", text)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertRegex(r.stderr, f'In your next message to the owner.*Master Plan: finished the task ".*", as you wrote: "{text}"')
+        self.assertRegex(r.stderr, f'In your next message to the owner(?s:.*)✅ T-\\d+ · .* · finished, as you wrote: "{text}"')
         self.assertEqual(self.db("select state from requests"), [("new",)], "the wish in it is still open")
         self.assertIn(f'T-001 was closed on the owner\'s words "{text}" in R-001', self.mp("today"))
         self.assertIn("T-001 was closed", self.hook("Stop")["reason"])

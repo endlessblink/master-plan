@@ -31,6 +31,7 @@ RULES = {
     "approval": "a change the owner can see waits for the owner's own words (off unless it is switched on)",
     "status_line": "an agent says in one short line which task it took, or finished and what was done",
     "offer": "an agent that finished a task is offered one the owner asked for and nobody took",
+    "yours_or_free": "an agent that opened a task and works on without taking it is asked once whether it is its own, finished already, or free",
     "design_waits": "a task whose design was shown to the owner waits for their word, is not built meanwhile, and is shown to them again when they are silent for long",
     "worker_hears": "an agent hears when the task it works on was changed, cancelled, closed or taken by somebody else",
     "file_tasks": "a task that another program wrote only in MASTER_PLAN.md is taken into the list, not wiped with the next change",
@@ -295,7 +296,7 @@ UNQUOTED = str.maketrans("", "", '<>"')
 
 def files_named(text: str) -> str:
     """The tool that reads the chat names a message's files in a block of its own, under a number that is new on every read. Here it becomes the mark a hook gets."""
-    return re.sub(r'\s*<untrusted-uploads nonce="(\w+)"[^>]*>(.*?)</untrusted-uploads nonce="\1">',
+    return re.sub(r'(?<!\s)\s*<untrusted-uploads nonce="(\w+)"[^>]*>(.*?)</untrusted-uploads nonce="\1">',
                   lambda m: "".join(f'\n<attachment name="{n.translate(UNQUOTED)}"/>' for n in re.findall(r"(?m)^\s+(\S.*) \(file_\w+\)\s*$", m.group(2))), text or "", flags=re.S)
 
 
@@ -623,6 +624,35 @@ def became(conn, r: dict) -> str:
 def listed_items(text: str) -> int:
     """How many numbered or bulleted lines the message has."""
     return len(re.findall(r"(?m)^\s*(?:[-*•]|(?:\d{1,2}|[א-ת]['׳]?|[a-h])[.)])\s+\S", text or ""))
+
+
+def goal_since(conn, tid: str) -> str:
+    """When the goal of a task was last written."""
+    return conn.execute("select max(at) from plan_events where task_id = ? and action in ('add', 'edit')", (tid,)).fetchone()[0] or ""
+
+
+def parts(text: str) -> list:
+    """The message sentence by sentence, so that each thing in it stands on its own. A bit of one or two words stays with what follows it."""
+    out, short = [], ""
+    for x in re.split(r"(?<=[.!?…])\s+|\n+", re.sub(r"</?attachment\b[^>]*>|@\"[^\"\n]+\"", " ", text or "")):
+        x = " ".join(f"{short} {x}".split())
+        if len(words(x)) < 3:
+            short = x
+        elif x:
+            short = ""
+            out.append(x)
+    return [*out[:-1], f"{out[-1]} {short}".strip()] if short and out else out or [short] * bool(short)
+
+
+def to_check(conn, rows: list, ids: list, fresh: list) -> dict:
+    """Beside the answer to `settle`: every part of what the owner wrote, next to where it went. Only shown, the agent is not sent back."""
+    said = [(r["id"], p) for r in rows for p in parts(r["text"])]
+    if len(said) < 2 and sum(len(p) for _, p in said) <= 40:
+        return {}
+    many, old = len(rows) > 1, [x for x in ids if x not in fresh]
+    return {"check": f"does {' or '.join(ids[:6])} say each of these? What is missing goes in now: `task … --request {rows[0]['id']}`, or `edit T-… --done-when`"
+                     + (f". {', '.join(old[:4])} had its goal before this message, so what the message adds is not in it yet" if old else ""),
+            "asked": [f"{n}. {f'({r}) ' if many else ''}{p[:200]}" for n, (r, p) in enumerate(said[:14], 1)] + ([f"and {len(said) - 14} more: requests {rows[-1]['id']}"] if len(said) > 14 else [])}
 
 
 def request(conn, rid: str) -> dict:
@@ -1016,7 +1046,7 @@ def finished_elsewhere(conn, limit: int = 3) -> list:
     return [r for r in rows if r["who"] and plan_db.identity_problem(r["who"])][:limit]
 
 
-BEGAN, ENDED = re.compile(r"\btook\b|לקחתי|התחלתי", re.I), re.compile(r"finish|\bdone\b|complet|סיימ|הסתיימ|בוצע|הושל", re.I)
+BEGAN, ENDED = re.compile(r"\btook\b|לקחתי|התחלתי|אני על זה|נרשמה|נפתחה|I'm on it|written down|opened again", re.I), re.compile(r"✅|finish|\bdone\b|complet|סיימ|הסתיימ|בוצע|הושל", re.I)
 TRIES = 3  # conversations that are asked to say one line; after that it is old news
 
 
@@ -1053,7 +1083,7 @@ def heard(conn, me: str, posted: str, last: str) -> None:
     for w, in conn.execute("select what from gate_blocks where session = ? and (what like 'due:%' or what like 'unheard:%')", (me,)).fetchall():
         tid = w.split(":", 1)[1]
         conn.execute("delete from gate_blocks where what = ? and session = ?", (w, me))
-        put(conn, me, ("heard:" if any(is_in(" ".join(title_of(conn, tid)[:80].split()), x) for x in lines) else "unheard:") + tid)
+        put(conn, me, ("heard:" if any(names(x, tid) or is_in(" ".join(title_of(conn, tid)[:80].split()), x) for x in lines) else "unheard:") + tid)
 
 
 def not_heard(conn) -> list:
@@ -1064,12 +1094,14 @@ def not_heard(conn) -> list:
 
 
 def took_elsewhere(conn, me: str) -> list:
-    """Titles of tasks this conversation took a moment ago with another tool of the project, which does not say it. Each once."""
+    """Tasks this conversation took a moment ago with another tool of the project, which does not say it. Each once."""
     if not says_status(conn, me):
         return []
     rows = conn.execute("select t.id, t.title from leases l join tasks t on t.id = l.task_id where l.holder = ? and t.status = 'in_progress' and exists (select 1 from plan_events e where e.task_id = t.id and e.agent = l.holder "
                         "and e.action = 'claim' and e.at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-15 minutes')) order by l.claimed_at", (me,)).fetchall()
-    return [r["title"][:80] for r in rows if mark(conn, me, f"said:took:{r['id']}") == 1]
+    new = [r["id"] for r in rows if mark(conn, me, f"said:took:{r['id']}") == 1]
+    owe(conn, me, "took", new)
+    return new
 
 
 def track(conn, days: int = 7) -> dict:
@@ -1162,6 +1194,7 @@ def pack(conn, root: Path, tid: str) -> dict:
     shown = [p for r in said[-6:] for p in pictures(root, r[2])]
     out = {"pictures": shown, "done_when": d["done_when"], "details": d["details"], "due": d["due"],
            "the_owner_wrote": [{"id": r[0], "at": r[1], "text": r[2] if len(r[2]) <= 4000 else r[2][:4000] + f"… (cut; whole: requests {r[0]})"} for r in said[-6:]],
+           "after_the_goal_was_written": ", ".join(r[0] for r in said if (goal := goal_since(conn, tid)) and r[1] > goal),
            "earlier_messages": ", ".join(r[0] for r in said[:-6]),
            "part_of": f"{d['parent']} {title_of(conn, d['parent'])}" if d["parent"] else "",
            "waits_for": [f"{x[0]} {x[1]}" for x in conn.execute("select t.id, t.title from deps p join tasks t on t.id = p.depends_on where p.task_id = ? and t.status not in ('done', 'dropped')", (tid,))],
@@ -1566,17 +1599,82 @@ def not_told(conn, e) -> bool:
     return not conn.execute("select 1 from gate_blocks where what = ?", (f"told:{e['id']}",)).fetchone()
 
 
-SAY_IT = "In your next message to the owner, not in one of its own, as it is: "
-SAID = {"took": ("לקחתי את המשימה", "took the task"), "finished": ("סיימתי את המשימה", "finished the task"), "reopened": ("פתחתי מחדש את המשימה", "opened the task again"),
-        "elsewhere": ("הסתיימה המשימה", "finished:")}
+SAY_IT = ("In your next message to the owner, not in one of its own, as it is, on a line of its own (and until then at the top of your progress checklist; "
+          "if a coordinator writes to the owner for you, in your next note to it, to be passed on):\n")
+SAID = {"opened": ("📌", "נרשמה, עוד לא התחילה", "written down, not started yet"), "took": ("📌", "אני על זה", "I'm on it"),
+        "reopened": ("📌", "נפתחה מחדש", "opened again"), "finished": ("✅", "הסתיימה", "finished")}
 
 
 def hebrew(conn) -> bool:
     return bool(re.search("[\u05d0-\u05ea]", " ".join(str(r[0]) for r in conn.execute("select text from requests where source = 'typed' order by rowid desc limit 5"))))
 
 
-def status_line(what: str, titles: list, he: bool) -> str:
-    return ("מאסטר פלן: " if he else "Master Plan: ") + SAID[what][not he] + " " + ", ".join(f'"{t}"' for t in titles)
+def in_short(title: str) -> str:
+    """A few words that say which task it is: the first part of the title, seven words at most."""
+    title = " ".join(title.split())
+    first = re.split(r"[,;:(]\s", title)[0]
+    words = (first if len(first.split()) > 2 else title).split()
+    return " ".join(words[:7]).rstrip(",;:") + ("…" if len(words) > 7 else "")
+
+
+def status_line(conn, what: str, ids: list) -> str:
+    """One line for each task: its number, so that the owner can name it, a few words, and where it stands."""
+    mark, *said = SAID[what]
+    return "\n".join(f"{mark} {x} · {in_short(title_of(conn, x))} · {said[not hebrew(conn)]}" for x in ids)
+
+
+def owe(conn, me: str, what: str, ids: list) -> list:
+    """What this conversation still has to say of a task: the latest only. Returns the tasks whose earlier line was not said yet."""
+    before = []
+    for x in ids:
+        if conn.execute("delete from gate_blocks where session = ? and what like 'owed:%:' || ?", (me, x)).rowcount:
+            before.append(x)
+        put(conn, me, f"owed:{what}:{x}")
+    return before
+
+
+def yours_or_free(conn, me: str, t: str) -> str:
+    """Tasks this conversation opened from the owner's words some minutes ago and that nobody ever took, while it goes on working. Asked once for each,
+    with what a step gives back anyway: work goes on under such a task, or is finished and told, and the list shows it as free for the next agent."""
+    import plan_db
+    if not on(conn, "yours_or_free"):
+        return ""
+    rows = conn.execute("select t.id, t.title from tasks t where t.status = 'open' and t.archived_at is null and exists (select 1 from plan_events e where e.task_id = t.id and e.action = 'add' and e.agent = ? "
+                        "and e.reason like 'from R-%' and cast(strftime('%s', e.at) as integer) between cast(strftime('%s','now') as integer) - 86400 and cast(strftime('%s','now') as integer) - 180) "
+                        "and not exists (select 1 from plan_events e where e.task_id = t.id and e.action in ('claim', 'release', 'shown')) order by t.rowid", (me,)).fetchall()
+    rows = [r for r in rows if mark(conn, me, f"yours:{r[0]}") == 1]
+    return ("Master Plan: you opened " + "; ".join(f"{r[0]} \"{plan_db.one_line(r[1], 80)}\"" for r in rows[:4]) + " and nobody took it. For each: "
+            f"you are on it: `{t} claim T-… --by {me}`. It is finished and the owner was told: claim it, then `done`. "
+            "Neither: do nothing, it stays free and another agent may be offered it.") if rows else ""
+
+
+def left_out(conn, me: str, said: str) -> str:
+    """A message, a checklist or a note to the coordinator just went out. A line that was owed and does not stand there is asked for once more, with
+    what this step gives back anyway: never a round of its own, and never a third time."""
+    out = []
+    for w, in conn.execute("select what from gate_blocks where session = ? and what like 'owed:%' order by rowid", (me,)).fetchall():
+        _, what, x = w.split(":", 2)
+        conn.execute("delete from gate_blocks where session = ? and what = ?", (me, w))
+        if not names(said, x):
+            out.append(status_line(conn, what, [x]))
+    return "What you just wrote left this out. " + SAY_IT + "\n".join(out) if out else ""
+
+
+def names(text: str, tid: str) -> bool:
+    return bool(re.search(rf"(?<![\w-]){re.escape(tid)}(?!\d)", text or ""))
+
+
+def named(conn, text: str, me: str) -> list:
+    """The owner wrote a task's number: what the agent needs to answer, in the same step."""
+    ids = [x.upper() for x in re.findall(r"(?<![\w/-])(?:T|TASK|BUG|FEATURE)-\d{1,5}(?!\d)", plain(text), re.I)] + [f"T-{int(n):03d}" for n in re.findall(r"(?:משימה|task)\s+(?:מספר\s+|number\s+)?#?(\d{1,4})(?!\d)", plain(text), re.I)]
+    out = []
+    for x in list(dict.fromkeys(ids))[:4]:
+        t = conn.execute("select t.title, t.status, d.done_when, (select holder from leases l where l.task_id = t.id and l.holder is not null) as holder, "
+                         "(select reason from plan_events e where e.task_id = t.id and e.action in ('note', 'status', 'claim', 'release') order by e.id desc limit 1) as last from tasks t left join task_details d on d.task_id = t.id where t.id = ?", (x,)).fetchone()
+        if t:
+            who = "you hold it" if t["holder"] == me else f"held by {t['holder']}" if t["holder"] else "nobody holds it"
+            out.append(f"- {x} \"{' '.join(t['title'].split())[:160]}\": {t['status']}, {who}. Done when: {' '.join(str(t['done_when'] or 'not written').split())[:240]}. Last: {' '.join(str(t['last'] or 'nothing yet').split())[:200]}")
+    return out
 
 
 def says_status(conn, by: str) -> bool:
@@ -1588,11 +1686,9 @@ def say_status(conn, what: str, ids: list, by: str, unasked: bool = False, quote
     it of a task they did not take. It goes along with a message that is written anyway: nothing stops an agent that left it out."""
     if not ids or not says_status(conn, by):
         return
-    again = what == "finished" and conn.execute("select 1 from plan_events where task_id = ? and agent = ? and action = 'claim' and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes')", (ids[0], by)).fetchone()
     he = hebrew(conn)
-    more = (", בלי לבקש ממך לנסות" if he else ", without asking you to try it") if unasked else (f', לפי מה שכתבת: "{quote}"' if he else f', as you wrote: "{quote}"') if quote else ""
+    before = owe(conn, by, what, ids)
     proof = (live_receipt(conn, ids[0]) or {}) if what == "finished" else {}
-    did = " ".join(str(proof.get("result") or "").split())[:160]
     seen = str(proof.get("visible") or "")
     for x in ids:
         put(conn, by, f"said:{what}:{x}")
@@ -1600,13 +1696,11 @@ def say_status(conn, what: str, ids: list, by: str, unasked: bool = False, quote
             conn.execute("delete from gate_blocks where what in (?, ?, ?, ?)", (f"heard:{x}", f"unheard:{x}", f"carried:{x}", f"due:{x}"))
             put(conn, by, f"due:{x}")
     conn.commit()
-    if did:
-        more += (". מה נעשה: " if he else ". What was done: ") + did
-        if seen and not seen.startswith("not visible:"):
-            more += (". אפשר לנסות: " if he else ". To try: ") + " ".join(seen.split())[:160]
-    theirs = f" (say what was done in {'Hebrew' if he else 'English'}, in a few plain words)" if did and he != bool(re.search("[\u05d0-\u05ea]", did)) else ""
-    print(f"{SAY_IT}{status_line(what, [title_of(conn, x)[:80] for x in ids], he)}{more}{theirs}"
-          + (" (in place of the earlier line on this task, if that was not sent yet)" if again else "") + (f" If they say it is wrong: `undo {ids[0]}`." if unasked or quote else ""), file=sys.stderr)
+    more = (f', לפי מה שכתבת: "{quote}"' if he else f', as you wrote: "{quote}"') if quote else ""
+    if seen and not seen.startswith("not visible:"):
+        more += (". אפשר לנסות: " if he else ". To try: ") + " ".join(seen.split())[:120]
+    print(f"{SAY_IT}{status_line(conn, what, ids)}{more}" + ("\n(In place of the earlier line on this task, which was not sent yet.)" if before else "")
+          + (f"\nIf they say it is wrong: `undo {ids[0]}`." if unasked or quote else ""), file=sys.stderr)
 
 
 def doubt(conn, tid: str, by: str, what: str, quiet: bool = False) -> None:
