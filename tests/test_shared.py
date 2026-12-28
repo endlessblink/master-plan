@@ -324,14 +324,17 @@ class Shared(Case):
         self.same()
 
     def test_a_server_that_does_not_answer_slows_nobody_down_for_long(self):
+        t0 = time.monotonic()
+        self.hook("UserPromptSubmit", prompt="the usual one")
+        usual = time.monotonic() - t0       # a busy computer is slow without us too: only what we add is measured
         self.cut("silent")
         t0 = time.monotonic()
         self.hook("UserPromptSubmit", prompt="one thing")
         first, t0 = time.monotonic() - t0, time.monotonic()
         self.hook("Stop")
         self.mp("task", "Quick one", "--done-when", "it is quick", "--by", A)
-        self.assertLess(first, 12)
-        self.assertLess(time.monotonic() - t0, 5)
+        self.assertLess(first, 10 + 3 * usual)
+        self.assertLess(time.monotonic() - t0, 4 + 4 * usual)
 
     def test_the_server_is_killed_in_the_middle_and_starts_again(self):
         def many():
