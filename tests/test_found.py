@@ -406,6 +406,30 @@ class Local3(tp.Case):
         c.execute("update leases set seen_at=seen_at+86400*30, expires_at=expires_at+86400*30"); c.commit(); c.close()
         self.assertEqual(self.run_mp("claim","T-001","--by",B).returncode,0,"held for 30 days by nobody, after the clock was wrong once")
 
+    def ran_out(self, minutes, seen=None):
+        """T-001 is held by A, last renewed that long ago; the list last heard of A's conversation `seen` minutes ago."""
+        self.ready_task(); self.mp("claim","T-001","--by",A); c=sqlite3.connect(self.root/".watchpost"/"db.sqlite"); c.create_function("master_plan_here",0,lambda:1)
+        c.execute("update leases set seen_at=?, expires_at=?",(time.time()-minutes*60,time.time()-minutes*60+1800))
+        c.execute("update plan_events set at='2020-01-01T00:00:00Z'"); c.execute("delete from session_seen")
+        if seen is not None: c.execute("insert into session_seen(session,at) values(?,strftime('%Y-%m-%dT%H:%M:%SZ','now',?))",(A,f"-{seen} minutes"))
+        c.commit(); c.close()
+    def test_g10_a_hold_of_an_active_conversation_is_not_handed_over(self):
+        self.ran_out(50,seen=5); r=self.run_mp("claim","T-001","--by",B); said=r.stdout+r.stderr
+        self.assertEqual(r.returncode,3,said); self.assertIn(A,said); self.assertIn("still active",said); self.assertIn("25 min",said)
+        self.assertEqual(self.run_mp("next","--by",B).returncode,5,"nor as the next free task")
+        self.assertEqual(self.run_mp("touch","T-001","--by",A).returncode,0,"its holder renews it")
+    def test_g11_a_dead_conversation_frees_its_task(self):
+        self.ran_out(50); self.assertEqual(self.run_mp("claim","T-001","--by",B).returncode,0,"no sign of it at all")
+    def test_g12_silent_for_half_an_hour_is_free(self):
+        self.ran_out(50,seen=31); self.assertEqual(self.run_mp("next","--by",B).returncode,0)
+    def test_g13_no_hold_lasts_for_ever(self):
+        self.ran_out(12*60+1,seen=0); self.assertEqual(self.run_mp("claim","T-001","--by",B).returncode,0,"active, but with other things for twelve hours")
+    def test_g14_a_long_step_shows_in_the_conversations_own_file(self):
+        me="claude:0f0f0f0f-1111-4111-8111-111111111111"; home=self.tmp/"somebody"; d=home/".claude"/"projects"/"x"; d.mkdir(parents=True); f=d/f"{me.split(':')[1]}.jsonl"; f.write_text("{}")
+        self.ran_out(50); c=sqlite3.connect(self.root/".watchpost"/"db.sqlite"); c.create_function("master_plan_here",0,lambda:1); c.execute("update leases set holder=?",(me,)); c.commit(); c.close()
+        env={"HOME":str(home),"USERPROFILE":str(home)}; self.assertEqual(self.run_mp("claim","T-001","--by",B,env=env).returncode,3)
+        os.utime(f,(time.time()-3600,)*2); self.assertEqual(self.run_mp("claim","T-001","--by",B,env=env).returncode,0,"and it ends with that file too")
+
 
 class Move(ts.Shared):
     """share/unshare killed at different moments; afterwards the same command must finish the job."""

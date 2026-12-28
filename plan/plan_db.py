@@ -362,6 +362,28 @@ def lease_seconds(conn: sqlite3.Connection) -> float:
     return DEFAULT_LEASE_SECONDS
 
 
+STILL_ACTIVE_LEASES = 24  # with half an hour a lease: twelve hours without a renewal end a hold, however busy its conversation is with other things
+
+
+def last_sign(conn: sqlite3.Connection, holder: str) -> float:
+    """When the holder's conversation was last active: what it did in this list, and its own file on this computer. 0: no sign of it."""
+    at = [0.0]
+    for sql in ("select strftime('%s', max(at)) from session_seen where lower(session) = lower(?)", "select strftime('%s', max(at)) from plan_events where lower(agent) = lower(?)"):
+        try:
+            at.append(float(conn.execute(sql, (holder,)).fetchone()[0] or 0))
+        except sqlite3.OperationalError:
+            pass  # a list without the rules' tables
+    tool, _, session = holder.partition(":")
+    if tool.casefold() == "claude" and re.fullmatch(r"[0-9A-Za-z-]{8,}", session):
+        for f in (Path.home() / ".claude" / "projects").glob(f"*/{session}.jsonl"):
+            try:
+                at.append(f.stat().st_mtime)
+            except OSError:
+                pass
+    now = now_s()
+    return max(a for a in at if a <= now + 60)  # a time in the future says nothing
+
+
 def lease_of(conn: sqlite3.Connection, tid: str, now: float | None = None) -> dict | None:
     row = conn.execute("select * from leases where task_id = ?", (tid,)).fetchone()
     if not row:
@@ -377,6 +399,11 @@ def lease_of(conn: sqlite3.Connection, tid: str, now: float | None = None) -> di
     if d["holder"]:
         ahead = (d["seen_at"] or 0) > now + 3600  # written while a clock was wrong: it says nothing
         d["state"] = "live" if (d["expires_at"] or 0) > now and not ahead else "expired"
+        if d["state"] == "expired" and not ahead:
+            secs = lease_seconds(conn)
+            until = min(last_sign(conn, d["holder"]) + secs, (d["seen_at"] or 0) + STILL_ACTIVE_LEASES * secs)
+            if until > now:  # it could not renew (Watchpost was down, a long step), but it is there and works
+                d["state"], d["renewed_until"], d["expires_at"] = "live", d["expires_at"], until
         d["seconds_left"] = max(0, round((d["expires_at"] or 0) - now, 1))
         d["seen_ago_seconds"] = round(now - (d["seen_at"] or now), 1)
     else:
@@ -474,9 +501,12 @@ def refuse(payload: dict, message: str, code: int) -> int:
 
 
 def held_message(tid: str, l: dict) -> str:
-    return (f"refused: {tid} is held by {l['holder']}{' (' + l['display'] + ')' if l.get('display') else ''}, lease "
-            f"{l['seconds_left']:g}s left (generation {l['generation']}). Take another task (next), or ask the holder to "
-            "hand it over.")
+    who = f"{l['holder']}{' (' + l['display'] + ')' if l.get('display') else ''}"
+    if l.get("renewed_until"):
+        return (f"refused: {tid} is held by {who} (generation {l['generation']}). It did not renew in time, but its conversation is still active. "
+                f"Without another sign of it the task is free in {max(1, round(l['seconds_left'] / 60))} min. Take another task (next).")
+    return (f"refused: {tid} is held by {who}, lease {l['seconds_left']:g}s left (generation {l['generation']}). "
+            "Take another task (next), or ask the holder to hand it over.")
 
 
 # ---------- the task list: the database, or the plan file (markdown mode) ----------
