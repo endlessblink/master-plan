@@ -533,6 +533,15 @@ class Task(Case):
         self.assertNotIn("named these", said(self.hook("UserPromptSubmit", me=B, prompt="what about T-9999?")))
         self.assertNotIn("named these", said(self.hook("UserPromptSubmit", me=B, prompt="buy 12 sacks")))
 
+    def test_the_one_that_took_it_with_another_tool_can_say_that_it_waits(self):
+        t = self.ready_task("Oil the gate")
+        self.mp("claim", t, "--by", B)
+        for f in (self.root / ".watchpost" / "tokens").glob("*.json"):
+            f.unlink()
+        self.no("ask", t, "--by", A, "--what", "two oils for the gate", "--at", "https://example.com/i", says="held by")
+        self.mp("ask", t, "--by", B, "--what", "two oils for the gate", "--at", "https://example.com/i")
+        self.assertEqual(self.state(t), "blocked")
+
     def test_every_part_of_a_message_is_shown_where_it_is_settled(self):
         r = self.ask("The top is too crowded. In the basket I see only two shops. What about Green Fields? And when it fits, the bakery too. Thanks!")
         raw = self.run_mp("settle", r, "--by", A, "--task", "The top of the basket has room :: the top is not crowded", "--task", "All shops stand in the basket :: Green Fields too").stdout

@@ -652,7 +652,8 @@ def cmd_ask(args, root: Path) -> int:
         if not rules.says_something(args.what) or not (args.at or "").strip():
             raise Refused("refused: say what the owner was shown (--what \"three designs of the menu\") and where they can see it (--at, the link, the number of the message with the card, or the file)")
         if not waits:
-            code, res, _ = plan_db.change_status(conn, plan_db.Tasks(conn, root), tid, "blocked", args.by, args.token, f"shown to the owner, waits for their word: {args.what}")
+            mine = conn.execute("select token from leases where task_id = ? and holder = ?", (tid, args.by)).fetchone()  # taken with another tool of the project, which keeps the key itself
+            code, res, _ = plan_db.change_status(conn, plan_db.Tasks(conn, root), tid, "blocked", args.by, args.token or (mine and mine[0]), f"shown to the owner, waits for their word: {args.what}")
             if code:
                 print(res if isinstance(res, str) else res.get("message") or json.dumps(res, ensure_ascii=False), file=sys.stderr)
                 return code
