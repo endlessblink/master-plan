@@ -357,6 +357,14 @@ class Leaving(test_found2.Moving):
         self.assertIn(("Written at home",), self.there("select title from tasks"))
         self.assertEqual(self.hook("UserPromptSubmit", me=B, prompt="nobody records this", cwd=self.two, env=self.e2), {})
 
+    def test_off_finds_the_message_whose_answer_was_lost_on_the_way_here(self):
+        self.line.state = "lost"  # the server has it, and this computer does not know
+        self.hook("UserPromptSubmit", me=B, prompt="turn off master plan in two", cwd=self.two, env=self.e2)
+        self.line.state = "up"
+        rid = self.there("select id from requests where text like 'turn off%'")[0][0]
+        self.second("off", "--by", B, "--request", rid, "--why", "the owner asked for it")
+        self.assertEqual(self.there("select state from requests where id = ?", rid), [("answered",)])
+
     def test_taking_it_off_the_server_needs_the_owners_words_and_the_other_is_told(self):
         self.no("unshare", "--remove-from-server", "--by", A)
         self.hook("UserPromptSubmit", prompt="please add an export button")

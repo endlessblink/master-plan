@@ -1405,6 +1405,9 @@ def cmd_off(args, root: Path) -> int:
     if not is_on(project):
         raise Refused("refused: this project is not on master-plan")
     out, asked = {"ok": True, "root": str(project)}, None
+    if (far := shared.link(root)):
+        with contextlib.suppress(shared.Unreachable):  # the message may have reached the server while its answer was lost on the way here
+            shared.reach(root, far)
     with plan_db.open_db(root) as conn:
         if not rules.by_hand(args.by):
             asked = rules.owner_words(conn, args.request, None, "turning master-plan off here")
@@ -1413,7 +1416,7 @@ def cmd_off(args, root: Path) -> int:
                 raise Refused(f"refused: {asked['id']} turned it off once already, and it was turned on again since. It needs a new message")
     done = ["--answered", "master-plan was turned off on this computer, as asked"]
     whole = asked and asked["state"] == "new"
-    if (far := shared.link(root)):  # only this computer leaves; the list stays on the server for the others
+    if far:  # only this computer leaves; the list stays on the server for the others
         try:
             shared.reach(root, far)  # nothing is settled before it is sure that this can be finished
             if whole:

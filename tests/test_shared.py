@@ -346,8 +346,11 @@ class Shared(Case):
         home = next((self.tmp / "home" / "replicas").glob("*.json"))
         home.write_text(json.dumps({**json.loads(home.read_text()), "quiet_until": 0}))
         t0 = time.monotonic()
+        self.run_mp("--help")
+        start = time.monotonic() - t0  # how long one program takes to start on this computer
+        t0 = time.monotonic()
         self.mp("task", "While the line is long", "--done-when", "it is seen", "--by", A)  # not held up by the 16 before it
-        self.assertLess(time.monotonic() - t0, 45)
+        self.assertLess(time.monotonic() - t0, 42 + 10 * start)  # a command waits 40 seconds at most, and 2 for the answer that is on its way
         self.assertGreater(self.there("select count(*) from tasks")[0][0], 3)
         self.back()
         self.assertEqual(self.there("select title from tasks order by id"), [("Export button",)] + [(f"Thing {i}",) for i in range(16)] + [("While the line is long",)])
