@@ -508,9 +508,11 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opene
         links = rules.hand_out_links(conn, me) if person and from_owner and rules.on(conn, "second_look") else []
         listed = person and from_owner and rules.meta(conn, "messages_only") != "on"
         twins = rules.hand_out_copies(conn, me) if listed and rules.on(conn, "second_look") else []
-        ended = rules.finished_elsewhere(conn) if listed and rules.on(conn, "status_line") else []
+        ended = [*rules.finished_elsewhere(conn), *rules.not_heard(conn)][:5] if listed and rules.on(conn, "status_line") else []
         for e in ended:
-            rules.mark(conn, me, f"said:finished:{e['id']}")
+            rules.carry(conn, e["id"], me)
+        taken_from_me = rules.carried_away(conn, me) if me else []
+        took = rules.took_elsewhere(conn, me) if me else []
         news = rules.changed_for(conn, me) if me and rules.on(conn, "worker_hears") else []
         again = rules.show_again(conn) if listed else []
     if again:
@@ -528,8 +530,12 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opene
                      f"For each: {t} link R-… T-… (or none) --by {me} --right or --wrong, with --why \"…\". "
                      f"If you may not or cannot answer here: --cannot, with what you saw in --why, and another conversation is asked. {ONE_BY_ONE} In the same step as other commands of yours, not in one of its own. Nothing to write to the owner.")
     if ended:
-        lines.append("Finished, and nobody told the owner here. In your next message to them, not in one of its own, as it is: "
+        lines.append("Finished, and nobody told the owner here. " + rules.SAY_IT
                      + rules.status_line("elsewhere", [rules.title_of(conn, e["id"])[:80] for e in ended], rules.hebrew(conn)))
+    if took:
+        lines.append(rules.SAY_IT + rules.status_line("took", took, rules.hebrew(conn)))
+    if taken_from_me:
+        lines.append("Another conversation tells the owner that these are finished, so leave that line out of your messages: " + ", ".join(f'"{x}"' for x in taken_from_me))
     if twins:
         lines.append("These tasks came from the owner's messages and nobody took them. Another tool wrote tasks about the same time, so the work may go on under one of those:\n"
                      + "\n".join(f"- {c['id']} \"{plan_db.one_line(c['title'], 110)}\" ~ " + "; ".join(rules.one_similar(x) for x in c["near"]) for c in twins)
@@ -813,7 +819,7 @@ def handle(p: dict) -> None:
     if event == "PostToolUse":
         mark = backup.home() / "seen" / (re.sub(r"[^A-Za-z0-9._-]", "_", me) + ".touch")
         try:
-            if not p.get("shows") and time.time() - mark.stat().st_mtime < 300:
+            if not p.get("shows") and not p.get("took") and time.time() - mark.stat().st_mtime < 300:
                 return
         except OSError:
             pass
@@ -870,6 +876,39 @@ def showed(p: dict) -> str:
     given = given if isinstance(given, dict) else {}
     sent = given.get("files") if tool == "SendUserFile" else given.get("attached_outputs") if tool == "post_message" else None
     return "a picture" if tool == "post_widget" or sent and PICTURE.search(json.dumps(sent, ensure_ascii=False)) else ""
+
+
+OUR_LINE = re.compile(r"[^\n]*(?:מאסטר פלן|Master Plan)[^\n]*")
+CLAIMS = re.compile(r"\b(?:wp-task|plan-db)\b.*\b(?:claim|next)\b", re.S)
+
+
+def our_lines(text) -> str:
+    return "\n".join(OUR_LINE.findall(str(text or "")))[:6000]
+
+
+def posted(p: dict) -> str | None:
+    """The lines about Master Plan in what this conversation posted to the owner lately, from its own file. Only those lines go on from here.
+    None when the file cannot be read: then nobody knows what the owner saw, and nothing is said twice because of that."""
+    if not p.get("transcript_path"):
+        return None
+    out = []
+    try:
+        with open(p["transcript_path"], "rb") as f:
+            f.seek(max(0, os.path.getsize(p["transcript_path"]) - 4_000_000))
+            for line in f:
+                if b"tool_use" not in line or b"_message" not in line and b"post_widget" not in line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:  # cut by the seek, or still being written
+                    continue
+                content = (r.get("message") or {}).get("content")
+                for b in content if r.get("type") == "assistant" and isinstance(content, list) else []:
+                    if isinstance(b, dict) and b.get("type") == "tool_use" and str(b.get("name")).rsplit("__", 1)[-1] in ("post_message", "edit_message", "post_widget"):
+                        out.append(our_lines((b.get("input") or {}).get("text")))
+    except OSError:
+        return None
+    return "\n".join(x for x in out if x)[-6000:]
 
 
 def may_wait(conn, me: str, t: str, what: str) -> str:
@@ -934,7 +973,8 @@ def on_event(p: dict, event: str, me: str, root: Path, t: str, first: bool) -> N
         if event == "PostToolUse" and me:
             with conn:
                 news = rules.changed_for(conn, me) if rules.on(conn, "worker_hears") else []
-            lines = [NEWS + "\n".join(news)] * bool(news) + [x for x in [may_wait(conn, me, t, str(p.get("shows") or "")) if rules.rules_on(conn) else ""] if x]
+                took = rules.took_elsewhere(conn, me)
+            lines = [NEWS + "\n".join(news)] * bool(news) + ([rules.SAY_IT + rules.status_line("took", took, rules.hebrew(conn))] if took else []) + [x for x in [may_wait(conn, me, t, str(p.get("shows") or "")) if rules.rules_on(conn) else ""] if x]
             if lines:
                 context(event, "\n\n".join(lines))
         if event == "SessionStart" and rules.on(conn, "session_start"):
@@ -944,6 +984,9 @@ def on_event(p: dict, event: str, me: str, root: Path, t: str, first: bool) -> N
         elif event == "UserPromptSubmit" and rules.on(conn, "capture"):
             on_prompt(conn, root, me, found, t, first and rules.on(conn, "session_start"), opened, bool(me) and not is_automated_run(p), bool(p.get("quoted")) or only_quotes(p))
         elif event == "Stop" and not is_automated_run(p):
+            if me and isinstance(p.get("posted"), str):
+                with conn:
+                    rules.heard(conn, me, p["posted"], str(p.get("ended_with") or ""))
             on_stop(conn, me, t, str(p.get("last_assistant_message") or ""))
 
 
@@ -960,6 +1003,9 @@ def main() -> int:
         p = whole(json.loads(sys.stdin.read() or "{}"))
         if isinstance(p, dict) and p.get("hook_event_name") == "PostToolUse" and p.get("tool_name"):
             p["shows"] = showed(p)
+            p["took"] = "yes" if CLAIMS.search(str((p.get("tool_input") or {}).get("command") or "")) else ""
+        if isinstance(p, dict) and p.get("hook_event_name") == "Stop" and (lines := posted(p)) is not None:
+            p["posted"], p["ended_with"] = lines, our_lines(p.get("last_assistant_message"))
         if isinstance(p, dict) and os.environ.get("MASTER_PLAN_URL"):
             import master_plan
             import remote

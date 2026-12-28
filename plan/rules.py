@@ -1011,6 +1011,62 @@ def finished_elsewhere(conn, limit: int = 3) -> list:
     return [r for r in rows if r["who"] and plan_db.identity_problem(r["who"])][:limit]
 
 
+BEGAN, ENDED = re.compile(r"\btook\b|לקחתי|התחלתי", re.I), re.compile(r"finish|\bdone\b|complet|סיימ|הסתיימ|בוצע|הושל", re.I)
+TRIES = 3  # conversations that are asked to say one line; after that it is old news
+
+
+def put(conn, session: str, what: str) -> None:
+    conn.execute("insert or ignore into gate_blocks (session, what, times) values (?, ?, 1)", (session, what))
+
+
+def carry(conn, tid: str, me: str) -> None:
+    """This conversation says the line from now on. One that had it before and may still be awake hears that, so the owner reads it once."""
+    for s, in conn.execute("select session from gate_blocks where what in (?, ?) and session != ?", (f"due:{tid}", f"unheard:{tid}", me)).fetchall():
+        put(conn, s, f"carried:{tid}")
+    conn.execute("delete from gate_blocks where what in (?, ?) or what = ? and session = ?", (f"due:{tid}", f"unheard:{tid}", f"carried:{tid}", me))
+    mark(conn, me, f"said:finished:{tid}")
+    put(conn, me, f"due:{tid}")
+
+
+def carried_away(conn, me: str) -> list:
+    out = [title_of(conn, w[8:])[:80] for w, in conn.execute("select what from gate_blocks where session = ? and what like 'carried:%'", (me,)).fetchall()]
+    conn.execute("delete from gate_blocks where session = ? and what like 'carried:%'", (me,))
+    return out
+
+
+def is_in(title: str, text: str) -> bool:
+    """The line as asked, or in other words: most words of the title stand there."""
+    words = [w for w in re.findall(r"\w+", title.lower()) if len(w) > 2]
+    there = set(re.findall(r"\w+", text.lower()))
+    return bool(title) and (title in text or len(words) > 2 and sum(w in there for w in words) >= 0.6 * len(words))
+
+
+def heard(conn, me: str, posted: str, last: str) -> None:
+    """At the end of a turn: did the lines this conversation was asked to say reach the owner? In a claude.ai project they see only what is posted there."""
+    chat = conn.execute("select 1 from from_chat f join requests r on r.id = f.request_id where r.session = ? union select 1 from from_chat f join request_also a on a.request_id = f.request_id where a.session = ? limit 1", (me, me)).fetchone()
+    lines = [" ".join(x.split()) for x in (posted if chat else posted + "\n" + last).splitlines() if ENDED.search(x) or not BEGAN.search(x)]
+    for w, in conn.execute("select what from gate_blocks where session = ? and (what like 'due:%' or what like 'unheard:%')", (me,)).fetchall():
+        tid = w.split(":", 1)[1]
+        conn.execute("delete from gate_blocks where what = ? and session = ?", (w, me))
+        put(conn, me, ("heard:" if any(is_in(" ".join(title_of(conn, tid)[:80].split()), x) for x in lines) else "unheard:") + tid)
+
+
+def not_heard(conn) -> list:
+    """Finished lines whose conversation ended its turn without a message to the owner. The next conversation the owner writes in says them."""
+    return conn.execute("select distinct t.id, t.title from gate_blocks g join tasks t on t.id = substr(g.what, 9) where g.what like 'unheard:%' and t.status = 'done' and exists (select 1 from request_tasks q where q.task_id = t.id) "
+                        "and t.closed_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-7 days') and not exists (select 1 from gate_blocks h where h.what = 'heard:' || t.id) "
+                        "and (select sum(times) from gate_blocks s where s.what = 'said:finished:' || t.id) < ? order by t.closed_at", (TRIES,)).fetchall()
+
+
+def took_elsewhere(conn, me: str) -> list:
+    """Titles of tasks this conversation took a moment ago with another tool of the project, which does not say it. Each once."""
+    if not says_status(conn, me):
+        return []
+    rows = conn.execute("select t.id, t.title from leases l join tasks t on t.id = l.task_id where l.holder = ? and t.status = 'in_progress' and exists (select 1 from plan_events e where e.task_id = t.id and e.agent = l.holder "
+                        "and e.action = 'claim' and e.at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-15 minutes')) order by l.claimed_at", (me,)).fetchall()
+    return [r["title"][:80] for r in rows if mark(conn, me, f"said:took:{r['id']}") == 1]
+
+
 def track(conn, days: int = 7) -> dict:
     """The owner's measure: is everything they asked for a task, and did it go all the way. Counts, and the names of what did not."""
     since = conn.execute("select strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)", (f"-{int(days)} days",)).fetchone()[0]
@@ -1030,7 +1086,7 @@ def track(conn, days: int = 7) -> dict:
             "partly_covered": [line(r) for r in rows if tied[r["id"]] and listed_items(r["text"]) > len(tied[r["id"]]) and "covers:" not in r["note"]],
             "wrong_links": [f"{x[0]} → {x[1]}" for x in conn.execute("select c.request_id, c.task_id from link_checks c join request_tasks q on q.request_id = c.request_id and q.task_id = c.task_id where c.verdict = 'wrong'")],
             "maybe_twice": [f"{name(c['id'])} ~ {', '.join(x['id'] for x in c['near'][:3])}" for c in doubled],
-            "finished_and_not_said": [name(t) for t in done if (tasks[t]["closed_at"] or "") >= since and not conn.execute("select 1 from gate_blocks where what = ?", (f"said:finished:{t}",)).fetchone()],
+            "finished_and_not_said": [name(t) for t in done if (tasks[t]["closed_at"] or "") >= since and not conn.execute("select 1 from gate_blocks where what = ? and not exists (select 1 from gate_blocks where what = ?)", (f"said:finished:{t}", f"unheard:{t}")).fetchone()],
             "not_taken_for_two_days": [name(t) for t in tasks if tasks[t]["status"] == "open" and t not in [c["id"] for c in doubled] and not ever(t, "action = 'claim' or new_status = 'in_progress'") and ever(t, "action = 'add' and at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 days')")]}
 
 
@@ -1505,6 +1561,7 @@ def not_told(conn, e) -> bool:
     return not conn.execute("select 1 from gate_blocks where what = ?", (f"told:{e['id']}",)).fetchone()
 
 
+SAY_IT = "In your next message to the owner, not in one of its own, as it is: "
 SAID = {"took": ("לקחתי את המשימה", "took the task"), "finished": ("סיימתי את המשימה", "finished the task"), "reopened": ("פתחתי מחדש את המשימה", "opened the task again"),
         "elsewhere": ("הסתיימה המשימה", "finished:")}
 
@@ -1533,14 +1590,17 @@ def say_status(conn, what: str, ids: list, by: str, unasked: bool = False, quote
     did = " ".join(str(proof.get("result") or "").split())[:160]
     seen = str(proof.get("visible") or "")
     for x in ids:
-        conn.execute("insert or ignore into gate_blocks (session, what, times) values (?, ?, 1)", (by, f"said:{what}:{x}"))
+        put(conn, by, f"said:{what}:{x}")
+        if what == "finished":  # finished again: what was heard was the time before
+            conn.execute("delete from gate_blocks where what in (?, ?, ?, ?)", (f"heard:{x}", f"unheard:{x}", f"carried:{x}", f"due:{x}"))
+            put(conn, by, f"due:{x}")
     conn.commit()
     if did:
         more += (". מה נעשה: " if he else ". What was done: ") + did
         if seen and not seen.startswith("not visible:"):
             more += (". אפשר לנסות: " if he else ". To try: ") + " ".join(seen.split())[:160]
     theirs = f" (say what was done in {'Hebrew' if he else 'English'}, in a few plain words)" if did and he != bool(re.search("[\u05d0-\u05ea]", did)) else ""
-    print(f"In your next message to the owner, not in one of its own, as it is: {status_line(what, [title_of(conn, x)[:80] for x in ids], he)}{more}{theirs}"
+    print(f"{SAY_IT}{status_line(what, [title_of(conn, x)[:80] for x in ids], he)}{more}{theirs}"
           + (" (in place of the earlier line on this task, if that was not sent yet)" if again else "") + (f" If they say it is wrong: `undo {ids[0]}`." if unasked or quote else ""), file=sys.stderr)
 
 

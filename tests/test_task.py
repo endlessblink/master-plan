@@ -406,6 +406,94 @@ class Task(Case):
         self.assertNotIn("Download of the reports", said(self.hook("UserPromptSubmit", me=C, prompt="paint the roof")))
         self.assertEqual(self.mp("track")["finished_and_not_said"], [])
 
+    # ---------- the short line reaches the owner ----------
+
+    def talk(self, *posts, me=A, last="", chat=True):
+        """The end of a turn in which these were posted to the owner."""
+        if chat:
+            self.write("insert or ignore into from_chat (key, request_id) select 'cmsg_' || id, id from requests where session = ?", me)
+        f = self.tmp / f"{me[-4:]}.jsonl"
+        with f.open("a", encoding="utf-8") as out:
+            for text in posts:
+                out.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "mcp__x__post_message", "input": {"text": text}}]}}, ensure_ascii=False) + "\n")
+        return self.hook("Stop", me=me, transcript_path=str(f), last_assistant_message=last)
+
+    def finished(self, title="Paint the fence blue", me=A):
+        r = self.ask(f"I want this: {title}", me)
+        t = self.mp("settle", r, "--by", me, "--task", f"{title} :: {title.split()[-1]} was looked at")["tasks"][0]
+        self.write("insert or replace into plan_meta (key, value) values ('rule.approval', 'off')")
+        self.mp("done", t, *self.PROOF, *self.HIDDEN, "--by", me)
+        return t
+
+    def test_a_finished_line_that_met_no_message_goes_to_the_next_conversation_of_the_owner(self):
+        self.finished()
+        self.finished("Oil the gate")
+        self.hook("Stop", me=A)  # the round there was before: it closed them without asking the owner to try
+        self.assertEqual(self.talk(), {}, "no extra round")
+        self.assertEqual(len(self.mp("track")["finished_and_not_said"]), 2)
+        self.assertNotIn('finished: "Paint the fence', said(self.hook("UserPromptSubmit", me=B, prompt="<task-notification>x</task-notification>")), "only beside a message of the owner")
+        told = said(self.hook("UserPromptSubmit", me=B, prompt="buy soil"))
+        self.assertIn('Master Plan: finished: "Paint the fence blue", "Oil the gate"', told, "one line for both")
+        self.assertNotIn('finished: "Paint the fence', said(self.hook("UserPromptSubmit", me=C, prompt="paint the roof")), "one conversation at a time")
+        self.assertIn("leave that line out", said(self.hook("UserPromptSubmit", me=A, prompt="<task-notification>x</task-notification>")))
+        self.assertNotIn("leave that line out", said(self.hook("UserPromptSubmit", me=A, prompt="<task-notification>y</task-notification>")))
+        self.talk('Soil is bought.\nMaster Plan: finished: "Paint the fence blue", "Oil the gate"', me=B)
+        self.talk(me=A)
+        self.assertNotIn('finished: "Oil the gate', said(self.hook("UserPromptSubmit", me=C, prompt="sweep the yard")))
+        self.assertEqual(self.mp("track")["finished_and_not_said"], [])
+
+    def test_a_line_that_was_posted_is_not_said_again(self):
+        self.finished()
+        self.talk('Done.\nMaster Plan: finished the task "Paint the fence blue". What was done: it is blue')
+        self.assertNotIn('finished: "Paint the fence', said(self.hook("UserPromptSubmit", me=B, prompt="buy soil")))
+        self.finished("Oil the gate", me=B)
+        self.talk('Master Plan: took the task "Oil the gate"', me=B)
+        self.assertEqual(self.db("select count(*) from gate_blocks where what like 'unheard:%'"), [(1,)], "that it was taken does not say that it is finished")
+        self.talk(me=B, last='Master Plan: finished the task "Oil the gate"')
+        self.assertIn('finished: "Oil the gate', said(self.hook("UserPromptSubmit", me=C, prompt="sweep")), "in a claude.ai project the owner does not see the last words")
+
+    def test_outside_a_chat_the_last_words_are_what_the_owner_reads(self):
+        self.finished()
+        self.talk(chat=False, last='It is blue. Master Plan: finished the task "Paint the fence blue"')
+        self.assertNotIn('finished: "Paint the fence', said(self.hook("UserPromptSubmit", me=B, prompt="buy soil")))
+
+    def test_the_line_in_other_words_counts_too(self):
+        self.finished("Paint the garden fence blue again")
+        self.talk("Master Plan: the garden fence is blue again, paint is dry")
+        self.assertNotIn('finished: "Paint the garden', said(self.hook("UserPromptSubmit", me=B, prompt="buy soil")))
+
+    def test_when_nobody_can_know_what_was_posted_nothing_is_repeated(self):
+        self.finished()
+        self.hook("Stop", me=A)
+        self.assertNotIn('finished: "Paint the fence', said(self.hook("UserPromptSubmit", me=B, prompt="buy soil")))
+
+    def test_a_line_nobody_passes_on_is_given_up_after_three(self):
+        self.finished()
+        self.talk()
+        for me in (B, C):
+            self.assertIn('finished: "Paint the fence', said(self.hook("UserPromptSubmit", me=me, prompt=f"buy soil, {me}")))
+            self.talk(me=me)
+        self.assertNotIn('finished: "Paint the fence', said(self.hook("UserPromptSubmit", me="claude:session-dddd", prompt="sweep")))
+
+    def test_a_task_opened_again_and_finished_again_is_said_again(self):
+        t = self.finished()
+        self.talk('Master Plan: finished the task "Paint the fence blue"')
+        r = self.ask("the fence is not blue on the street side, it is not right")
+        self.mp("settle", r, "--by", A, "--again", t)
+        self.mp("done", t, *self.PROOF, *self.HIDDEN, "--by", A)
+        self.hook("Stop", me=A, transcript_path=str(self.tmp / "none.jsonl"))
+        self.assertEqual(self.db("select 1 from gate_blocks where what = ?", f"heard:{t}"), [])
+
+    def test_a_task_taken_with_another_tool_is_said_in_the_next_message(self):
+        t = self.ready_task("Oil the gate")
+        self.write("insert or replace into leases (task_id, holder, token, generation, claimed_at, expires_at, seen_at) select ?, ?, 'x', 1, strftime('%s', 'now'), strftime('%s', 'now') + 600, strftime('%s', 'now')", t, B)
+        self.write("update tasks set status = 'in_progress' where id = ?", t)
+        self.write("insert into plan_events (task_id, action, old_status, new_status, agent, reason, at) values (?, 'claim', 'open', 'in_progress', ?, 'started', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))", t, B)
+        step = {"tool_name": "Bash", "tool_response": "ok"}
+        self.assertNotIn("took the task", said(self.hook("PostToolUse", me=A, tool_input={"command": "wp-task claim --id X"}, **step)), "somebody else's")
+        self.assertIn('Master Plan: took the task "Oil the gate"', said(self.hook("PostToolUse", me=B, tool_input={"command": f"wp-task claim --project x --id {t}"}, **step)))
+        self.assertNotIn("took the task", said(self.hook("PostToolUse", me=B, tool_input={"command": f"wp-task claim --project x --id {t}"}, **step)), "once")
+
     def test_a_free_agent_is_offered_one_that_nobody_took(self):
         for text, spec in (("paint the fence blue", "Paint the fence blue :: the street side is blue"), ("buy soil for the garden", "Buy soil for the garden :: four sacks stand in the shed"),
                            ("build a garden shed", "Build a garden shed :: the shed stands and is dry")):
