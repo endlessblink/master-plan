@@ -162,13 +162,21 @@ class Task(Case):
         self.assertEqual([(p["url"][-1], p["tasks"]) for p in found], [("1", [t]), ("4", ["T-999"])])
         tell = lambda: self.mp("merged", json.dumps(found), "--by", merged.BY)["new"]
         self.assertEqual((tell(), tell()), ([t], []))
-        self.assertIn("its change was merged", self.after_a_step())
+        self.assertIn(f"- merged: {t}. Look at it", self.after_a_step())
+        found[0]["url"] += "9"
+        self.assertEqual(self.mp("merged", json.dumps(found), "--by", merged.BY, "--marks-only")["new"], [t])
+        self.assertEqual(self.after_a_step(), "", "an old one is only shown")
         plan = lambda: (self.root / "MASTER_PLAN.md").read_text(encoding="utf-8")
         self.assertNotIn("waiting for a check", plan(), "its agent is at work on it")
         self.mp("release", t, "--by", A, "--note", "merged")
         self.assertEqual(self.state(t), "open")
         self.assertIn("Merged, waiting for a check (1)", plan())
-        self.assertIn(f"nobody has checked it since (1)", self.mp("today", "--by", B))
+        self.assertIn("nobody has checked it since (1)", self.mp("today", "--by", B))
+        self.assertNotIn("has not run here", self.mp("today", "--by", B))
+        self.write("update plan_meta set value = '2026-01-01T00:00:00Z' where key = 'merges_read'")
+        self.assertIn("has not run here since 2026-01-01", self.mp("today", "--by", B))
+        self.mp("merged", "--stop", "--by", A)
+        self.assertNotIn("has not run here", self.mp("today", "--by", B))
 
     def run_adds(self, n, subject="Box_Squat", origin="codex_exec", title=None, key=None):
         run, where = f"0000-{n}", self.root / "out" / "batch" / subject / f"r{n}"

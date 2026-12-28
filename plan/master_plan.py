@@ -1268,6 +1268,8 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
         out.append(f"Merged, and nobody has checked it since ({len(merged)}). Look at it where it runs, then close it, or note what is missing:")
         out += [f"- {m['id']} {line(m['title'], 80)}: {m['url']} ({m['at'][:10]})" for m in merged[-limit:]]
         out += [f"- and {len(merged) - limit} older ones"] if len(merged) > limit else []
+    if since := rules.merges_not_read(conn):
+        out.append(f"The program that notes merged changes has not run here since {since}, so what was merged later is missing above. Tell the owner in one line.")
     off = [k for k in RULE_OFF if not rules.on(conn, k)]
     if off:
         out.append("Tell the owner in one line: " + " and ".join({"capture": "their messages are NOT recorded in this project", "stop_gate": "agents are not stopped when something is left open"}[k] for k in off)

@@ -1176,11 +1176,15 @@ def cmd_merged(args, root: Path) -> int:
         if not rules.rules_on(conn):
             raise rules.Refused("refused: this works in a project whose tasks Master Plan keeps")
         with conn:
+            if args.stop:
+                rules.set_meta(conn, "merges_read", "")
+            elif conn.execute("select ? < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-50 minutes')", (rules.meta(conn, "merges_read") or "",)).fetchone()[0]:
+                rules.set_meta(conn, "merges_read", now_iso())  # the sign that it runs; once an hour, so that a quiet run writes nothing
             for p in json.loads(args.found):
                 for tid in p["tasks"]:
                     t = conn.execute("select status from tasks where id = ? and status in ('open', 'in_progress', 'blocked')", (tid,)).fetchone()
                     if t and conn.execute("insert or ignore into merges (task_id, url, title, sha, at) values (?, ?, ?, ?, ?)", (tid, p["url"], p["title"][:200], p["sha"], p["at"])).rowcount:
-                        log_event(conn, tid, "merged", None, None, args.by, f"{p['title'][:120]} {p['url']}", now_iso())
+                        log_event(conn, tid, "merged-before" if args.marks_only else "merged", None, None, args.by, f"{p['title'][:120]} {p['url']}", now_iso())
                         new.append(tid)
         if new and is_db_first(conn):
             render_markdown(conn, root)
@@ -1893,7 +1897,9 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(fn=cmd_add)
 
     p = sub.add_parser("merged", help="Note the merged pull requests and the tasks they name (merged.py calls it)")
-    p.add_argument("found")
+    p.add_argument("found", nargs="?", default="[]")
+    p.add_argument("--marks-only", action="store_true", help="show them in the list, and tell nobody: for the first run, over what was merged long ago")
+    p.add_argument("--stop", action="store_true", help="the timer was switched off on purpose, so its silence is no fault")
     p.add_argument("--by", required=True)
     p.set_defaults(fn=cmd_merged)
 

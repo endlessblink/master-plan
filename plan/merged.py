@@ -30,6 +30,7 @@ def main() -> int:
     a.add_argument("--project", default=".")
     a.add_argument("--limit", type=int, default=40)
     a.add_argument("--named", action="append", default=[], help="another name of this project in such a line")
+    a.add_argument("--marks-only", action="store_true", help="for the first run: old ones are shown, and no agent is told")
     args = a.parse_args()
     root = Path(args.project).resolve()
     r = subprocess.run(["gh", "pr", "list", "--state", "merged", "--limit", str(args.limit), "--json", "url,title,body,mergedAt,mergeCommit"],
@@ -37,9 +38,9 @@ def main() -> int:
     if r.returncode:
         print(f"master-plan: the merged pull requests could not be read ({r.stderr.strip()[:200]})", file=sys.stderr)
         return 1
-    if not (names := found(json.loads(r.stdout), root.name, *args.named)):
-        return 0
-    return subprocess.run([sys.executable, str(Path(__file__).with_name("mp.py")), "--cwd", str(root), "merged", json.dumps(names, ensure_ascii=False), "--by", BY]).returncode
+    names = found(json.loads(r.stdout), root.name, *args.named)
+    return subprocess.run([sys.executable, str(Path(__file__).with_name("mp.py")), "--cwd", str(root), "merged", json.dumps(names, ensure_ascii=False), "--by", BY,
+                           *(["--marks-only"] if args.marks_only else [])]).returncode
 
 
 if __name__ == "__main__":
