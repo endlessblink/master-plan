@@ -57,6 +57,7 @@ your next message was recorded. The commands behind it:
 ```bash
 master-plan start          # this project; brings in the MASTER_PLAN.md that is there
 master-plan setup --auto on   # or: every git project without a plan, by itself
+master-plan install           # one step without the plugin: start here, and connect the conversations opened in this folder
 master-plan doctor         # is it really working here: hooks, database, backup
 ```
 
