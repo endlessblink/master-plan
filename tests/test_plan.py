@@ -208,6 +208,13 @@ class Capture(Case):
         self.hook("UserPromptSubmit", me="claude:session-dddd", prompt=relay, cwd=other)
         self.assertEqual(self.db("select count(*) from requests"), [(2,)])
         self.no("setup", "--channel", "chan_AAAA", "--forget", says="owner's own message")
+        db = self.root / ".watchpost" / "db.sqlite"
+        whole = db.read_bytes()
+        db.write_bytes(b"not a list at this moment" * 400)  # a list that cannot be read is not one that is off
+        for f in [self.root / ".watchpost" / "last-render.md", *(self.tmp / "home").rglob("latest.sqlite")]:
+            f.unlink()
+        self.no("setup", "--channel", "chan_AAAA", "--forget")
+        db.write_bytes(whole)
         self.no("setup", "--channel", "chan_AAAA", "--forget", "--by", A, "--request", "R-001", says="exactly this")
         self.hook("UserPromptSubmit", prompt="disconnect the claude.ai chat from project")
         self.mp("setup", "--channel", "chan_AAAA", "--forget", "--by", A, "--request", "R-003")
