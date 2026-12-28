@@ -255,6 +255,20 @@ def is_on(root: Path) -> bool:
         return backup.has_own(root) or was_on(root)
 
 
+def surely_off(root: Path) -> bool:
+    """For what takes the owner's own message: a list that cannot be read at this moment is not one that is off."""
+    if str(root) in (config().get("off") or []) or not root.exists():
+        return True
+    db = store(root) / ".watchpost" / "db.sqlite"
+    if not db.exists():
+        return not is_on(root)
+    try:
+        with closing(backup.reader(db, 15)) as c:
+            return not rules.rules_on(c)
+    except sqlite3.Error:
+        return False
+
+
 def cmd_start(args, root: Path) -> int:
     if args.messages_only:
         start_messages(root)
@@ -1509,9 +1523,10 @@ def cmd_setup(args, root: Path) -> int:
             n = hook.drain(conn, root)
             plan_db.render_markdown(conn, root)
         return say({"ok": True, "from": old[0], "messages_that_waited": n})
-    if args.channel and args.channel in (config().get("channels") or {}) and not rules.by_hand(args.by):  # what is written there is not recorded any more, so it takes the same as `off`
-        old = Path(config()["channels"][args.channel])
-        if is_on(old) and (args.forget or Path(args.root or root).resolve() != old):
+    was_to = (config().get("channels") or {}).get(args.channel) if args.channel else None
+    if was_to and not rules.by_hand(args.by):  # what is written there is not recorded any more, so it takes the same as `off`
+        old = Path(was_to)
+        if (args.forget or Path(args.root or root).resolve() != old) and not surely_off(old):
             with plan_db.open_db(store(old)) as conn:
                 asked = rules.owner_words(conn, args.request, None, "disconnecting this chat")
                 rules.fixed_words(asked, old.name, CUT, "disconnecting this chat")
@@ -1523,6 +1538,8 @@ def cmd_setup(args, root: Path) -> int:
     with change_config() as c:
         if args.channel:
             was = (c.get("channels") or {}).get(args.channel)
+            if was != was_to:  # what was asked above was about another connection, or about none
+                raise Refused("refused: this chat's connection changed at this very moment. Nothing was changed; look at `setup` and try again")
             if args.forget and was:
                 c.setdefault("cut", {})[args.channel] = {"root": was, "at": plan_db.now_iso()}
             elif not args.forget:

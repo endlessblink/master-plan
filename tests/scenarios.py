@@ -249,7 +249,7 @@ class World(ts.Shared):
                 self.unit(k, [text, new])
                 return [(one(text), 0), (one(new), 0)]
             self.unit(k, [text, "(the owner changed {R}, it now says) " + new], [new])
-            return [(one(text, m=m), 0), (one(new, m=m), 0)]
+            return [(one(text, m=m), 0), (one(new, m=m), 1.1)]  # nobody writes and edits in one second, and times are kept in seconds
         raise KeyError(kind)
 
     # ---------- what is there ----------
@@ -491,7 +491,8 @@ class World(ts.Shared):
                         pass
                     before = self.n
                     prompts = self.written(kind, talk)
-                    for p, _ in prompts:
+                    for p, wait in prompts:
+                        time.sleep(wait)
                         talk.shown(p)
                         q = talk.begin("UserPromptSubmit", prompt=p)
                         if rnd.random() < .06:

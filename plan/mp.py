@@ -67,9 +67,22 @@ def main() -> int:
     return run(argv)
 
 
+def at_a_terminal() -> bool:
+    if not (sys.stdin and sys.stdin.isatty()):
+        return False
+    if os.name != "nt":
+        return True
+    try:  # there the null device calls itself a terminal too, and a program that gives no input is no person; only a console has a mode
+        import ctypes
+        import msvcrt
+        return bool(ctypes.windll.kernel32.GetConsoleMode(ctypes.c_void_p(msvcrt.get_osfhandle(sys.stdin.fileno())), ctypes.byref(ctypes.c_uint32())))
+    except (OSError, ValueError):
+        return False
+
+
 def terminal_user() -> str:
     """A person at a terminal has no session; their name on this computer is enough."""
-    if not (sys.stdin and sys.stdin.isatty()):
+    if not at_a_terminal():
         return ""
     import getpass
     import platform

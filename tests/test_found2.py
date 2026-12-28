@@ -204,6 +204,7 @@ class Far(ts.Shared):
         (self.tmp/"server"/"projects"/"zz"/".watchpost").mkdir(parents=True); g=self.run_mp("share","--name","zz","--url",f"http://127.0.0.1:{self.line.port}","--admin",str(self.admin),cwd=r); self.assertEqual(g.returncode,0,g.stderr[-300:])
 
 class Cloud(tp.Elsewhere):
+    HOOK_WAIT = "8"  # as in use: here the server is silent on purpose
     def line(self,state):
         l=Poison(int(self.port)); l.state=state; self.addCleanup(l.s.close); return l,{"MASTER_PLAN_URL":f"http://127.0.0.1:{l.port}"}
     def test_e01_one_message_the_server_chokes_on(self):

@@ -208,6 +208,15 @@ class Capture(Case):
         self.hook("UserPromptSubmit", me="claude:session-dddd", prompt=relay, cwd=other)
         self.assertEqual(self.db("select count(*) from requests"), [(2,)])
         self.no("setup", "--channel", "chan_AAAA", "--forget", says="owner's own message")
+        r = subprocess.run([sys.executable, str(PLAN / "mp.py"), "setup", "--channel", "chan_AAAA", "--forget"], cwd=self.root, env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8")
+        self.assertIn("owner's own message", r.stderr, "no input at all is no person at a terminal; Windows says that it is one")
+        db = self.root / ".watchpost" / "db.sqlite"
+        whole = db.read_bytes()
+        db.write_bytes(b"not a list at this moment" * 400)  # a list that cannot be read is not one that is off
+        for f in [self.root / ".watchpost" / "last-render.md", *(self.tmp / "home").rglob("latest.sqlite")]:
+            f.unlink()
+        self.no("setup", "--channel", "chan_AAAA", "--forget")
+        db.write_bytes(whole)
         self.no("setup", "--channel", "chan_AAAA", "--forget", "--by", A, "--request", "R-001", says="exactly this")
         self.hook("UserPromptSubmit", prompt="disconnect the claude.ai chat from project")
         self.mp("setup", "--channel", "chan_AAAA", "--forget", "--by", A, "--request", "R-003")
@@ -697,13 +706,15 @@ def wake(text, mid="cmsg_AAAAm1", chan=CHAN):
 class Elsewhere(Case):
     """A conversation on another computer: only the address and a key, no project folder and no database there."""
 
+    HOOK_WAIT = "40"  # the server answers here, and a slow computer (GitHub's Windows has such minutes) must not look like an outage
+
     def setUp(self):
         super().setUp()
         self.mp("start")
         self.mp("setup", "--channel", CHAN, "--root", str(self.root))
         self.key = self.mp("door", "--new-key", "cloud", "--channel", CHAN)["key"]
         self.open_door()
-        self.far = {"MASTER_PLAN_HOME": str(self.tmp / "far-home"), "MASTER_PLAN_URL": self.url, "MASTER_PLAN_KEY": self.key,
+        self.far = {"MASTER_PLAN_HOOK_WAIT": self.HOOK_WAIT, "MASTER_PLAN_HOME": str(self.tmp / "far-home"), "MASTER_PLAN_URL": self.url, "MASTER_PLAN_KEY": self.key,
                     "CLAUDE_CODE_REMOTE": "true", "CLAUDE_CODE_ENTRYPOINT": "sdk-remote", "CLAUDE_CODE_SESSION_ID": A.split(":")[1]}
         self.away = self.tmp / "vm"
         self.away.mkdir()
