@@ -110,6 +110,14 @@ create table if not exists approvals (
   asked_at text not null,
   asked_by text not null
 );
+create table if not exists merges (
+  task_id text not null,
+  url text not null,
+  title text not null default '',
+  sha text not null default '',
+  at text not null,
+  primary key (task_id, url)
+);
 create table if not exists attempts (
   id integer primary key autoincrement,
   task_id text not null,
@@ -703,6 +711,25 @@ def by_key(conn, key: str) -> str | None:
     return row[0] if row else None
 
 
+def waits_for_check(conn) -> list:
+    """Tasks whose change was merged and on which nobody has worked since: what is left is to look at it where it runs, and close or say what is missing.
+    Only shown. A merge is a fact about the code; it does not say that the task is done, so nothing is closed on it."""
+    return conn.execute("select t.id, t.title, t.status, m.url, m.title pr, m.at from merges m join tasks t on t.id = m.task_id left join leases l on l.task_id = t.id "
+                        "where t.status in ('open', 'in_progress') and t.archived_at is null and not (l.holder is not null and coalesce(l.expires_at, 0) > cast(strftime('%s', 'now') as integer)) "
+                        "and m.rowid = (select x.rowid from merges x where x.task_id = m.task_id order by x.at desc, x.url desc limit 1) "
+                        "and not exists (select 1 from approvals a where a.task_id = t.id) and not exists (select 1 from shown s where s.task_id = t.id) "
+                        "and not exists (select 1 from plan_events e where e.task_id = t.id and e.action in ('claim', 'take', 'word') and e.at > m.at) order by m.at").fetchall()
+
+
+MERGED_QUIET = 3  # hours
+
+
+def merges_not_read(conn) -> str:
+    """The program that reads the merged pull requests has not come by for hours. Since when; empty when it runs, or was never switched on here."""
+    last = meta(conn, "merges_read") or ""
+    return last if last and conn.execute("select ? < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)", (last, f"-{MERGED_QUIET} hours")).fetchone()[0] else ""
+
+
 def opened_by(root: Path) -> list:
     """Which session opens this task and where, as the board that brought it says (MASTER_PLAN_OPENER), and whether that session is a program's run
     and not a conversation. Read on the computer where the run is; a list on a server is given the answer."""
@@ -911,16 +938,19 @@ def hand_out_copies(conn, session: str, limit: int = 2) -> list[dict]:
 
 def changed_for(conn, by: str) -> list[str]:
     """What others did to the tasks this conversation took and has not finished, each once: what is asked was changed, the owner wrote about it,
-    it was cancelled, closed or taken over."""
-    out = []
+    it was cancelled, closed or taken over. Merged changes are one line, however many."""
+    out, merged = [], []
     for tid, since, at in conn.execute("select e.task_id, max(e.id), max(e.at) from plan_events e where e.agent = ? and e.action in ('claim', 'take') and e.at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 days') "
                                        "and not exists (select 1 from plan_events x where x.task_id = e.task_id and x.agent = e.agent and x.id > e.id and (x.action in ('release', 'handoff') or x.new_status in ('done', 'dropped'))) group by e.task_id", (by,)).fetchall():
         news = []
-        for e in conn.execute("select id, action, new_status, agent, reason from plan_events where task_id = ? and id > ? and agent != ? and (action in ('edit', 'claim', 'take') "
+        for e in conn.execute("select id, action, new_status, agent, reason from plan_events where task_id = ? and id > ? and agent != ? and (action in ('edit', 'claim', 'take', 'merged') "
                               "or action = 'status' and new_status in ('done', 'dropped', 'blocked', 'open')) order by id", (tid, since, by)).fetchall():
             if mark(conn, by, f"news:{e['id']}") > 1:
                 continue
             why = " ".join((e["reason"] or "").split())[:200]
+            if e["action"] == "merged":
+                merged.append(tid) if tid not in merged else None
+                continue
             news.append({"edit": f"what is asked was changed ({why}). It is now: \"{title_of(conn, tid)}\", done when: {details(conn, tid)['done_when'][:200] or 'not said'}",
                          "claim": f"{e['agent']} took it, so stop working on it. Leave them a note with what you have", "take": f"{e['agent']} took it, so stop working on it. Leave them a note with what you have"}.get(e["action"])
                         or {"dropped": f"it was cancelled ({why}). Stop working on it, and tell the owner in one line if something of it stands half done", "done": f"it was closed by {e['agent']} ({why}). Stop working on it",
@@ -930,6 +960,8 @@ def changed_for(conn, by: str) -> list[str]:
                 news.append(f"the owner wrote about it in another conversation ({r['id']}): \"{' '.join(plain(r['text']).split())[:400]}\"")
         if news:
             out.append(f"- {tid} \"{title_of(conn, tid)[:100]}\": " + "; ".join(news))
+    if merged:
+        out.append(f"- merged: {', '.join(merged)}. Look at it where it runs; then close the task with what you saw, or leave a note with what is still missing")
     return out
 
 

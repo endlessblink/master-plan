@@ -45,7 +45,7 @@ import backup
 READS = {"today", "requests", "show", "list", "track", "context", "holders"}
 # What another tool on this computer (a board, a release line) needs besides the agents' commands. Only a computer sends them, never a
 # conversation with a key.
-FROM_COMPUTER = {"add", "status", "context", "holders"}
+FROM_COMPUTER = {"add", "merged", "status", "context", "holders"}
 HERE_ONLY = {"setup", "door", "doctor", "backup", "check-file", "share", "join", "unshare", "sync", "host", "off"}
 CHECKED = {"status", "edit", "done", "drop", "approve", "undo", "settle", "same", "ask"}  # the rest is guarded by the lease itself
 CHANGES = ("status", "word", "edit", "approve", "undo", "take", "handoff", "release", "override", "unheld", "request")
