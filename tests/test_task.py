@@ -165,6 +165,22 @@ class Task(Case):
         self.mp("ask", t, "--by", A, "--what", "three designs of the month", "--at", "one.png")
         self.assertNotEqual(self.state(t), "open")
 
+    def test_the_one_that_opened_a_task_and_works_on_is_asked_once_whether_it_is_its_own(self):
+        new = lambda text, title, me=A: self.mp("settle", self.ask(text, me), "--by", me, "--task", title)["tasks"][0]
+        mine, held, theirs = new("compare the two", "Compare the two :: the owner saw it"), new("a red gate", "A red gate :: it is red"), new("a clock", "A clock :: it is live", B)
+        self.mp("claim", held, "--by", A)
+        step = lambda me=A: said(self.hook("PostToolUse", me=me, tool_name="mcp__h__post_message", tool_input={"text": "still busy"}))
+        self.assertNotIn("nobody took it", step(), "not in the minutes in which it is taken anyway")
+        with closing(sqlite3.connect(self.root / ".watchpost" / "db.sqlite")) as c, c:
+            c.execute("update plan_events set at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-4 minutes') where action = 'add'")
+        text = next(x for x in step().split("\n\n") if "nobody took it" in x)
+        self.assertIn(mine, text)
+        self.assertNotIn(held, text)
+        self.assertNotIn(theirs, text)
+        self.assertNotIn("nobody took it", step(), "once")
+        self.assertEqual(self.state(mine), "open", "only asked")
+        self.assertIn(theirs, step(B), "the other one is asked about its own")
+
     def test_a_merged_change_waits_for_a_check_and_closes_nothing(self):
         sys.path.insert(0, str(PLAN))
         import merged

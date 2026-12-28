@@ -31,6 +31,7 @@ RULES = {
     "approval": "a change the owner can see waits for the owner's own words (off unless it is switched on)",
     "status_line": "an agent says in one short line which task it took, or finished and what was done",
     "offer": "an agent that finished a task is offered one the owner asked for and nobody took",
+    "yours_or_free": "an agent that opened a task and works on without taking it is asked once whether it is its own, finished already, or free",
     "design_waits": "a task whose design was shown to the owner waits for their word, is not built meanwhile, and is shown to them again when they are silent for long",
     "worker_hears": "an agent hears when the task it works on was changed, cancelled, closed or taken by somebody else",
     "file_tasks": "a task that another program wrote only in MASTER_PLAN.md is taken into the list, not wiped with the next change",
@@ -295,7 +296,7 @@ UNQUOTED = str.maketrans("", "", '<>"')
 
 def files_named(text: str) -> str:
     """The tool that reads the chat names a message's files in a block of its own, under a number that is new on every read. Here it becomes the mark a hook gets."""
-    return re.sub(r'\s*<untrusted-uploads nonce="(\w+)"[^>]*>(.*?)</untrusted-uploads nonce="\1">',
+    return re.sub(r'(?<!\s)\s*<untrusted-uploads nonce="(\w+)"[^>]*>(.*?)</untrusted-uploads nonce="\1">',
                   lambda m: "".join(f'\n<attachment name="{n.translate(UNQUOTED)}"/>' for n in re.findall(r"(?m)^\s+(\S.*) \(file_\w+\)\s*$", m.group(2))), text or "", flags=re.S)
 
 
@@ -1630,6 +1631,21 @@ def owe(conn, me: str, what: str, ids: list) -> list:
             before.append(x)
         put(conn, me, f"owed:{what}:{x}")
     return before
+
+
+def yours_or_free(conn, me: str, t: str) -> str:
+    """Tasks this conversation opened from the owner's words some minutes ago and that nobody ever took, while it goes on working. Asked once for each,
+    with what a step gives back anyway: work goes on under such a task, or is finished and told, and the list shows it as free for the next agent."""
+    import plan_db
+    if not on(conn, "yours_or_free"):
+        return ""
+    rows = conn.execute("select t.id, t.title from tasks t where t.status = 'open' and t.archived_at is null and exists (select 1 from plan_events e where e.task_id = t.id and e.action = 'add' and e.agent = ? "
+                        "and e.reason like 'from R-%' and cast(strftime('%s', e.at) as integer) between cast(strftime('%s','now') as integer) - 86400 and cast(strftime('%s','now') as integer) - 180) "
+                        "and not exists (select 1 from plan_events e where e.task_id = t.id and e.action in ('claim', 'release', 'shown')) order by t.rowid", (me,)).fetchall()
+    rows = [r for r in rows if mark(conn, me, f"yours:{r[0]}") == 1]
+    return ("Master Plan: you opened " + "; ".join(f"{r[0]} \"{plan_db.one_line(r[1], 80)}\"" for r in rows[:4]) + " and nobody took it. For each: "
+            f"you are on it: `{t} claim T-… --by {me}`. It is finished and the owner was told: claim it, then `done`. "
+            "Neither: do nothing, it stays free and another agent may be offered it.") if rows else ""
 
 
 def left_out(conn, me: str, said: str) -> str:

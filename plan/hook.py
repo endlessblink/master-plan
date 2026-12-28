@@ -980,8 +980,9 @@ def on_event(p: dict, event: str, me: str, root: Path, t: str, first: bool) -> N
             with conn:
                 news = rules.changed_for(conn, me) if rules.on(conn, "worker_hears") else []
                 took = rules.took_elsewhere(conn, me)
+                whose = rules.yours_or_free(conn, me, t) if rules.rules_on(conn) and not is_automated_run(p) else ""
                 forgot = rules.left_out(conn, me, str(p.get("said") or "")) if p.get("spoke") and rules.says_status(conn, me) else ""
-            lines = [NEWS + "\n".join(news)] * bool(news) + ([rules.SAY_IT + rules.status_line(conn, "took", took)] if took else []) + [x for x in [may_wait(conn, me, t, str(p.get("shows") or "")) if rules.rules_on(conn) else "", forgot] if x]
+            lines = [NEWS + "\n".join(news)] * bool(news) + ([rules.SAY_IT + rules.status_line(conn, "took", took)] if took else []) + [x for x in [may_wait(conn, me, t, str(p.get("shows") or "")) if rules.rules_on(conn) else "", whose, forgot] if x]
             if lines:
                 context(event, "\n\n".join(lines))
         if event == "SessionStart" and rules.on(conn, "session_start"):
