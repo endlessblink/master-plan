@@ -1,9 +1,11 @@
 """Every way a message of the owner was found to get lost, tied to the wrong thing, doubled or closed too early. Each has a test of its own."""
+import hashlib
 import json
 import re
 import sqlite3
 import subprocess
 import sys
+import time
 import unittest
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -806,6 +808,38 @@ class Chat(test_plan.Elsewhere):
         self.assertIn("0 of 1 stand", r["next"])
         self.assertNotIn("Did not come back", r["next"])
         self.no("compare", self.chat_file(name="empty.json"), "--looked-up=yes", "--not-there", "R-001", says="you can read it", **far)
+
+    def test_every_message_has_its_number_or_the_reason_and_the_check_fails_on_an_unknown_one(self):
+        far = {"env": self.far, "cwd": self.away}
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        said = 'Chose "Yes" on the decision card asking "Build it?"'
+
+        def envelope(text, attrs):
+            return (f'<wake reason="mention"><project id="{CHAN}" type="project"><thread ts="cmsg_AAAAt"><message trigger="true" from="human" trust="principal" {attrs}>'
+                    f'{text}</message></thread></project></wake>')
+        kept = lambda: self.db("select r.id, r.text, f.key, n.why, n.form from requests r left join from_chat f on f.request_id = r.id left join no_number n on n.request_id = r.id where r.source = 'typed' order by r.id")
+        self.there("UserPromptSubmit", prompt=envelope(said, 'decision="d1"'))  # the app hands an answer on a card over like this, without a number
+        self.assertEqual(kept(), [("R-001", said, None, "card", "trigger from trust decision")])
+        r = self.mp("compare", "--list=yes", **far)
+        self.assertIn("1 answer(s) on a card came without a number", r["next"])
+        copy = said + ' Beside it, the card said: "It takes an hour."'
+        self.there("UserPromptSubmit", me="claude:session-dddd", prompt=envelope(copy, 'id="cmsg_AAAAcard9" sent-at="2099-01-01T00:00:00Z"'))
+        self.assertEqual(len(kept()), 2, "the same words at another time are another answer")
+        self.there("UserPromptSubmit", me="claude:session-dddd", prompt=envelope(copy, f'id="cmsg_AAAAcard1" sent-at="{now}"'))
+        self.assertEqual(kept()[0], ("R-001", said, "cmsg_AAAAcard1", None, None), "its numbered copy gives it the number")
+        self.assertEqual(len(kept()), 2)
+        self.there("UserPromptSubmit", prompt=envelope("please paint the fence", ""))  # no way we know of
+        self.assertEqual(kept()[2][2:4], (None, "envelope"))
+        for a in (("--list=yes",), (self.chat_file(name="empty.json"), "--looked-up=yes")):
+            r = self.no("compare", *a, says="without a number, and it is not known why: R-003", **far)
+            self.assertFalse(json.loads(r.stdout)["ok"])
+        c = sqlite3.connect(self.root / ".watchpost" / "db.sqlite")  # a record of the first days: the number only as a fingerprint
+        c.execute("update requests set text_hash = ? where id = 'R-003'", (hashlib.sha256(b"cmsg_AAAAold").hexdigest(),))
+        c.commit()
+        c.close()
+        self.mp("compare", self.chat_file(("cmsg_AAAAold", now, "user", "please paint the fence")), **far)
+        self.assertEqual(kept()[2][2:4], ("cmsg_AAAAold", None))
+        self.mp("compare", "--list=yes", **far)
 
     def test_the_owner_sees_in_one_line_what_was_taken_and_finished(self):
         self.hook("UserPromptSubmit", prompt="תוסיף כפתור ייצוא לדף")

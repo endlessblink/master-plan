@@ -175,6 +175,9 @@ def messages(p: dict, since: str = "") -> list:
     return [(text, "automated", None)] if is_automated_run(p) else sort_out(p, text, since)
 
 
+SENT: dict = {}  # by a message's key: when the chat says it was sent, and for one without a number the names (never the values) of what its envelope did say
+
+
 def sort_out(p: dict, text: str, since: str = "") -> list:
     """Who wrote it, by its form alone: the owner's own words, or a program's and another agent's.
 
@@ -194,6 +197,7 @@ def sort_out(p: dict, text: str, since: str = "") -> list:
             else:
                 body = body if body.strip() or files.strip() else NO_WORDS
                 body = html.unescape(body.strip()) + (f"\n{files.strip()}" if files.strip() else "")
+                SENT[attr(attrs, "id") or body] = {"sent": at} if attr(attrs, "id") else {"form": " ".join(re.findall(r"([\w-]+)=\"", attrs))[:200]}
                 found.append((body, "typed" if is_owner(attrs) else "reported", attr(attrs, "id") or body))
         return found or ([] if old else [(text, "automated", None)])
     if os.environ.get("MASTER_PLAN_URL") or os.environ.get("MASTER_PLAN_ONLY_CHANNELS") or OWN_COMMAND.match(text):
@@ -461,7 +465,7 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opene
             if source == "typed" and not str(key or "").startswith("cmsg_") and flood(conn, text, me):  # one message shown in many threads is still the owner's
                 source = "automated"
             from_owner = from_owner or source == "typed"
-            r = rules.record_request(conn, text, me, source, key, quoted=quoted)
+            r = rules.record_request(conn, text, me, source, key, quoted=quoted, **SENT.get(key, {}))
             if source == "typed":
                 rules.keep_pictures(root, text)
             if r and r.get("also"):
