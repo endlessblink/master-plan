@@ -208,6 +208,8 @@ class Capture(Case):
         self.hook("UserPromptSubmit", me="claude:session-dddd", prompt=relay, cwd=other)
         self.assertEqual(self.db("select count(*) from requests"), [(2,)])
         self.no("setup", "--channel", "chan_AAAA", "--forget", says="owner's own message")
+        r = subprocess.run([sys.executable, str(PLAN / "mp.py"), "setup", "--channel", "chan_AAAA", "--forget"], cwd=self.root, env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8")
+        self.assertIn("owner's own message", r.stderr, "no input at all is no person at a terminal; Windows says that it is one")
         db = self.root / ".watchpost" / "db.sqlite"
         whole = db.read_bytes()
         db.write_bytes(b"not a list at this moment" * 400)  # a list that cannot be read is not one that is off

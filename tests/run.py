@@ -21,7 +21,7 @@ def ids(suite):
             yield t.id()
 
 
-LONGEST = 240
+LONGEST = 480  # on Windows the two that kill a move at 24 and at 12 moments take about three minutes on a good day
 ONE = ("import faulthandler, sys, unittest; faulthandler.dump_traceback_later(float(sys.argv[2]) - 10); "  # where it stands, just before it is stopped
        "unittest.main(module=None, argv=['test', sys.argv[1]])")
 
@@ -55,12 +55,15 @@ def main(argv: list) -> int:
     names = sorted({i for m in argv or [f.stem for f in sorted(HERE.glob("test_*.py"))] for i in ids(unittest.defaultTestLoader.loadTestsFromName(m))})
     names = names[part - 1::parts]
     bad = skipped = n = 0
+    sys.stdout.reconfigure(errors="backslashreplace")  # what a test says may be Hebrew, and a Windows console cannot show it
     with ThreadPoolExecutor(jobs) as pool:
         for name, code, out, took in pool.map(run, names):
             skipped += "skipped=" in out
             n += 1
             if n % 25 == 0:
                 print(f"{n} of {len(names)}, {bad} failed", flush=True)
+            if took > LONGEST / 4:
+                print(f"slow: {name} took {took:.0f} of {LONGEST} s", flush=True)
             if code:
                 bad += 1
                 print(f"FAILED {name} ({took:.0f}s)\n{out[-3000:]}\n", flush=True)
