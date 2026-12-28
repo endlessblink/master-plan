@@ -516,7 +516,7 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opene
         links = rules.hand_out_links(conn, me) if person and from_owner and rules.on(conn, "second_look") else []
         listed = person and from_owner and rules.meta(conn, "messages_only") != "on"
         twins = rules.hand_out_copies(conn, me) if listed and rules.on(conn, "second_look") else []
-        ended = [*rules.finished_elsewhere(conn), *rules.not_heard(conn)][:5] if listed and rules.on(conn, "status_line") else []
+        ended = [*rules.finished_elsewhere(conn, me), *rules.not_heard(conn)][:5] if listed and rules.on(conn, "status_line") else []
         for e in ended:
             rules.carry(conn, e["id"], me)
         taken_from_me = rules.carried_away(conn, me) if me else []
@@ -1035,10 +1035,13 @@ def on_event(p: dict, event: str, me: str, root: Path, t: str, first: bool) -> N
             with conn:
                 news = rules.changed_for(conn, me) if rules.on(conn, "worker_hears") else []
                 took = rules.took_elsewhere(conn, me)
+                ended = [e["id"] for e in rules.finished_elsewhere(conn, me, own=True)] if rules.says_status(conn, me) and not is_automated_run(p) else []
+                for x in ended:
+                    rules.carry(conn, x, me)
                 chose = rules.chose(conn, me, t, p["chose"]) if p.get("chose") and rules.on(conn, "capture") and not is_automated_run(p) else ""
                 whose = rules.yours_or_free(conn, me, t) if rules.rules_on(conn) and not is_automated_run(p) else ""
                 forgot = rules.left_out(conn, me, str(p.get("said") or "")) if p.get("spoke") and rules.says_status(conn, me) else ""
-            lines = [NEWS + "\n".join(news)] * bool(news) + ([rules.SAY_IT + rules.status_line(conn, "took", took)] if took else []) + [x for x in [may_wait(conn, me, t, str(p.get("shows") or "")) if rules.rules_on(conn) else "", chose, whose, forgot] if x]
+            lines = [NEWS + "\n".join(news)] * bool(news) + ([rules.SAY_IT + rules.status_line(conn, "took", took)] if took else []) + ([rules.SAY_IT + rules.status_line(conn, "finished", ended)] if ended else []) + [x for x in [may_wait(conn, me, t, str(p.get("shows") or "")) if rules.rules_on(conn) else "", chose, whose, forgot] if x]
             if lines:
                 context(event, "\n\n".join(lines))
         if event == "SessionStart" and rules.on(conn, "session_start"):
