@@ -1242,7 +1242,7 @@ def cmd_parts(args, root: Path) -> int:
                 rules.answer_parts(conn, tid, args.answers, args.by)
             plan_db.render_markdown(conn, root)
         left = rules.parts_open(conn, tid)
-        return say({"ok": True, "id": tid, "next": rules.how_to_answer(tid, left, f"`parts {tid}`") if left else "Nothing is missing: it can be closed"})
+        return say({"ok": True, "id": tid, "next": rules.how_to_answer(conn, tid, left, f"`parts {tid}`") if left else "Nothing is missing. " + ("A tool closes it on its next try; still open in two hours: close it with `done`" if any(x["id"] == tid for x in rules.parts_waited(conn)) else "It can be closed")})
 
 
 def cmd_track(args, root: Path) -> int:
@@ -1306,7 +1306,7 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
         out += [f"- and {len(looks) - limit} more"] if len(looks) > limit else []
     if stuck := rules.parts_waited(conn):
         out.append(f"Ready, but not closed, since it was not said where each part of what the owner asked went ({len(stuck)}). Look at it, then `parts T-…`:")
-        out += [f"- {x['id']} {line(x['title'], 80)}" for x in stuck[:limit]]
+        out += [f"- {x['id']} {line(x['title'], 80)}" + ("" if x["left"] else ": it was said since, close it if the tool does not") for x in stuck[:limit]]
     merged = rules.waits_for_check(conn)
     if merged:
         out.append(f"Merged, and nobody has checked it since ({len(merged)}). Look at it where it runs, then close it, or note what is missing:")

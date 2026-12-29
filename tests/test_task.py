@@ -270,8 +270,39 @@ class Task(Case):
         self.mp("done", t, "--by", A, *self.SHOWN_BY, "--parts", f"{r}.1 {rest}")
         self.assertEqual((self.state(t), self.state(rest)), ("done", "open"))
         self.no("done", rest, "--by", A, *self.SHOWN_BY, says=f"{r}.1 I want a set")  # it was passed on to this one, so here it has to end
-        self.mp("done", rest, "--by", A, *self.SHOWN_BY, "--parts", f"{r}.1 done moving: every drawing sways between two pictures a second apart")
+        self.mp("done", rest, "--by", A, *self.SHOWN_BY, "--parts", f"{r}.1 done moving: every drawing sways between two pictures a second apart; less: nothing")
         self.assertIn("done moving: every drawing sways", self.db("select reason from plan_events where action = 'part' order by id desc limit 1")[0][0])
+
+    def test_less_than_was_asked_is_not_done(self):
+        """All of the day's reminders were asked for, a card asked only how to move between them, and what the card said was built."""
+        at = lambda s: (datetime.now(timezone.utc) + timedelta(seconds=s)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        def pick(words, when):
+            before = {x for x, in self.db("select id from requests")}
+            self.ask(words)
+            new = ({x for x, in self.db("select id from requests")} - before).pop()
+            self.write("update requests set text = ?, at = ? where id = ?", f"(chosen on a card) {words}", when, new)
+            self.write("insert or ignore into request_tasks (request_id, task_id) values (?, ?)", new, t)
+            return new
+        r = self.ask("a way to see all of the reminders of today, not one at a time")
+        t = self.mp("settle", r, "--by", A, "--task", "Move between the reminders :: a swipe goes to the next one")["tasks"][0]
+        first = pick("a swipe", at(1))
+        close = lambda says: ("done", t, "--by", A, *self.SHOWN_BY, "--parts", f"{r}.1 done: {says}")
+        self.assertIn("less: nothing", self.mp("claim", t, "--by", A)["before_it_closes"], "said before the work, so closing takes no extra round")
+        self.no(*close("a swipe goes to the next reminder"), says="not with the card")
+        self.no(*close(f"a swipe goes to the next one. less: they are not seen together, {first}"), says=f"{r}.1 a way to see all")
+        self.assertEqual(self.state(t), "in_progress")
+        self.no(*close("a swipe goes to the next one. less: they are not seen together, T-777"), says=f"{r}.1 a way to see all")
+        rest = self.mp("task", "All of today's reminders on one screen", "--request", r, "--done-when", "all of them are seen at once", "--by", A)["id"]
+        run = self.run_mp(*close(f"a swipe goes to the next one. less: all of them together, {rest}"))
+        self.assertEqual((run.returncode, self.state(t), self.state(rest)), (0, "done", "open"), run.stderr)
+        self.assertIn('You asked: "a way to see all of the reminders', run.stderr)
+        self.assertIn("Built: a swipe goes to the next one. Missing: all of them together", run.stderr)
+        self.write("update tasks set status = 'in_progress' where id = ?", t)
+        self.write("delete from part_answers")
+        self.no(*close("a swipe. less: not all together"), says="You wrote that less than this was built")
+        yes = pick("a swipe is enough for me", at(5))
+        self.mp(*close(f"a swipe. less: not all together, {yes}"))
+        self.assertEqual(self.state(t), "done")
 
     def test_an_ordinary_message_gets_no_extra_step_and_several_parts_do(self):
         t = self.mp("settle", self.ask("the save button is too small"), "--by", A, "--task", "A bigger save button :: it is live")["tasks"][0]
@@ -281,7 +312,7 @@ class Task(Case):
         self.no("settle", r, "--by", A, "--did", "A bigger save button again :: it is twice as big :: opened the page and saw it", says=f"{r}.2 Also the page opens slowly.")
         self.assertEqual(self.db("select state from requests where id = ?", r), [("new",)], "all or nothing")
         t = self.mp("settle", r, "--by", A, "--task", "Button and speed :: the button is big and the page opens at once")["tasks"][0]
-        self.mp("parts", t, f"{r}.1 done: the button is 44 points high in the picture", "--by", A)
+        self.no("done", t, "--by", A, *self.SHOWN_BY, "--parts", f"{r}.1 done: the button is 44 points high in the picture", says=f"{r}.2 Also")
         self.assertIn(f"{r}.2 Also", self.mp("parts", t, "--by", A)["next"])
         self.mp("done", t, "--by", A, *self.SHOWN_BY, "--parts", f"{r}.2 done: it opens in 0.4 seconds; {r}.3 said")
         self.mp("undo", t, "--by", A, "--why", "the page is slow again on the phone")
@@ -308,10 +339,14 @@ class Task(Case):
         self.assertNotIn("is ready to be closed", self.after_a_step(me=B))
         self.assertIn(f"{r}.2 Also the page opens slowly.", self.after_a_step(me=A))
         self.assertNotIn("is ready to be closed", self.after_a_step(me=A), "once")
-        self.mp("parts", t, f"{r}.1-2 done: both were seen on the live page", "--by", A)
-        self.assertNotIn("Ready, but not closed", self.mp("today", "--by", B))
+        self.write("update session_seen set at = '2026-01-01T00:00:00Z' where session = ?", A)
+        self.assertIn("The one that did it is gone", self.after_a_step(me=B), "whoever is at work here hears of it")
+        self.assertNotIn("is ready to be closed", self.after_a_step(me="claude:cccccccc-3333-4444-5555-666666666666"), "one is enough")
+        self.assertIn("still open in two hours", self.mp("parts", t, f"{r}.1-2 done: both were seen on the live page", "--by", A)["next"])
+        self.assertIn("close it if the tool does not", self.mp("today", "--by", B), "the tool may have stopped trying")
         self.assertEqual(close("assembly-line:close-on-live").returncode, 0)
         self.assertEqual(self.state(t), "done")
+        self.assertNotIn("Ready, but not closed", self.mp("today", "--by", B))
         t = self.mp("settle", self.ask("A blue header. And a green footer."), "--by", A, "--task", "Header and footer :: both are live")["tasks"][0]
         self.assertEqual(close("owner").returncode, 0, "the owner's own tap is their word")
 
