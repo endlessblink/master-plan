@@ -132,6 +132,40 @@ class Shared(Case):
         self.line.state = "up"
         return self.mp("sync")
 
+    def test_a_task_in_work_stays_with_its_agent_when_the_list_changes_sides(self):
+        root = self.tmp / "second"
+        root.mkdir()
+        subprocess.run(["git", "init", "-q", str(root)], check=True, env=self.env)
+        self.mp("start", cwd=root)
+        t = self.mp("task", "In work while the list moves", "--done-when", "it is seen", "--by", A, cwd=root)["id"]
+        n = self.mp("task", "Taken on the server", "--done-when", "it is seen", "--by", A, cwd=root)["id"]
+        self.mp("claim", t, "--by", A, cwd=root)
+        self.share(root, "second")
+        self.mp("touch", t, "--note", "after the move", "--by", A, cwd=root)
+        self.no("touch", t, "--by", B, cwd=root)
+        self.mp("claim", n, "--by", A, cwd=root)
+        self.cut()
+        self.assertIn("Done on the copy here", self.run_mp("touch", n, "--note", "without connection", "--by", A, cwd=root).stderr)
+        self.line.state = "up"
+        self.assertEqual(self.mp("sync", cwd=root)[root.name], {"waiting": 0, "conflicts": []})
+        last = self.mp("task", "Taken just before the way back", "--done-when", "it is seen", "--by", A, cwd=root)["id"]
+        self.mp("claim", last, "--by", A, cwd=root)
+        self.mp("unshare", cwd=root)
+        self.mp("touch", last, "--note", "back on this computer", "--by", A, cwd=root)
+        self.mp("release", t, "--note", "half done", "--by", A, cwd=root)
+
+    def test_the_timers_of_the_computer_work_with_a_shared_list(self):
+        """They start in any folder, and what they write carries their name to the server."""
+        self.on_server("task", "Opened by someone else", "--done-when", "it is seen here", "--by", B)
+        r = self.run_mp("sync", "--all", cwd=self.tmp)
+        self.assertEqual(r.returncode, 0, r.stderr[-300:])
+        self.assertEqual(json.loads(r.stdout)["shop" if "shop" in r.stdout else self.root.name], {"waiting": 0, "conflicts": []})
+        self.assertEqual(self.db("select count(*) from tasks where title = 'Opened by someone else'"), [(1,)])
+        found = json.dumps([{"tasks": [self.first], "url": "https://example.com/pull/1", "title": "The export", "sha": "a" * 40, "at": "2099-01-01T00:00:00Z"}])
+        self.assertEqual(self.mp("merged", found, "--by", "master-plan:merged")["new"], [self.first])
+        self.assertEqual(self.there("select agent from plan_events where action = 'merged'"), [("master-plan:merged",)])
+        self.same()
+
     def same(self):
         tables = ("select id, title, status, priority from tasks order by id", "select * from task_details order by task_id", "select id, state, text, note, session from requests order by id",
                   "select * from request_tasks order by 1, 2", "select id, task_id, action, agent, reason, at from plan_events order by id", "select * from receipts")

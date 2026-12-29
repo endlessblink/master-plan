@@ -14,7 +14,7 @@ for stream in (sys.stdout, sys.stderr):  # Hebrew on a Windows console
         stream.reconfigure(encoding="utf-8", errors="replace")
 
 NAMED = {"add", "task", "edit", "settle", "approve", "undo", "claim", "next", "touch", "release", "handoff", "status", "done", "start", "today",
-         "restore", "rule", "off", "join", "import", "drop", "report", "compare", "conflict", "share", "unshare", "link", "same", "setup", "ask"}
+         "restore", "rule", "off", "join", "import", "drop", "report", "compare", "conflict", "share", "unshare", "link", "same", "setup", "ask", "merged"}
 
 NEEDS_IT = {"today", "requests", "task", "edit", "settle", "approve", "undo", "report", "link", "same", "track", "sweep", "compare", "rule", "backup", "ask"}
 
