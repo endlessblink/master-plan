@@ -349,18 +349,20 @@ class Shared(Case):
                                      cwd=self.tmp, env={**self.env, **self.server}, stderr=subprocess.PIPE, text=True, start_new_session=True)
         self.listen()
         self.cut()
+        alone = 0  # the longest time one such command takes here without the server
         for i in range(16):
+            t0 = time.monotonic()
             self.mp("task", f"Thing {i}", "--done-when", f"thing {i} is seen", "--by", A)
+            alone = max(alone, time.monotonic() - t0)
         self.line.state = "up"
         time.sleep(0.1)
         home = next((self.tmp / "home" / "replicas").glob("*.json"))
         home.write_text(json.dumps({**json.loads(home.read_text()), "quiet_until": 0}))
         t0 = time.monotonic()
-        self.run_mp("--help")
-        start = time.monotonic() - t0  # how long one program takes to start on this computer
-        t0 = time.monotonic()
         self.mp("task", "While the line is long", "--done-when", "it is seen", "--by", A)  # not held up by the 16 before it
-        self.assertLess(time.monotonic() - t0, 42 + 10 * start)  # a command waits 40 seconds at most, and 2 for the answer that is on its way
+        # It waits 40 seconds at most, and 2 for the answer that is on its way. Then it does its own work here, after each part that went out has been written here
+        # too, so a computer with a slow disk is given the time of that work, measured on the same kind of command.
+        self.assertLess(time.monotonic() - t0, 42 + 4 * alone)
         self.assertGreater(self.there("select count(*) from tasks")[0][0], 3)
         self.back()
         self.assertEqual(self.there("select title from tasks order by id"), [("Export button",)] + [(f"Thing {i}",) for i in range(16)] + [("While the line is long",)])
