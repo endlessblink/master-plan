@@ -297,12 +297,24 @@ class Task(Case):
         self.assertEqual((run.returncode, self.state(t), self.state(rest)), (0, "done", "open"), run.stderr)
         self.assertIn('You asked: "a way to see all of the reminders', run.stderr)
         self.assertIn("Built: a swipe goes to the next one. Missing: all of them together", run.stderr)
+        self.assertIn(f"{r}.1 a way to see all", self.mp("parts", rest, "--by", A)["next"], "what was missing is asked where it went, also of one sentence")
         self.write("update tasks set status = 'in_progress' where id = ?", t)
         self.write("delete from part_answers")
         self.no(*close("a swipe. less: not all together"), says="You wrote that less than this was built")
         yes = pick("a swipe is enough for me", at(5))
         self.mp(*close(f"a swipe. less: not all together, {yes}"))
         self.assertEqual(self.state(t), "done")
+
+    def test_a_part_that_was_passed_on_is_asked_where_it_went(self):
+        """The bot side was closed on the word that the rest is in the app's task. That one had come through another tool, without the owner's words, and closed unasked."""
+        r = self.ask("Several talks side by side in the bot. And the same in the app.")
+        t = self.mp("settle", r, "--by", A, "--task", "Several talks, the bot side :: two of them are open at once")["tasks"][0]
+        app = self.mp("task", "The app side", "--done-when", "a row of names", "--by", A)["id"]
+        self.assertEqual(self.mp("parts", app, "--by", A)["next"][:19], "Nothing is missing.")
+        self.mp("claim", t, "--by", A)
+        self.mp("done", t, "--by", A, *self.SHOWN_BY, "--parts", f"{r}.1 done: two are open; {r}.2 {app}")
+        self.no("done", app, "--by", A, *self.SHOWN_BY, says=f"{r}.2 And the same in the app.")
+        self.mp("done", app, "--by", A, *self.SHOWN_BY, "--parts", f"{r}.2 done: the row of names shows both")
 
     def test_an_ordinary_message_gets_no_extra_step_and_several_parts_do(self):
         t = self.mp("settle", self.ask("the save button is too small"), "--by", A, "--task", "A bigger save button :: it is live")["tasks"][0]
