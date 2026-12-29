@@ -737,7 +737,7 @@ def cmd_undo(args, root: Path) -> int:
                 with conn:
                     rules.event(conn, tid, "theirs", None, None, args.by, args.why)
                 return say({"ok": True, "id": tid, "status": r["state"], "next": f"{tid} counts as the owner's again"})
-            if r["state"] not in ("nothing", "answered"):
+            if r["state"] not in ("nothing", "answered", "elsewhere"):
                 raise Refused(f"refused: {tid} was not put away without a task (it is {r['state']})")
             with conn:
                 conn.execute("update requests set state = 'new', closed_at = null where id = ?", (tid,))
@@ -1126,6 +1126,13 @@ def cmd_settle(args, root: Path) -> int:
         need_rules(conn)
         asked = [rules.request(conn, x) for x in dict.fromkeys(x.upper() for x in args.id)]
         r = asked[0]
+        if args.elsewhere is not None:
+            if args.task or args.link or args.answered or args.nothing or args.did or args.again or args.cannot:
+                raise Refused("refused: --elsewhere stands on its own: either you say here what became of the message, or it stays open")
+            with conn:
+                out = [rules.put_elsewhere(conn, x["id"], args.by, args.elsewhere) for x in asked]
+            plan_db.render_markdown(conn, root)
+            return say({"ok": True, **(out[0] if len(out) == 1 else {"messages": [x["id"] for x in out], "state": "elsewhere", "next": out[0]["next"]})})
         if args.cannot is not None:
             if len(asked) > 1:
                 raise Refused("refused: --cannot is said of one message at a time")
@@ -1294,6 +1301,10 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
         out.append(f"Messages from the owner that nobody settled ({len(reqs)}), handle these first:")
         out += [f"- {r['id']} ({r['at'][:10]}): {line(r['text'], 200)}" for r in reqs[:limit]]
         out += [f"- and {len(reqs) - limit} more (`requests`)"] if len(reqs) > limit else []
+    if far := rules.elsewhere(conn):
+        out.append(f"Written to another chat, and nobody wrote here what became of them ({len(far)}). If you know: `settle R-… --link T-…`, or `--answered \"what was answered there\" --no-work --because \"where you read it\"`:")
+        out += [f"- {r['id']} ({r['at'][:10]}): {line(r['text'], 120)}" for r in far[-limit:]]
+        out += [f"- and {len(far) - limit} older ones"] if len(far) > limit else []
     waits = conn.execute("select a.task_id, t.title, a.what_to_try from approvals a join tasks t on t.id = a.task_id order by a.asked_at").fetchall()
     if waits:
         out.append(f"Waiting for the owner to try ({len(waits)}):")
@@ -1872,6 +1883,7 @@ def add_commands(sub) -> None:
     p.add_argument("--key", help="with --task: the name another tool has for the same task")
     p.add_argument("--answered", help="what you answered")
     p.add_argument("--nothing", help="why there is nothing to do")
+    p.add_argument("--elsewhere", metavar="WHERE", help="the owner wrote it to another chat, and what became of it is not known here: it stays open, and you are free of it")
     p.add_argument("--cannot", metavar="WHY", help="another conversation left it and it cannot be settled in this one either: the next one gets it")
     p.add_argument("--covers", help="how several listed things were grouped")
     p.add_argument("--because", help="when it was refused and is right: how the task does what the message asks, or why nothing is left to do")
