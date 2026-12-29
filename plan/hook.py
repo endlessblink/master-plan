@@ -742,7 +742,7 @@ def on_stop(conn, me: str, t: str, answer: str = "") -> None:
     print(json.dumps({"decision": "block", "reason": "\n".join(lines), **show}, ensure_ascii=False))
 
 
-EVERYDAY = {"today", "requests", "settle", "task", "edit", "link", "same", "track", "report", "next", "claim", "touch", "release", "handoff", "show", "list", "done", "ask"}
+EVERYDAY = {"today", "requests", "settle", "task", "edit", "link", "same", "track", "report", "next", "claim", "touch", "release", "handoff", "show", "list", "done", "ask", "parts"}
 
 
 def own_command(p: dict) -> bool:
@@ -1039,9 +1039,10 @@ def on_event(p: dict, event: str, me: str, root: Path, t: str, first: bool) -> N
                 for x in ended:
                     rules.carry(conn, x, me)
                 chose = rules.chose(conn, me, t, p["chose"]) if p.get("chose") and rules.on(conn, "capture") and not is_automated_run(p) else ""
+                due = rules.parts_due(conn, me, t) if rules.on(conn, "every_part") and not is_automated_run(p) else ""
                 whose = rules.yours_or_free(conn, me, t) if rules.rules_on(conn) and not is_automated_run(p) else ""
                 forgot = rules.left_out(conn, me, str(p.get("said") or "")) if p.get("spoke") and rules.says_status(conn, me) else ""
-            lines = [NEWS + "\n".join(news)] * bool(news) + ([rules.SAY_IT + rules.status_line(conn, "took", took)] if took else []) + ([rules.SAY_IT + rules.status_line(conn, "finished", ended)] if ended else []) + [x for x in [may_wait(conn, me, t, str(p.get("shows") or "")) if rules.rules_on(conn) else "", chose, whose, forgot] if x]
+            lines = [NEWS + "\n".join(news)] * bool(news) + ([rules.SAY_IT + rules.status_line(conn, "took", took)] if took else []) + ([rules.SAY_IT + rules.status_line(conn, "finished", ended)] if ended else []) + [x for x in [may_wait(conn, me, t, str(p.get("shows") or "")) if rules.rules_on(conn) else "", chose, due, whose, forgot] if x]
             if lines:
                 context(event, "\n\n".join(lines))
         if event == "SessionStart" and rules.on(conn, "session_start"):

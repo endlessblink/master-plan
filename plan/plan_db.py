@@ -1558,14 +1558,28 @@ def change_status(conn, tasks: Tasks, tid: str, new: str, by: str, token: str | 
     if ruled:
         try:
             rules.hold_for_word(conn, tid, new)
-            if new == "done" and shown:
-                proof = rules.check_close(conn, root_of(tasks), tid, proof)
+            if new == "done":
+                left = ""
+                try:
+                    with conn:
+                        rules.every_part(conn, tid, proof.get("parts"), by, f"Say it with Master Plan's own command, then close it: `parts {tid} --by {by}` and" if host else "")
+                except rules.Refused as e:
+                    left = str(e)
+                if shown:
+                    try:
+                        proof = rules.check_close(conn, root_of(tasks), tid, proof)
+                    except rules.Refused as e:  # both at once, so that it takes one more try and not two
+                        raise rules.Refused(f"{e}\n{left}".strip()) from None
+                if left:
+                    raise rules.Refused(left)
             elif new == "dropped" and not (host and is_closer(by)):
                 with conn:
                     rules.check_drop(conn, tid, why, proof.get("request"), proof.get("duplicate_of"), proof.get("because"), proof.get("words"), by)
         except rules.Refused as e:
-            with conn:
-                log_event(conn, tid, "refused", t["status"], new, by, str(e), ts)
+            last = conn.execute("select action, agent, reason from plan_events where task_id = ? order by id desc limit 1", (tid,)).fetchone()
+            if not last or tuple(last) != ("refused", by, str(e)):  # a tool that tries again every few minutes writes it once
+                with conn:
+                    log_event(conn, tid, "refused", t["status"], new, by, str(e), ts)
             return 2, str(e), None
     unasked = False
     with conn:
@@ -1603,6 +1617,9 @@ def change_status(conn, tasks: Tasks, tid: str, new: str, by: str, token: str | 
     return 0, {"ok": True, "id": tid, "old": t["status"], "status": new}, new
 
 
+PARTS_HELP = 'where each part of what the owner asked went: "R-012.1 done: what shows it; R-012.2 T-034; R-012.3 said"'
+
+
 def root_of(tasks: Tasks) -> Path:
     return tasks.root
 
@@ -1614,7 +1631,7 @@ def cmd_status(args, root: Path) -> int:
     with open_db(root) as conn:
         tasks = Tasks(conn, root)
         code, res, file_status = change_status(conn, tasks, args.id, new_st, args.by, args.token, args.why, getattr(args, "force", False),
-                                               proof=getattr(args, "proof", None))
+                                               proof={**(getattr(args, "proof", None) or {}), "parts": getattr(args, "parts", None)})
         if code == 0 and file_status and getattr(args, "write_plan", True):
             problem = tasks.write_plan_file(args.id, file_status)
             if problem:
@@ -2046,6 +2063,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("status", help="Change a task's status (a held task: its holder with --token, or the host application)")
     p.add_argument("id")
     p.add_argument("new_status", choices=VALID_STATUSES)
+    p.add_argument("--parts", help=PARTS_HELP)
     status_args(p)
     p.set_defaults(fn=cmd_status)
 
@@ -2058,6 +2076,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-code", help="why no code changed")
     p.add_argument("--try", dest="try_it", help="the owner can see it: what to try. They are told; it waits for their yes only where the approval rule is on")
     p.add_argument("--not-visible", help="why the owner cannot see it. It closes now")
+    p.add_argument("--parts", help=PARTS_HELP)
     status_args(p, why=False)
     p.set_defaults(fn=lambda a, r: cmd_status(argparse.Namespace(**{**vars(a), "new_status": "done", "why": a.why or a.result or "done", "proof": {
         "checked": a.checked, "result": a.result, "evidence": a.evidence, "commit": a.commit, "no_code": a.no_code, "try_it": a.try_it, "not_visible": a.not_visible}}), r))
