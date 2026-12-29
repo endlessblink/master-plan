@@ -1333,7 +1333,7 @@ def bring(root: Path, by: str = "", seconds: float = 0) -> dict:
         new = once(x["id"], ["report", "--message", "apart-" + hashlib.sha256((since["at"] + x["id"] + x["text"]).encode()).hexdigest()[:24], "--text", x["text"]])
         if not new:
             stay.append(f"{x['id']} {x['text'][:200]}")
-        elif x["state"] != "new":  # it was settled there: it does not come back as something open
+        elif x["state"] not in ("new", "elsewhere"):  # it was settled there: it does not come back as something open
             ids = [done.get(t["task_id"]) or (t["task_id"] if t["task_id"] not in {y["id"] for y in tasks} else "") for t in tied if t["request_id"] == x["id"]]
             why = f"settled on a computer that was apart from this list: {(x['note'] or 'its task was done there')[:300]}"
             once(x["id"] + " settled", ["settle", new, *(y for i in ids if i for y in ("--link", i)), "--because", why] if any(ids) else ["settle", new, "--answered", why, "--because", why])

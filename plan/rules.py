@@ -28,6 +28,7 @@ RULES = {
     "session_start": "every conversation opens with what is still open",
     "proof": "a task closes only with what was checked, what came out and something that shows it",
     "own_proof": "the same for a task closed with Master Plan's own command, also where another tool closes tasks of this list without it",
+    "elsewhere": "a message put away because another conversation has it stays open until it has a task or an answer",
     "every_part": "a task closes only when it is said where each part of what the owner asked went: done and what shows it, still open in a task, or dropped on their word",
     "approval": "a change the owner can see waits for the owner's own words (off unless it is switched on)",
     "status_line": "an agent says in one short line which task it took, or finished and what was done",
@@ -188,6 +189,11 @@ TAKEN = re.compile(
     r"|\btook (?:it|this|over)\b|\bbeing (?:built|fixed|done|installed)\b|\bbuilt in (?:PR|pull request)\b|\b(?:waits?|waiting|queued) (?:in|for) (?:the |a )?(?:line|queue|merge|release|review)\b"
     r"|\btracked as\b|\bWatchpost (?:key|desk-|#)|\bnot live yet\b|\bpassed (?:on )?to (?:another|the)\b"
     r"|(?:שיחה|שרשור|סוכן)[^.]{0,60}(?:לקח|לקחה|בונה|מתקן|מתקנת|מטפל|מטפלת|יבנה|תבנה|יתקן|תתקן)|בבנייה|מחכה (?:למיזוג|לשחרור|בתור)|הועבר ל", re.I | re.S)
+# "The main chat has it", "not work of this conversation": it may well be so, and nobody here can see it. So the message stays open, without holding this one up.
+ELSEWHERE = re.compile(
+    r"\b(?:chat|coordinator|thread|session|conversation|agent)\b[^.]{0,60}?\b(?:got|gets|has|have|answers?|answered|handles?|handled|deals?|takes?|took)\b"
+    r"|\bnot (?:the )?(?:work|a message|a task|meant|for|part)?\b ?(?:of|for|in)? ?this (?:conversation|session|thread|chat|one)\b"
+    r"|(?:צ'אט|צ׳אט|שיחה|שרשור|סוכן|מתאם|רכז)[^.]{0,60}(?:קיבל|עונה|ענה|ענתה|מטפל|לקח|אצל)|לא (?:של|של ה|ל)?שיחה (?:הזאת|הזו|זו)", re.I | re.S)
 # A note that says something was done. Then it was a task, and it is written as one that is finished.
 DID = re.compile(r"^\W*(?:done|installed|fixed|built|saved|sent|closed|updated|restarted|switched|turned|merged|added|removed|deleted|moved|copied)\b|\b(?:is|are) now (?:installed|fixed|live)\b"
                  r"|^\W*(?:בוצע|הותקן|הותקנה|תוקן|תוקנה|נבנה|נבנתה|נשמר|נשמרה|עודכן|עודכנה|נשלח|נשלחה|נסגר|נסגרה|הופעל|הופעלה|התקנתי|תיקנתי|בניתי|שמרתי|עדכנתי|שלחתי|סגרתי|הפעלתי|מחקתי)\b", re.I)
@@ -451,7 +457,7 @@ def record_request(conn, text: str, session: str, source: str = "typed", key: st
                              "where text_hash = ? and source in ('reported', 'unseen')", (text, session or "", digest))
             r = conn.execute("select * from requests where text_hash = ?", (digest,)).fetchone()
             # Settled over an hour ago means it is only quoted here, as background.
-            fresh = r["state"] == "new" or (r["state"] in ("linked", "answered", "nothing") and conn.execute(
+            fresh = r["state"] in ("new", "elsewhere") or (r["state"] in ("linked", "answered", "nothing") and conn.execute(
                 "select ? > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour')", (r["closed_at"] or "",)).fetchone()[0])
             if session and r["session"] and r["session"] != session and fresh and conn.execute(
                     "insert or ignore into request_also (request_id, session, at) values (?, ?, ?)", (r["id"], session, now_iso())).rowcount:
@@ -526,6 +532,24 @@ def mark(conn, session: str, what: str) -> int:
     """How often this conversation was asked for that, this time included."""
     conn.execute("insert into gate_blocks (session, what, times) values (?, ?, 1) on conflict(session, what) do update set times = times + 1", (session, what))
     return conn.execute("select times from gate_blocks where session = ? and what = ?", (session, what)).fetchone()[0]
+
+
+def put_elsewhere(conn, rid: str, by: str, where: str) -> dict:
+    """The owner wrote it to another conversation, and it only passed by here. This one is not held up by it, no other one is stopped for it either, and it stays
+    on the list of what is open until somebody ties it to a task or writes on it what was answered."""
+    r = request(conn, rid)
+    if r["state"] not in ("new", "nothing", "elsewhere"):
+        raise Refused(f"refused: {r['id']} already has its answer here: {became(conn, r)}")
+    if not says_something(where):
+        raise Refused("refused: --elsewhere needs a real sentence: which chat has it, and how you know")
+    conn.execute("update request_also set settled_at = ? where request_id = ? and session = ? and settled_at is null", (now_iso(), r["id"], by))
+    conn.execute("update requests set state = 'elsewhere', note = ?, closed_at = null where id = ?", (where, r["id"]))
+    event(conn, r["id"], "request", r["state"], "elsewhere", by, where)
+    return {"id": r["id"], "state": "elsewhere", "next": "it stays open until it has a task or an answer; nothing more to do for you"}
+
+
+def elsewhere(conn) -> list[dict]:
+    return [dict(r) for r in conn.execute("select * from requests where state = 'elsewhere' order by at")]
 
 
 def pass_message_on(conn, rid: str, by: str, why: str) -> dict:
@@ -640,7 +664,7 @@ def check_link(conn, rid: str, tid: str, by: str, right: bool, why: str) -> dict
 
 def became(conn, r: dict) -> str:
     """What another conversation already said about this message; empty when nobody did."""
-    if r["state"] == "new":
+    if r["state"] in ("new", "elsewhere"):
         return ""
     tasks = [f"{t[0]} {t[1]}" for t in conn.execute("select t.id, t.title from request_tasks q join tasks t on t.id = q.task_id where q.request_id = ?", (r["id"],))]
     return "; ".join(tasks) or f"{r['state']}: {r['note']}"
@@ -892,6 +916,9 @@ def settle_request(conn, rid: str, by: str, task_ids: list[str], answered: str |
     if items > 1 and len(linked) + (1 if answered else 0) < items and not says_something(covers):
         raise Refused(f"{r['id']} lists {items} things and you covered {len(linked) + (1 if answered else 0)}. Add the missing tasks in "
                       "the same call, or say with --covers how they were grouped.")
+    if nothing and on(conn, "elsewhere") and not because and not is_ack(r["text"]) and r["source"] in ("typed", "reported") and ELSEWHERE.search(nothing):
+        raise Refused(f"{r['id']}: your note says another conversation has it. Nobody here can see whether that one did anything, so it is not finished: --elsewhere \"which chat\" leaves you free of it, and it stays open until it has a "
+                      "task or an answer. You know what became of it: --link T-…, or --answered \"what was answered there\" --no-work --because \"where you read it\".")
     if on(conn, "settle_fits"):
         if not linked:
             check_closing(conn, r, " ".join(x for x in (answered, nothing) if x), because)
@@ -912,10 +939,12 @@ def settle_request(conn, rid: str, by: str, task_ids: list[str], answered: str |
     note = " | ".join(x for x in (f"in the project's own list: {own}" if own else None, answered, nothing, f"covers: {covers}" if covers else None, f"because: {because}" if because else None) if x)
     conn.execute("update request_also set settled_at = ? where request_id = ? and session = ? and settled_at is null", (now_iso(), r["id"], by))
     # It reached two conversations and the other one settled it already: its word stays.
-    if r["state"] != "new" and conn.execute("select 1 from request_also where request_id = ?", (r["id"],)).fetchone():
+    if r["state"] == "elsewhere" and state == "nothing" and not because:
+        state, note = r["state"], f"{r['note']} | {note}"
+    elif r["state"] not in ("new", "elsewhere") and conn.execute("select 1 from request_also where request_id = ?", (r["id"],)).fetchone():
         note = " | ".join(x for x in (r["note"], note) if x)
         state = r["state"] if state == "nothing" else state
-    conn.execute("update requests set state = ?, note = ?, closed_at = ? where id = ?", (state, note, now_iso(), r["id"]))
+    conn.execute("update requests set state = ?, note = ?, closed_at = ? where id = ?", (state, note, None if state == "elsewhere" else now_iso(), r["id"]))
     event(conn, r["id"], "request", r["state"], state, by, note or ", ".join(sorted(linked)))
     if state == "nothing" and r["state"] == "new" and r["source"] in ("typed", "reported"):  # an answered one is read by another conversation (`unread`)
         doubt(conn, r["id"], by, f"{r['id']} was put away without a task: \"{' '.join(r['text'].split())[:160]}\" ({' '.join((note or '').split())[:160]})", quiet=is_ack(r["text"]))

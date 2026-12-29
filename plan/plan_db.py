@@ -961,6 +961,8 @@ def waiting_sections(conn: sqlite3.Connection) -> list[str]:
     reqs = rules.open_requests(conn)
     if reqs:
         out += [f"## Your messages that are not a task yet ({len(reqs)})", ""] + [f"- **{r['id']}** ({r['at'][:16]}) {one_line(r['text'], 300)}" for r in reqs] + [""]
+    if far := rules.elsewhere(conn):
+        out += [f"## Written to another chat, no task or answer here yet ({len(far)})", ""] + [f"- **{r['id']}** ({r['at'][:16]}) {one_line(r['text'], 300)}" for r in far] + [""]
     links = [x for x in rules.unchecked_links(conn) if not x["asked"] and x["closed_at"] < (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")] if rules.on(conn, "second_look") else []
     if links:
         out += [f"## Links nobody else has read yet ({len(links)})", ""] + [f"- **{x['request']}** {one_line(x['text'], 160)} → **{x['task']}** {one_line(x['title'], 120)}" for x in links[:10]] + [""]

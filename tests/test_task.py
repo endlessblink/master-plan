@@ -322,6 +322,31 @@ class Task(Case):
         self.write("insert or replace into plan_meta (key, value) values ('rule.every_part', 'off')")
         self.mp("done", t, "--by", A, *self.SHOWN_BY)
 
+    def test_a_message_another_chat_has_stays_open(self):
+        """The owner asked for something in the main chat. It passed by here too, and was put away with "the main chat has it"; nobody looked whether it did."""
+        r = self.ask("I think of adding a way to open several talks side by side, how would you build it?")
+        for why in ("Not work of this conversation: the project's main chat got it and answers it there", "Said in the main chat about other work; the coordinator session handles it, not this one", "הצ'אט הראשי קיבל את זה ועונה שם"):
+            self.no("settle", r, "--by", A, "--nothing", why, says="--elsewhere")
+        self.assertIn("nothing more to do for you", self.mp("settle", r, "--by", A, "--elsewhere", "the project's main chat got it and answers there")["next"])
+        self.assertEqual(self.db("select state, closed_at from requests where id = ?", r), [("elsewhere", None)])
+        self.assertNotIn(r, json.dumps(self.hook("Stop", me=A)), "this conversation is free of it")
+        self.assertNotIn(r, json.dumps(self.hook("Stop", me=B)), "and no other one is stopped for it")
+        self.assertIn(f"- {r} (", self.mp("today", "--by", B))
+        self.assertIn("Written to another chat", self.mp("today", "--by", B))
+        self.mp("settle", r, "--by", B, "--nothing", "it is not for me to say here")
+        self.assertEqual(self.db("select state from requests where id = ?", r), [("elsewhere",)], "a second one that knows no more does not close it")
+        self.mp("settle", r, "--by", B, "--task", "Several talks side by side :: two of them are open at once in the app")
+        self.assertEqual(self.db("select state from requests where id = ?", r), [("linked",)])
+        self.assertNotIn("Written to another chat", self.mp("today", "--by", B))
+        self.no("settle", r, "--by", A, "--elsewhere", "the main chat has it", says="already has its answer here")
+        r = self.ask("What does the bot do when there is no network?")
+        self.mp("settle", r, "--by", A, "--elsewhere", "the main chat has it")
+        self.mp("settle", r, "--by", B, "--answered", "it says so and tries again later", "--no-work", "--because", "read in the main chat, it was answered there")
+        self.assertEqual(self.db("select state from requests where id = ?", r), [("answered",)])
+        r = self.ask("the picture is of my own page, never mind")
+        self.mp("settle", r, "--by", A, "--nothing", "they only said what the picture shows")
+        self.assertEqual(self.db("select state from requests where id = ?", r), [("nothing",)])
+
     def test_a_tool_closes_only_when_every_part_was_answered(self):
         self.write("insert or replace into plan_meta (key, value) values ('tools', '[\"assembly-line\"]')")
         self.write("insert or replace into plan_meta (key, value) values ('rule.proof', 'off')")
