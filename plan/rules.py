@@ -703,6 +703,14 @@ def a_pick(text: str) -> bool:
     return text.startswith(PICKED) or bool(CARD_ANSWER.match(text))
 
 
+LESS = re.compile(r"[\s.,|(]*\bless\s*:\s*(.*)$", re.I | re.S)
+
+
+def passed_to(a, tid: str) -> bool:
+    """Another task was closed on the word that this part, or what is missing of it, is in this one. So this one has to answer for it."""
+    return a["verdict"] == tid or a["task_id"] != tid and a["verdict"].startswith("done") and bool(m := LESS.search(a["says"])) and tid in m[1].upper().replace(",", " ").split()
+
+
 def asked_parts(conn, tid: str) -> dict:
     """{"R-012.1": its words}: what has to be answered for before this task closes. A message of several parts, one that led to a card, and one that asks for
     movement. An ordinary message of one part asks for nothing more than the task itself does."""
@@ -711,13 +719,13 @@ def asked_parts(conn, tid: str) -> dict:
     out = {}
     for r in said:
         p = [] if a_pick(r["text"]) or is_ack(r["text"]) else parts(r["text"])
-        if len(p) > 1 or p and (r["at"] <= last_pick or MOVES.search(p[0])):
+        passed = any(passed_to(a, tid) for a in conn.execute("select * from part_answers where request_id = ?", (r["id"],)))
+        if len(p) > 1 or p and (passed or r["at"] <= last_pick or MOVES.search(p[0])):
             p = [*p[:MOST_PARTS - 1], " ".join(p[MOST_PARTS - 1:])] if len(p) > MOST_PARTS else p
             out.update({f"{r['id']}.{n}": x for n, x in enumerate(p, 1)})
     return out
 
 
-LESS = re.compile(r"[\s.,|(]*\bless\s*:\s*(.*)$", re.I | re.S)
 NOTHING_LESS = re.compile(r"^\W*(?:nothing|none|no|כלום|שום דבר|אין)\b[^,;:]{0,30}$", re.I)
 
 
@@ -731,7 +739,7 @@ def parts_open(conn, tid: str) -> dict:
     def stands(key):
         rid, n = key.rsplit(".", 1)
         a = conn.execute("select * from part_answers where request_id = ? and n = ?", (rid, int(n))).fetchone()
-        if not a or a["verdict"] == tid:
+        if not a or passed_to(a, tid):
             return False
         if a["verdict"].startswith("done"):
             return not conn.execute("select 1 from plan_events where task_id = ? and old_status = 'done' and new_status in ('open', 'in_progress') and action != 'refused' and at >= ?", (a["task_id"], a["at"])).fetchone()
@@ -790,6 +798,8 @@ def answer_parts(conn, tid: str, text: str, by: str) -> None:
                 t = conn.execute("select status from tasks where id = ?", (verdict,)).fetchone()
                 if verdict == tid or not t or t[0] == "dropped":
                     raise Refused(f"refused: {key}: {verdict} " + ("is this task. When it is done here, say what shows it" if verdict == tid else "does not exist" if not t else "was dropped") + ". What is still open needs a task of its own: `task \"title\" --request " + rid + "`")
+                if t[0] != "done":  # it answers for these words now, also when it was opened without them
+                    conn.execute("insert or ignore into request_tasks (request_id, task_id) values (?, ?)", (rid, verdict))
             conn.execute("insert or replace into part_answers (request_id, n, verdict, says, task_id, by, at) values (?, ?, ?, ?, ?, ?, ?)", (rid, n, now_as, says[:1000], tid, by, now_iso()))
             event(conn, tid, "part", None, None, by, f"{key} \"{' '.join(asked[key].split())[:160]}\": {now_as}{': ' + says[:300] if says else ''}")
     if not parts_open(conn, tid) and not conn.execute("select 1 from part_answers where verdict != 'said' and request_id || '.' || n in (%s)" % ",".join("?" * len(asked)), list(asked)).fetchone():
@@ -811,6 +821,7 @@ def less_than_asked(conn, tid: str, key: str, says: str) -> tuple:
             if x != rid and (not a_pick(r["text"]) or was and r["at"] >= was["at"]):
                 return says, "done"
         elif x != tid and conn.execute("select 1 from tasks where id = ? and status not in ('done', 'dropped')", (x,)).fetchone():
+            conn.execute("insert or ignore into request_tasks (request_id, task_id) values (?, ?)", (rid, x))
             return says, "done"
     return says, "less"
 
