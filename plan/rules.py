@@ -1029,7 +1029,7 @@ def offer_after(conn, by: str) -> dict | None:
     """The same, for one that finished with another tool, or whose task a tool closed when it went live: once for each task it finished in the last hour."""
     held = ("exists (select 1 from plan_events c where c.task_id = e.task_id and c.id < e.id and c.agent = ? and c.action in ('claim', 'take') "
             "and not exists (select 1 from plan_events x where x.task_id = c.task_id and x.id > c.id and x.id < e.id and x.action in ('claim', 'take', 'release', 'handoff')))")
-    done = conn.execute(f"select task_id from plan_events e where (agent = ? or {held}) and new_status = 'done' and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour') "
+    done = conn.execute(f"select task_id from plan_events e where (agent = ? or {held}) and new_status = 'done' and action != 'refused' and at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour') "
                         "and not exists (select 1 from gate_blocks g where g.session = ? and g.what = 'after:' || e.task_id) order by id desc limit 1", (by, by, by)).fetchone() if on(conn, "offer") else None
     if not done:
         return None
@@ -1041,7 +1041,7 @@ def finished_elsewhere(conn, me: str, own: bool = False, limit: int = 3) -> list
     """What the owner asked for and another tool closed, so no agent was told to say it here. The one that did the work says it, at its next step (`own`).
     Another one does only when that one was not heard of for a while: in its own conversation the line stands beside other work."""
     import plan_db
-    rows = conn.execute("select distinct t.id, t.title, (select e.agent from plan_events e where e.task_id = t.id and e.new_status = 'done' order by e.id desc limit 1) who, "
+    rows = conn.execute("select distinct t.id, t.title, (select e.agent from plan_events e where e.task_id = t.id and e.new_status = 'done' and e.action != 'refused' order by e.id desc limit 1) who, "
                         "(select e.agent from plan_events e where e.task_id = t.id and e.action = 'claim' order by e.id desc limit 1) did from tasks t join request_tasks q on q.task_id = t.id "
                         "join requests r on r.id = q.request_id where t.status = 'done' and r.source in ('typed', 'reported') and t.closed_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-3 days') and t.closed_at >= r.at "
                         "and not exists (select 1 from gate_blocks g where g.what = 'said:finished:' || t.id) order by t.closed_at").fetchall()

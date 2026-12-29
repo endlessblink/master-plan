@@ -667,6 +667,7 @@ class Task(Case):
             self.write(f"insert into plan_events (task_id, action, old_status, new_status, agent, reason, at) values ('T-00{n}', 'status', 'in_progress', 'done', 'assembly-line', 'live', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))")
             self.write(f"update tasks set status = 'done', closed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') where id = 'T-00{n}'")
             self.write(f"update leases set holder = null, token = null where task_id = 'T-00{n}'")
+            self.no("touch", f"T-00{n}", "--by", A)  # it did not know yet, and what is refused closed nothing
             if n == 1:
                 self.assertNotIn("✅ T-001", json.dumps(self.hook("UserPromptSubmit", me=B, prompt="what is new here?"), ensure_ascii=False), "the one that did it is still there")
                 self.assertIn("✅ T-001 · Paint the fence blue · finished", self.after_a_step())
