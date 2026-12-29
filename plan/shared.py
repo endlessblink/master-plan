@@ -1430,6 +1430,7 @@ def cmd_unshare(args, root: Path) -> int:
 
 def cmd_sync(args, root: Path) -> int:
     import master_plan
+    os.environ.pop("MASTER_PLAN_LOCAL", None)  # with --all it goes to other projects than the one it was started in, which may not be shared itself
     roots = [Path(r) for r in master_plan.config().get("shared") or {}] if args.all else [root]
     bad, out = 0, {}
     for r in roots:
