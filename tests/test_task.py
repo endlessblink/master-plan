@@ -241,6 +241,80 @@ class Task(Case):
         self.assertEqual(len(self.db("select id from requests")), n, "the same answer, not another one")
         self.assertIn("Every recorded message with a number was seen", self.mp("compare", "--list=yes")["next"])
 
+    SHOWN_BY = ("--checked", "opened the page and looked at it", "--result", "the drawing is there", "--evidence", "https://example.com/1", "--no-code", "a drawing file only", "--not-visible", "they saw it already on the card")
+
+    def test_a_choice_on_a_card_settles_only_what_the_card_asked(self):
+        """A set of moving drawings was asked for, one of three was chosen on a card, and the choice became the whole job."""
+        now = lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        r = self.ask("I want a set of small drawings with gentle motion for the loading and the empty screens")
+        t = self.mp("settle", r, "--by", A, "--task", "A drawing for the empty screen :: the chosen drawing is live")["tasks"][0]
+        self.mp("claim", t, "--by", A)
+        self.mp("ask", t, "--by", A, "--what", "three drawings to choose from", "--at", "cmsg_card1")
+        time.sleep(1.1)
+        rows = [{"id": "cmsg_card1", "created_at": now(), "author": "agent", "body": json.dumps({"kind": "activity", "tool": "ask_decision", "decision": {"question": "Which drawing?", "options": [{"label": "Flower"}, {"label": "Branch"}]}})},
+                {"id": "cmsg_tap1", "created_at": now(), "author": "agent", "body": json.dumps({"kind": "activity", "tool": "decide", "chosen_by": "user_1", "decision_id": "cmsg_card1", "option_index": 1})}]
+        text = said(self.hook("PostToolUse", me=A, tool_name="mcp__hearthbot__read_thread", tool_input={}, tool_response=[{"type": "text", "text": json.dumps({"messages": rows})}]))
+        self.assertIn("It settles only what the card asked", text)
+        self.assertIn("I want a set of small drawings", text)
+        got = self.mp("claim", t, "--by", A)
+        self.assertIn(f"{r}.1 I want a set", got["before_it_closes"])
+        self.assertIn("stays open", got["last_note"])
+        self.no("done", t, "--by", A, *self.SHOWN_BY, says=f"{r}.1 I want a set of small drawings with gentle motion")
+        self.no("done", t, "--by", A, *self.SHOWN_BY, "--parts", f"{r}.1 done: the branch is on the empty screen", says="A still picture does not show it")
+        self.no("done", t, "--by", A, *self.SHOWN_BY, "--parts", f"{r}.1 {t}", says="is this task")
+        self.no("done", t, "--by", A, *self.SHOWN_BY, "--parts", f"{r}.1 said", says="nothing the owner asked for would be done")
+        self.no("done", t, "--by", A, *self.SHOWN_BY, "--parts", f"{r}.1 T-777", says="does not exist")
+        self.no("done", t, "--by", A, *self.SHOWN_BY, "--parts", f"{r}.1 dropped {r}", says="name the later message")
+        self.no("done", t, "--by", A, *self.SHOWN_BY, "--parts", f"{r}.2 said", says="is no part of what the owner asked")
+        rest = self.mp("task", "The other drawings of the set, all of them moving", "--request", r, "--done-when", "each of them moves on its screen", "--by", A)["id"]
+        self.mp("done", t, "--by", A, *self.SHOWN_BY, "--parts", f"{r}.1 {rest}")
+        self.assertEqual((self.state(t), self.state(rest)), ("done", "open"))
+        self.no("done", rest, "--by", A, *self.SHOWN_BY, says=f"{r}.1 I want a set")  # it was passed on to this one, so here it has to end
+        self.mp("done", rest, "--by", A, *self.SHOWN_BY, "--parts", f"{r}.1 done moving: every drawing sways between two pictures a second apart")
+        self.assertIn("done moving: every drawing sways", self.db("select reason from plan_events where action = 'part' order by id desc limit 1")[0][0])
+
+    def test_an_ordinary_message_gets_no_extra_step_and_several_parts_do(self):
+        t = self.mp("settle", self.ask("the save button is too small"), "--by", A, "--task", "A bigger save button :: it is live")["tasks"][0]
+        self.assertNotIn("before_it_closes", self.mp("claim", t, "--by", A))
+        self.mp("done", t, "--by", A, *self.SHOWN_BY)
+        r = self.ask("The save button is too small. Also the page opens slowly. It was fine last week.")
+        self.no("settle", r, "--by", A, "--did", "A bigger save button again :: it is twice as big :: opened the page and saw it", says=f"{r}.2 Also the page opens slowly.")
+        self.assertEqual(self.db("select state from requests where id = ?", r), [("new",)], "all or nothing")
+        t = self.mp("settle", r, "--by", A, "--task", "Button and speed :: the button is big and the page opens at once")["tasks"][0]
+        self.mp("parts", t, f"{r}.1 done: the button is 44 points high in the picture", "--by", A)
+        self.assertIn(f"{r}.2 Also", self.mp("parts", t, "--by", A)["next"])
+        self.mp("done", t, "--by", A, *self.SHOWN_BY, "--parts", f"{r}.2 done: it opens in 0.4 seconds; {r}.3 said")
+        self.mp("undo", t, "--by", A, "--why", "the page is slow again on the phone")
+        self.assertNotEqual(self.state(t), "done")
+        self.assertIn(f"{r}.1", self.mp("parts", t, "--by", A)["next"], "opened again, so what was done is looked at again")
+        self.assertNotIn(f"{r}.3 It", self.mp("parts", t, "--by", A)["next"])
+        self.write("insert or replace into plan_meta (key, value) values ('rule.every_part', 'off')")
+        self.mp("done", t, "--by", A, *self.SHOWN_BY)
+
+    def test_a_tool_closes_only_when_every_part_was_answered(self):
+        self.write("insert or replace into plan_meta (key, value) values ('tools', '[\"assembly-line\"]')")
+        self.write("insert or replace into plan_meta (key, value) values ('rule.proof', 'off')")
+        host = {"env": {"PLAN_DB_HOST": "1", "PLAN_DB_CLOSERS": "assembly-line,assembly-line:close-on-live,owner"}}
+        r = self.ask("The save button is too small. Also the page opens slowly.")
+        t = self.mp("settle", r, "--by", A, "--task", "Button and speed :: both are live")["tasks"][0]
+        self.mp("claim", t, "--by", A)
+        close = lambda by: self.run_mp("status", t, "done", "--by", by, "--why", "live in 1.2.3", **host)
+        for _ in range(3):
+            o = close("assembly-line:close-on-live")
+            self.assertEqual(o.returncode, 2)
+            self.assertIn(f"{r}.1, {r}.2", o.stderr)
+        self.assertEqual(self.db("select count(*) from plan_events where action = 'refused'"), [(1,)], "written once, however often it tries")
+        self.assertIn("Ready, but not closed", self.mp("today", "--by", B))
+        self.assertNotIn("is ready to be closed", self.after_a_step(me=B))
+        self.assertIn(f"{r}.2 Also the page opens slowly.", self.after_a_step(me=A))
+        self.assertNotIn("is ready to be closed", self.after_a_step(me=A), "once")
+        self.mp("parts", t, f"{r}.1-2 done: both were seen on the live page", "--by", A)
+        self.assertNotIn("Ready, but not closed", self.mp("today", "--by", B))
+        self.assertEqual(close("assembly-line:close-on-live").returncode, 0)
+        self.assertEqual(self.state(t), "done")
+        t = self.mp("settle", self.ask("A blue header. And a green footer."), "--by", A, "--task", "Header and footer :: both are live")["tasks"][0]
+        self.assertEqual(close("owner").returncode, 0, "the owner's own tap is their word")
+
     def test_a_merged_change_waits_for_a_check_and_closes_nothing(self):
         sys.path.insert(0, str(PLAN))
         import merged

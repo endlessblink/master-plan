@@ -28,6 +28,7 @@ RULES = {
     "session_start": "every conversation opens with what is still open",
     "proof": "a task closes only with what was checked, what came out and something that shows it",
     "own_proof": "the same for a task closed with Master Plan's own command, also where another tool closes tasks of this list without it",
+    "every_part": "a task closes only when it is said where each part of what the owner asked went: done and what shows it, still open in a task, or dropped on their word",
     "approval": "a change the owner can see waits for the owner's own words (off unless it is switched on)",
     "status_line": "an agent says in one short line which task it took, or finished and what was done",
     "offer": "an agent that finished a task is offered one the owner asked for and nobody took",
@@ -67,6 +68,16 @@ create table if not exists no_number (request_id text primary key, why text not 
 create table if not exists session_seen (
   session text primary key,
   at text not null
+);
+create table if not exists part_answers (
+  request_id text not null,
+  n integer not null,
+  verdict text not null,
+  says text not null default '',
+  task_id text not null,
+  by text not null,
+  at text not null,
+  primary key (request_id, n)
 );
 create table if not exists link_checks (
   request_id text not null,
@@ -658,6 +669,128 @@ def parts(text: str) -> list:
     return [*out[:-1], f"{out[-1]} {short}".strip()] if short and out else out or [short] * bool(short)
 
 
+PICKED = "(chosen on a card)"
+MOVES = re.compile(r"הנפש|אנימצי|מונפש|\banimat|\bgifs?\b|\bmotion\b", re.I)  # only adds a question at closing, never decides anything
+MOST_PARTS = 14
+
+
+def a_pick(text: str) -> bool:
+    """An answer on a card. It settles what the card asked, never the whole message that led to the card."""
+    return text.startswith(PICKED) or bool(CARD_ANSWER.match(text))
+
+
+def asked_parts(conn, tid: str) -> dict:
+    """{"R-012.1": its words}: what has to be answered for before this task closes. A message of several parts, one that led to a card, and one that asks for
+    movement. An ordinary message of one part asks for nothing more than the task itself does."""
+    said = conn.execute("select r.id, r.text, r.at from request_tasks q join requests r on r.id = q.request_id where q.task_id = ? and r.source in ('typed', 'reported') order by r.at, r.rowid", (tid,)).fetchall()
+    last_pick = max((r["at"] for r in said if a_pick(r["text"])), default="")
+    out = {}
+    for r in said:
+        p = [] if a_pick(r["text"]) or is_ack(r["text"]) else parts(r["text"])
+        if len(p) > 1 or p and (r["at"] <= last_pick or MOVES.search(p[0])):
+            p = [*p[:MOST_PARTS - 1], " ".join(p[MOST_PARTS - 1:])] if len(p) > MOST_PARTS else p
+            out.update({f"{r['id']}.{n}": x for n, x in enumerate(p, 1)})
+    return out
+
+
+def parts_open(conn, tid: str) -> dict:
+    """The parts nobody has answered for. "Done" no longer counts when its task was opened again later, and "it is in T-…" not when that task was dropped or is this one."""
+    def stands(key):
+        rid, n = key.rsplit(".", 1)
+        a = conn.execute("select * from part_answers where request_id = ? and n = ?", (rid, int(n))).fetchone()
+        if not a or a["verdict"] == tid:
+            return False
+        if a["verdict"].startswith("done"):
+            return not conn.execute("select 1 from plan_events where task_id = ? and old_status = 'done' and new_status in ('open', 'in_progress') and action != 'refused' and at >= ?", (a["task_id"], a["at"])).fetchone()
+        t = conn.execute("select status from tasks where id = ?", (a["verdict"],)).fetchone()
+        return a["verdict"] in ("said", "dropped") or bool(t) and t[0] != "dropped"
+    return {k: x for k, x in asked_parts(conn, tid).items() if not stands(k)}
+
+
+ONE_PART = re.compile(r"\b(R-\d+)\.(\d+)(?:-(\d+))?[ \t]*[:=]?[ \t]*(done moving|done|dropped|said|[A-Z][A-Z]*-\d+)\b[ \t:]*", re.I)
+
+
+def how_to_answer(tid: str, left: dict, command: str) -> str:
+    first = next(iter(left))
+    return (f"{command} \"{first} done: what shows it; …\". One of these for each: `done: what shows it`, only when all of it is done, also when they asked for several" + (" (for what has to move: `done moving: what was seen to change`, since a still picture does not show it)" if any(MOVES.search(x) for x in left.values()) else "")
+            + ", `T-…` the task where it is still open, `dropped R-…` the owner's message that drops it, `said` when the sentence asks for nothing." + (f" Several alike: `{first}-{len(left)} said`." if len(left) > 2 else "") + "\n"
+            + "\n".join(f"{k} {' '.join(x.split())[:200]}" for k, x in left.items()))
+
+
+def answer_parts(conn, tid: str, text: str, by: str) -> None:
+    """What the agent says of each part is kept beside the owner's words, with its name: a program cannot tell whether it is true, but anybody can read it."""
+    asked, found = asked_parts(conn, tid), list(ONE_PART.finditer(text))
+    if not found:
+        raise Refused("refused: write it as \"R-012.1 done: what shows it; R-012.2 T-034; R-012.3 said\"")
+    for m, after in zip(found, [*found[1:], None]):
+        rid, a, b, verdict = m[1].upper(), int(m[2]), int(m[3] or m[2]), m[4]
+        verdict = verdict.upper() if "-" in verdict else verdict.lower()
+        says = text[m.end():after.start() if after else len(text)].strip(" \n\t;,|")
+        for n in range(a, min(b, a + MOST_PARTS) + 1):
+            key = f"{rid}.{n}"
+            if key not in asked:
+                raise Refused(f"refused: {key} is no part of what the owner asked in {tid}. The parts: {', '.join(asked) or 'none, nothing has to be said'}")
+            if verdict.startswith("done"):
+                if not says_something(says):
+                    raise Refused(f"refused: {key}: say in a few words what shows that it is done")
+                if verdict == "done" and MOVES.search(asked[key]):
+                    raise Refused(f"refused: {key} is about something that moves: \"{asked[key][:160]}\". A still picture does not show it. Look at it twice, or at a recording, and write `{key} done moving: what was seen to change`; or name the task where it is still open")
+            elif verdict == "dropped":
+                r = re.match(r"R-\d+", says, re.I)
+                was = request(conn, rid)
+                if not r or r.group().upper() == rid:
+                    raise Refused(f"refused: {key} dropped: name the later message in which the owner dropped it, `{key} dropped R-…`")
+                owner_words(conn, r.group(), was["at"], f"dropping a part of {rid}")
+            elif verdict != "said":
+                t = conn.execute("select status from tasks where id = ?", (verdict,)).fetchone()
+                if verdict == tid or not t or t[0] == "dropped":
+                    raise Refused(f"refused: {key}: {verdict} " + ("is this task. When it is done here, say what shows it" if verdict == tid else "does not exist" if not t else "was dropped") + ". What is still open needs a task of its own: `task \"title\" --request " + rid + "`")
+            conn.execute("insert or replace into part_answers (request_id, n, verdict, says, task_id, by, at) values (?, ?, ?, ?, ?, ?, ?)", (rid, n, verdict, says[:1000], tid, by, now_iso()))
+            event(conn, tid, "part", None, None, by, f"{key} \"{' '.join(asked[key].split())[:160]}\": {verdict}{': ' + says[:300] if says else ''}")
+    if not parts_open(conn, tid) and not conn.execute("select 1 from part_answers where verdict != 'said' and request_id || '.' || n in (%s)" % ",".join("?" * len(asked)), list(asked)).fetchone():
+        raise Refused(f"refused: every part is `said`, so nothing the owner asked for would be done in {tid} or anywhere. Say what shows the part it did")
+
+
+def a_tool(conn, by: str) -> bool:
+    import plan_db
+    who = (by or "").strip().casefold()
+    return any(who == x or who.startswith(x + ":") for x in plan_db.tools(conn))
+
+
+def must_answer(conn, by: str) -> bool:
+    """An agent, or a tool that closes tasks here by itself (`tools`). Not the owner, who may close what they asked for with one tap."""
+    import plan_db
+    return on(conn, "every_part") and (a_tool(conn, by) or not plan_db.identity_problem(by) and not plan_db.is_closer(by))
+
+
+def every_part(conn, tid: str, text: str | None, by: str, command: str = "") -> None:
+    """Before a task closes. What was answered is kept also when something else is still missing."""
+    if not must_answer(conn, by) or not asked_parts(conn, tid):
+        return
+    if text:
+        answer_parts(conn, tid, text, by)
+    if left := parts_open(conn, tid):
+        raise Refused(f"refused: {tid} does not close before it is said where each part of what the owner asked went. "
+                      + (how_to_answer(tid, left, command or "Add --parts") if not a_tool(conn, by) else f"The one that did it answers with `parts {tid} …`; then it closes: {', '.join(left)}"))
+
+
+PARTS_MISSING = "%where each part of what the owner asked went%"
+
+
+def parts_due(conn, me: str, t: str) -> str:
+    """A tool wanted to close what this conversation did, and could not, since a part of the owner's message has no answer. Told once, with the next step."""
+    rows = [x for x in parts_waited(conn) if x["did"] == me and mark(conn, me, f"parts:{x['id']}") == 1]
+    return "\n\n".join(f"Master Plan: {x['id']} \"{x['title'][:120]}\" is ready to be closed, but it was not said where each part of what the owner asked went. Say it now: "
+                         + how_to_answer(x["id"], left, f"`{t} parts {x['id']} --by {me}` with") for x in rows if (left := parts_open(conn, x["id"])))
+
+
+def parts_waited(conn) -> list:
+    """Tasks a tool could not close, because nobody said where each part went."""
+    rows = conn.execute("select t.id, t.title, (select e.agent from plan_events e where e.task_id = t.id and e.action = 'claim' order by e.id desc limit 1) did, e.agent who from tasks t join plan_events e on e.task_id = t.id "
+                        "where e.id = (select max(x.id) from plan_events x where x.task_id = t.id and x.action = 'refused' and x.reason like ?) and t.status not in ('done', 'dropped') and t.archived_at is null order by e.id", (PARTS_MISSING,)).fetchall()
+    return [r for r in rows if a_tool(conn, r["who"]) and parts_open(conn, r["id"])]
+
+
 def to_check(conn, rows: list, ids: list, fresh: list) -> dict:
     """Beside the answer to `settle`: every part of what the owner wrote, next to where it went. Only shown, the agent is not sent back."""
     said = [(r["id"], p) for r in rows for p in parts(r["text"])]
@@ -906,7 +1039,8 @@ def word_came(conn, r: dict, tid: str, by: str) -> bool:
     conn.execute("update tasks set status = 'open', updated_at = ? where id = ?", (now_iso(), tid))
     event(conn, tid, "word", "blocked", "open", by, f"the owner answered what they were shown ({r['id']}): {' '.join(plain(r['text']).split())[:300]}")
     event(conn, tid, "note", None, None, by, f"The owner saw \"{' '.join(w[0]['what'].split())[:160]}\" ({w[0]['seen_at'][:200]}) and wrote: {' '.join(plain(r['text']).split())[:500]}. "
-          "Build only what they said yes to. If they asked for a change, make it and show it again (ask).")
+          "Of what was shown, build only what they said yes to; if they asked for a change, make it and show it again (ask). "
+          "This settles only what was asked there. Whatever else they wrote on this task stays open, here or as a task of its own.")
     return True
 
 
@@ -1213,6 +1347,7 @@ def pack(conn, root: Path, tid: str) -> dict:
            "the_owner_wrote": [{"id": r[0], "at": r[1], "text": r[2] if len(r[2]) <= 4000 else r[2][:4000] + f"… (cut; whole: requests {r[0]})"} for r in said[-6:]],
            "after_the_goal_was_written": ", ".join(r[0] for r in said if (goal := goal_since(conn, tid)) and r[1] > goal),
            "earlier_messages": ", ".join(r[0] for r in said[:-6]),
+           "before_it_closes": "say where each part of what they asked went, before it is merged or closed: " + how_to_answer(tid, {k: x[:70] for k, x in left.items()}, f"`parts {tid}`") if on(conn, "every_part") and (left := parts_open(conn, tid)) else "",
            "part_of": f"{d['parent']} {title_of(conn, d['parent'])}" if d["parent"] else "",
            "waits_for": [f"{x[0]} {x[1]}" for x in conn.execute("select t.id, t.title from deps p join tasks t on t.id = p.depends_on where p.task_id = ? and t.status not in ('done', 'dropped')", (tid,))],
            "files": files_of(root, tid)}
@@ -1650,6 +1785,11 @@ def owe(conn, me: str, what: str, ids: list) -> list:
     return before
 
 
+def still_open(conn, tasks: list) -> str:
+    first = [r for tid in tasks for r in conn.execute("select r.id, r.text from request_tasks q join requests r on r.id = q.request_id where q.task_id = ? and r.source in ('typed', 'reported') order by r.at limit 1", (tid,)) if not a_pick(r["text"])]
+    return "".join(f'. {r["id"]} asked: "{" ".join(plain(r["text"]).split())[:400]}". What of it the choice leaves out stays open, here or as a task of its own' for r in first[:2])
+
+
 def chose(conn, me: str, t: str, found: str) -> str:
     """The owner chose something on a card, and an agent has just read it in the chat. It is stored as their own answer. When a task waits for that very card, it
     is tied to it and goes on. Else the agent is told once, with this step. Only for one that has a task under way: who reads old chats collects nothing."""
@@ -1679,7 +1819,7 @@ def chose(conn, me: str, t: str, found: str) -> str:
         if named:
             conn.execute("update requests set state = 'linked', closed_at = ? where id = ?", (now_iso(), r["id"]))
             event(conn, r["id"], "request", "new", "linked", me, ", ".join(named))
-        out.append(f"- {r['id']} \"{plan_db.one_line(x['text'], 260)}\": " + (f"it was shown for {', '.join(named)}, so it is tied to it and the task goes on" if named else
+        out.append(f"- {r['id']} \"{plan_db.one_line(x['text'], 260)}\": " + (f"it was shown for {', '.join(named)}, so it is tied to it and the task goes on. It settles only what the card asked{still_open(conn, named)}" if named else
                    f"`{t} settle {r['id']} --by {me} --link T-…`" + (f" (waiting for their word: {', '.join(mine[:4])})" if mine else "")))
     return "Master Plan: the owner chose on a card, and it is stored as their own answer.\n" + "\n".join(out) if out else ""
 

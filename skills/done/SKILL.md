@@ -27,6 +27,9 @@ session start message gives the whole command that works here). Below, `master-p
    A short yes needs no `--words` when one task waits. One sentence closes one task, and the rest of the message stays open. The program does not
    judge what the words mean, you do: in doubt leave it open and ask. Tell the owner in your answer what you closed on which words. If they say it
    was wrong: `master-plan undo T-012`. The same goes for `drop` and `rule`.
+   A message of several parts, or one that led to a choice on a card, also needs `--parts "R-020.1 done: what shows it; R-020.2 T-034; R-020.3 said"`:
+   where each part of what the owner asked went. What is not done gets a task of its own. When a tool closes the task after a merge, say it before:
+   `master-plan parts T-012 "..."`. A choice on a card settles only what the card asked.
 4. A task with an open part, or one that waits for another task, does not close. Finish the part; do not drop it to get past this.
 5. Something the owner asked for is dropped only by the owner's own message: `master-plan drop T-012 --why "..." --request R-021 --words "..."`.
 6. Commit, push and merge only as the project's own rules allow.

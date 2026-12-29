@@ -1184,6 +1184,8 @@ def cmd_settle(args, root: Path) -> int:
             ids += did
             outs = [rules.settle_request(conn, x["id"], args.by, ids, args.answered, args.nothing, args.covers, "; ".join(lines), args.because, tuple(again), args.no_work) for x in asked]
             out = outs[0]
+            for x in did:
+                rules.every_part(conn, x, args.parts, args.by)
             for x in again:
                 was = conn.execute("select status from tasks where id = ?", (x,)).fetchone()[0]
                 rules.void(conn, x, f"opened again on {r['id']}")
@@ -1226,6 +1228,21 @@ def cmd_same(args, root: Path) -> int:
             return say({"ok": True, "id": t["id"], "same_as": kept, "status_of_that_one": now, "moved": "the owner's message is tied to it now"})
     print(res if isinstance(res, str) else json.dumps(res, ensure_ascii=False), file=sys.stderr)
     return code
+
+
+def cmd_parts(args, root: Path) -> int:
+    """Where each part of what the owner asked went. An agent says it before a tool closes the task, or together with closing it."""
+    with plan_db.open_db(root) as conn:
+        need_rules(conn)
+        tid = args.id.upper()
+        if not conn.execute("select 1 from tasks where id = ?", (tid,)).fetchone():
+            raise Refused(f"refused: {tid} does not exist")
+        if args.answers:
+            with conn:
+                rules.answer_parts(conn, tid, args.answers, args.by)
+            plan_db.render_markdown(conn, root)
+        left = rules.parts_open(conn, tid)
+        return say({"ok": True, "id": tid, "next": rules.how_to_answer(tid, left, f"`parts {tid}`") if left else "Nothing is missing: it can be closed"})
 
 
 def cmd_track(args, root: Path) -> int:
@@ -1287,6 +1304,9 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
         out.append(f"Designs shown to the owner, waiting for their word, not to be built yet ({len(looks)}):")
         out += [f"- {w['task_id']} {line(w['title'], 80)}: {line(w['what'], 120)} ({line(w['seen_at'], 160)}), shown {w['at'][:10]}" for w in looks[:limit]]
         out += [f"- and {len(looks) - limit} more"] if len(looks) > limit else []
+    if stuck := rules.parts_waited(conn):
+        out.append(f"Ready, but not closed, since it was not said where each part of what the owner asked went ({len(stuck)}). Look at it, then `parts T-…`:")
+        out += [f"- {x['id']} {line(x['title'], 80)}" for x in stuck[:limit]]
     merged = rules.waits_for_check(conn)
     if merged:
         out.append(f"Merged, and nobody has checked it since ({len(merged)}). Look at it where it runs, then close it, or note what is missing:")
@@ -1846,6 +1866,7 @@ def add_commands(sub) -> None:
     p.add_argument("--link", action="append", default=[], help="a task that already covers it, by its number or by the key another tool gave it (repeat)")
     p.add_argument("--no-work", action="store_true", help="with --answered: nothing is left to do from this message, by you or anybody, now or later")
     p.add_argument("--did", action="append", default=[], metavar="\"TITLE :: WHAT WAS DONE :: HOW IT WAS CHECKED\"", help="something small that is done already: a task that is written and finished in one step")
+    p.add_argument("--parts", help="with --did: " + plan_db.PARTS_HELP)
     p.add_argument("--again", action="append", default=[], metavar="T-ID", help="the same problem is back after that task was done: it is opened again")
     p.add_argument("--like", metavar="T-ID", help="with --task: an earlier task that is only alike, and the new one is tied to it")
     p.add_argument("--key", help="with --task: the name another tool has for the same task")
@@ -1864,6 +1885,12 @@ def add_commands(sub) -> None:
     p.add_argument("--why", required=True)
     by(p)
     p.set_defaults(fn=cmd_same)
+
+    p = sub.add_parser("parts", help="Say where each part of what the owner asked went, before the task closes; without an answer it shows what is missing")
+    p.add_argument("id")
+    p.add_argument("answers", nargs="?", metavar='"R-012.1 done: what shows it; R-012.2 T-034; R-012.3 said"')
+    by(p)
+    p.set_defaults(fn=cmd_parts)
 
     p = sub.add_parser("track", help="The owner's measure: is everything they asked for a task, and did each go all the way to being told")
     p.add_argument("--days", type=int, default=7)
