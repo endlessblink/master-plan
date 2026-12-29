@@ -388,12 +388,26 @@ def same_answer(conn, text: str, key: str, sent: str):
         return None
     found = conn.execute("select r.* from requests r join no_number n on n.request_id = r.id where n.why = 'card' and r.text = ? "
                          "and abs(strftime('%s', r.at) - strftime('%s', ?)) <= 120", (text.split(CARD_MORE)[0].rstrip(), sent)).fetchall()
-    if len(found) != 1:
-        return None
-    conn.execute("update requests set text_hash = ? where id = ?", (hashlib.sha256(key.encode()).hexdigest(), found[0]["id"]))
-    conn.execute("insert or ignore into from_chat (request_id, key) values (?, ?)", (found[0]["id"], key))
-    conn.execute("delete from no_number where request_id = ?", (found[0]["id"],))
-    return conn.execute("select * from requests where id = ?", (found[0]["id"],)).fetchone()
+    return with_number(conn, found[0]["id"], key) if len(found) == 1 else None
+
+
+def with_number(conn, rid: str, key: str):
+    """An answer that came without its number gets it from the chat."""
+    conn.execute("update requests set text_hash = ? where id = ?", (hashlib.sha256(key.encode()).hexdigest(), rid))
+    conn.execute("insert or ignore into from_chat (request_id, key) values (?, ?)", (rid, key))
+    conn.execute("delete from no_number where request_id = ?", (rid,))
+    return conn.execute("select * from requests where id = ?", (rid,)).fetchone()
+
+
+def tapped(conn, x: dict) -> None:
+    """The app hands an answer on a card over without a number, but the chat keeps a record of the tap, which has one. When that record is read, the stored
+    answer with the same option and question from the same two minutes gets its number, and counts as seen in the chat."""
+    question = x["text"].split("\n")[0].partition(") ")[2]
+    found = conn.execute("select r.id from requests r join no_number n on n.request_id = r.id where n.why = 'card' and instr(r.text, ?) > 0 and instr(r.text, ?) > 0 "
+                         "and abs(strftime('%s', r.at) - strftime('%s', ?)) <= 120", (f'"{x["picked"]}"', question, x["at"])).fetchall()
+    if len(found) == 1 and not conn.execute("select 1 from requests where text_hash = ?", (hashlib.sha256(x["key"].encode()).hexdigest(),)).fetchone():
+        with_number(conn, found[0]["id"], x["key"])
+        mark(conn, "chat", f"there:{found[0]['id']}")
 
 
 def record_request(conn, text: str, session: str, source: str = "typed", key: str | None = None, quoted: bool = False, at: str = "", sent: str = "", form: str = "") -> dict | None:
@@ -1650,6 +1664,7 @@ def chose(conn, me: str, t: str, found: str) -> str:
                                 "and e.at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day') limit 1", (me, me)).fetchone()
     out = []
     for x in rows:
+        tapped(conn, x)
         named = [w["task_id"] for w in waiting if x["card"] in w["seen_at"]]
         fresh = conn.execute("select ? > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day') and ? >= ?", (x["at"], x["at"], meta(conn, "rules_since") or "")).fetchone()[0]
         if not fresh or not (named or live) or conn.execute(  # the same choice came with a message, in the owner's name
