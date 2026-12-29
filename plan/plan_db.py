@@ -1561,8 +1561,11 @@ def change_status(conn, tasks: Tasks, tid: str, new: str, by: str, token: str | 
             if new == "done":
                 left = ""
                 try:
+                    if proof.get("parts") and rules.must_answer(conn, by) and rules.asked_parts(conn, tid):
+                        with conn:  # kept, also when another part is still missing
+                            rules.answer_parts(conn, tid, proof["parts"], by)
                     with conn:
-                        rules.every_part(conn, tid, proof.get("parts"), by, f"Say it with Master Plan's own command, then close it: `parts {tid} --by {by}` and" if host else "")
+                        rules.every_part(conn, tid, None, by, f"Say it with Master Plan's own command, then close it: `parts {tid} --by {by}` and" if host else "")
                 except rules.Refused as e:
                     left = str(e)
                 if shown:
