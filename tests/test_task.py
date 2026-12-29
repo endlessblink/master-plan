@@ -322,6 +322,23 @@ class Task(Case):
         self.write("insert or replace into plan_meta (key, value) values ('rule.every_part', 'off')")
         self.mp("done", t, "--by", A, *self.SHOWN_BY)
 
+    def test_told_as_finished_while_it_is_still_open(self):
+        """The owner read that it was finished, the agent rested, and an hour later the release line could not close it: nobody was there to answer."""
+        r = self.ask("The card is too crowded. The design itself is fine.")
+        t = self.mp("settle", r, "--by", A, "--task", "The card breathes :: there is clear space around each part")["tasks"][0]
+        self.mp("claim", t, "--by", A)
+        wrote = lambda text, me=A: said(self.hook("PostToolUse", me=me, tool_name="mcp__h__update_progress_checklist", tool_input={"text": text}))
+        self.assertNotIn("still open", wrote(f"📌 {t} · The card breathes · I'm on it\n✅ the drawing is ready"))
+        self.assertNotIn("still open", wrote(f"✅ {t} · The card breathes · finished", B), "not the one that did it")
+        text = wrote(f"The card\n\n✅ {t} · The card breathes · finished")
+        self.assertIn(f"{t} is finished, and here it is still open", text)
+        self.assertIn(f"{r}.1 The card is too crowded.", text)
+        self.assertNotIn("still open", wrote(f"✅ {t} · The card breathes · finished"), "once")
+        one = self.mp("settle", self.ask("the header has to be blue"), "--by", A, "--task", "A blue header :: it is blue")["tasks"][0]
+        self.mp("claim", one, "--by", A)
+        self.mp("done", one, "--by", A, *self.SHOWN_BY)
+        self.assertNotIn("still open", wrote(f"✅ {one} · A blue header · finished"))
+
     def test_a_message_another_chat_has_stays_open(self):
         """The owner asked for something in the main chat. It passed by here too, and was put away with "the main chat has it"; nobody looked whether it did."""
         r = self.ask("I think of adding a way to open several talks side by side, how would you build it?")

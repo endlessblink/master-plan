@@ -1931,6 +1931,19 @@ def yours_or_free(conn, me: str, t: str) -> str:
             "Neither: do nothing, it stays free and another agent may be offered it.") if rows else ""
 
 
+def told_early(conn, me: str, t: str, said: str) -> str:
+    """The owner was just told that a task is finished, and here it is still open. The one that did it is still at work now and may be gone when a tool closes it, so it hears it with this same step."""
+    out = []
+    for x in dict.fromkeys(m[1] for line in said.splitlines() if (m := re.match(r"\W*✅\W*([A-Z]+-\d+)\b", line))):
+        r = conn.execute("select t.status, (select e.agent from plan_events e where e.task_id = t.id and e.action = 'claim' order by e.id desc limit 1) did from tasks t where t.id = ?", (x,)).fetchone()
+        if not r or r["status"] in ("done", "dropped") or r["did"] != me or mark(conn, me, f"early:{x}") != 1:
+            continue
+        left = parts_open(conn, x) if on(conn, "every_part") else {}
+        out.append(f"Master Plan: you just told the owner that {x} is finished, and here it is still open. Close it now with what you checked: `{t} done {x} --by {me} …`. "
+                   "If a tool closes it when it is live, leave that to the tool" + (", but say now where each part of what the owner asked went, since the tool cannot: " + how_to_answer(conn, x, left, f"`{t} parts {x} --by {me}` with") if left else "."))
+    return "\n\n".join(out)
+
+
 def left_out(conn, me: str, said: str) -> str:
     """A message, a checklist or a note to the coordinator just went out. A line that was owed and does not stand there is asked for once more, with
     what this step gives back anyway: never a round of its own, and never a third time."""
