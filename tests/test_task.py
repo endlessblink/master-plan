@@ -222,6 +222,25 @@ class Task(Case):
             self.assertNotIn("chose on a card", other)
         self.assertEqual(len(self.db("select id from requests")), n, "not one without a task, not an old one, not from another tool")
 
+    def test_an_answer_on_a_card_gets_its_number_from_the_record_in_the_chat(self):
+        now = lambda m=0: (datetime.now(timezone.utc) + timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        def read(q, options, n, name, m=0):
+            rows = [{"id": f"cmsg_card{name}", "created_at": now(m), "author": "agent", "body": json.dumps({"kind": "activity", "tool": "ask_decision", "decision": {"question": q, "options": [{"label": x} for x in options]}})},
+                    {"id": f"cmsg_tap{name}", "created_at": now(m), "author": "agent", "body": json.dumps({"kind": "activity", "tool": "decide", "chosen_by": "user_1", "decision_id": f"cmsg_card{name}", "option_index": n})}]
+            self.hook("PostToolUse", me=B, tool_name="mcp__hearthbot__read_thread", tool_input={}, tool_response=[{"type": "text", "text": json.dumps({"messages": rows})}])
+        bare = lambda: self.db("select count(*) from no_number where why = 'card'")[0][0]
+        self.ask('Chose "Prints" on the decision card asking "Which style?"')
+        self.assertEqual(bare(), 1)
+        n = len(self.db("select id from requests"))
+        read("Which colour?", ["Jars", "Prints"], 1, "9")  # another question
+        read("Which style?", ["Jars", "Prints"], 0, "8")   # another option
+        read("Which style?", ["Jars", "Prints"], 1, "7", -30)  # another time
+        self.assertEqual(bare(), 1)
+        read("Which style?", ["Jars", "Prints"], 1, "1")
+        self.assertEqual((bare(), self.db("select key from from_chat")), (0, [("cmsg_tap1",)]))
+        self.assertEqual(len(self.db("select id from requests")), n, "the same answer, not another one")
+        self.assertIn("Every recorded message with a number was seen", self.mp("compare", "--list=yes")["next"])
+
     def test_a_merged_change_waits_for_a_check_and_closes_nothing(self):
         sys.path.insert(0, str(PLAN))
         import merged
