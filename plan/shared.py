@@ -518,6 +518,7 @@ def locally(root: Path, op: dict):
     with plan_db.open_db(root) as conn:
         with conn:
             queue(conn, op, "started")
+        keep_tokens(conn, root)
     was = {k: os.environ.get(k) for k in ("MASTER_PLAN_OP", "MASTER_PLAN_OFFLINE", "MASTER_PLAN_AT")}
     os.environ.update(MASTER_PLAN_OP=op["id"], MASTER_PLAN_AT=op["at"], MASTER_PLAN_OFFLINE=str(state_file(root)))
     out = {"keep": True, "op": op}
@@ -1054,6 +1055,7 @@ def host(args, c: dict) -> int:
             what = contents(conn)
         import plan_db
         with plan_db.open_db(place) as conn:
+            keep_tokens(conn, place)
             plan_db.render_markdown(conn, place)
     except Exception as e:
         shutil.rmtree(place)
@@ -1241,6 +1243,14 @@ def cmd_join(args, root: Path) -> int:
     return 0
 
 
+def keep_tokens(conn, root: Path) -> None:
+    """The list says who holds each task, but the holder's own token is kept in a file beside it, and that file does not travel with the list."""
+    import master_plan
+    for tid, holder, token in conn.execute("select task_id, holder, token from leases where holder is not null and token is not null").fetchall():
+        if master_plan.saved_token(root, holder, tid) != token:
+            master_plan.save_token(root, holder, tid, token)
+
+
 def cut(root: Path) -> None:
     """This project's list lives here again: no link, no guard, nothing in line."""
     import master_plan
@@ -1252,6 +1262,7 @@ def cut(root: Path) -> None:
         for r in conn.execute("select name from sqlite_master where type = 'trigger' and name like 'only_master_plan_%'").fetchall():
             conn.execute(f"drop trigger {r[0]}")
         conn.execute("drop table if exists outbox")
+        keep_tokens(conn, root)
 
 
 def reach(root: Path, l: dict) -> None:
