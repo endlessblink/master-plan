@@ -1412,6 +1412,14 @@ def cmd_next(args, root: Path) -> int:
     return 0
 
 
+def refused_once(conn, tid: str, old, new, by: str, why: str, ts: str) -> None:
+    """A tool that tries again every few seconds or minutes writes the same refusal once."""
+    last = conn.execute("select action, agent, reason from plan_events where task_id = ? order by id desc limit 1", (tid,)).fetchone()
+    if not last or tuple(last) != ("refused", by, why):
+        with conn:
+            log_event(conn, tid, "refused", old, new, by, why, ts)
+
+
 def holder_write(args, root: Path, verb: str, fn) -> int:
     """touch / release / handoff: only the holder, with its current token."""
     problem = identity_problem(args.by)
@@ -1429,8 +1437,7 @@ def holder_write(args, root: Path, verb: str, fn) -> int:
         if tasks.canonical and verb == 'touch' and (t.get('archived') or not tasks.scope_matches(t)):
             tp = 'refused: canonical task closed or its scope changed; claim the current scope again'
         if tp:
-            with conn:
-                log_event(conn, args.id, "refused", t["status"], t["status"], args.by, f"{verb}: {tp}", ts)
+            refused_once(conn, args.id, t["status"], t["status"], args.by, f"{verb}: {tp}", ts)
             return refuse({"refused": "not_holder", "id": args.id, "holder": (l or {}).get("holder"),
                            "generation": (l or {}).get("generation")}, tp, EXIT_HELD)
         out, file_status = fn(conn, tasks, t, l, now, ts)
@@ -1581,10 +1588,7 @@ def change_status(conn, tasks: Tasks, tid: str, new: str, by: str, token: str | 
                 with conn:
                     rules.check_drop(conn, tid, why, proof.get("request"), proof.get("duplicate_of"), proof.get("because"), proof.get("words"), by)
         except rules.Refused as e:
-            last = conn.execute("select action, agent, reason from plan_events where task_id = ? order by id desc limit 1", (tid,)).fetchone()
-            if not last or tuple(last) != ("refused", by, str(e)):  # a tool that tries again every few minutes writes it once
-                with conn:
-                    log_event(conn, tid, "refused", t["status"], new, by, str(e), ts)
+            refused_once(conn, tid, t["status"], new, by, str(e), ts)
             return 2, str(e), None
     unasked = False
     with conn:
