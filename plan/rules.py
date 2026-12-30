@@ -7,6 +7,7 @@ like plain plan-db.
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import json
 import math
@@ -266,7 +267,8 @@ def says_something(text: str | None) -> bool:
     return len(w) >= 3 and len(set(w)) >= 3 and any(x not in EMPTY_WORDS for x in w)
 
 
-def subject(text: str) -> set[str]:
+@functools.lru_cache(maxsize=4096)  # the same tasks are looked at again for every one they are compared with
+def subject(text: str) -> frozenset[str]:
     """The words that say what a text is about, without the small letters Hebrew puts before a word."""
     text = re.sub(r"<attachment\b[^>]*>|</attachment>|@\"[^\"\n]+\"", " ", text or "")
     out = set()
@@ -275,7 +277,7 @@ def subject(text: str) -> set[str]:
             w = w[1:]
         if len(w) > 2 and w not in COMMON_WORDS and not w.isdigit():
             out.add(w)
-    return out
+    return frozenset(out)
 
 
 def share_a_word(a: set[str], b: set[str]) -> bool:
@@ -1083,15 +1085,15 @@ def similar(conn, title: str, said: str, at: str, leave_out=(), untied: bool = F
     rows = [r for r in rows if r["id"] not in leave_out]
     about = {r["id"]: subject(" ".join((r["title"], r["done_when"], re.sub(r"^key:\S+", "", r["why"] or "")))) for r in rows}
     asked = subject(f"{title} {said}")
-    there: dict = {}  # word: the tasks that say it
+    there: dict = {}  # first four letters: word: the tasks that say it. Words that count as one always share those letters
     for i, ws in about.items():
         for w in ws:
-            there.setdefault(w, set()).add(i)
+            there.setdefault(w[:4], {}).setdefault(w, set()).add(i)
     known: dict = {}
 
     def found(w: str) -> set:  # also with another ending
         if w not in known:
-            known[w] = set().union(*(ids for x, ids in there.items() if x == w or x[:4] == w[:4] and share_a_word({w}, {x})))
+            known[w] = set().union(*(ids for x, ids in there.get(w[:4], {}).items() if x == w or share_a_word({w}, {x})))
         return known[w]
 
     def weight(w: str) -> float:  # what few tasks say counts more
@@ -1108,6 +1110,7 @@ def similar(conn, title: str, said: str, at: str, leave_out=(), untied: bool = F
     return sorted(out, key=lambda x: (-x[0], x[1]["id"]))[:limit]
 
 
+@functools.lru_cache(maxsize=4096)
 def triples(text: str) -> set:
     w = words(text)
     return {tuple(w[i:i + 3]) for i in range(len(w) - 2)}
