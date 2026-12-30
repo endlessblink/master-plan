@@ -304,9 +304,14 @@ def next_request_id(conn) -> str:
     return f"R-{max(row[0] or 0, int(meta(conn, 'floor.R') or 0)) + 1:03d}"
 
 
+def own(text: str) -> str:
+    """Without the message it answers, which the chat quotes on top of a reply under a mark of its own. Those are somebody else's words."""
+    return re.sub(r"<!-- reply \d+ -->[ \t]*(?:\r?\n[ \t]*>[^\n]*)+", " ", text or "")
+
+
 def is_ack(text: str) -> bool:
     """Only thanks, at first sight. It asks for no extra round, but the agent is told, since "great" can be the answer to a proposal."""
-    w = words(text)
+    w = words(own(text))
     return 0 < len(w) <= 4 and all(x in ACKS and x not in DECIDES for x in w)
 
 
@@ -341,7 +346,7 @@ def expect(conn, message: str, session: str) -> dict | None:
 def flat(text: str) -> str:
     """The words without the marks that only change how they look, which one tool returns and another does not."""
     import html
-    return " ".join(re.sub(r"[*_`~\\]", "", html.unescape(plain(text))).split())
+    return " ".join(re.sub(r"[*_`~\\]", "", html.unescape(plain(own(text)))).split())
 
 
 def changed(conn, r, text: str, session: str, key: str, quoted: bool = False, source: str = "typed", typed_at: str = "") -> dict | None:
@@ -685,7 +690,7 @@ def goal_since(conn, tid: str) -> str:
 def parts(text: str) -> list:
     """The message sentence by sentence, so that each thing in it stands on its own. A bit of one or two words stays with what follows it."""
     out, short = [], ""
-    for x in re.split(r"(?<=[.!?…])\s+|\n+", re.sub(r"</?(?:attachment|reply-to)\b[^>]*>|@\"[^\"\n]+\"", " ", text or "")):
+    for x in re.split(r"(?<=[.!?…])\s+|\n+", re.sub(r"</?(?:attachment|reply-to)\b[^>]*>|@\"[^\"\n]+\"", " ", own(text))):
         x = " ".join(f"{short} {x}".split())
         if len(words(x)) < 3:
             short = x
@@ -1765,7 +1770,7 @@ def sentence_around(text: str, quote: str) -> str | None:
 def exact_words(r: dict, quote: str | None, what: str, never, more: str = "") -> str:
     """The agent copies the owner's whole sentence. Refused here is only what needs no understanding: words that do not stand there, half a
     sentence, somebody else's words, a question, and a plain no."""
-    r = {**dict(r), "text": re.sub(r"<pasted_content\b[^<>]*>.*?</pasted_content\b[^<>]*>", " ", r["text"], flags=re.S)}  # pasted from somewhere else
+    r = {**dict(r), "text": re.sub(r"<pasted_content\b[^<>]*>.*?</pasted_content\b[^<>]*>", " ", own(r["text"]), flags=re.S)}  # pasted from somewhere else
     wrote = " ".join(r["text"].split())[:400]
     if not (quote or "").strip():
         if len([x for x in re.split(r"[.!?…\n]+", r["text"]) if x.strip()]) < 2 and (never(r["text"]) or asks(r["text"])):
