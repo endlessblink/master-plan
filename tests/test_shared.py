@@ -608,6 +608,44 @@ class Shared(Case):
         self.assertEqual(self.hook("UserPromptSubmit", cwd=root, prompt="not recorded any more"), {})
         self.assertEqual({str(f.relative_to(root)): f.read_bytes() for f in root.rglob("*") if f.is_file()}, before)
 
+    def test_the_list_of_the_chat_comes_into_the_list_of_the_tasks(self):
+        """Tasks here, messages from the chat in a list of their own on the server, and the same numbers for other messages."""
+        root, chat = self.tmp / "tasks", self.tmp / "chat"
+        for d in (root, chat):
+            d.mkdir()
+            subprocess.run(["git", "init", "-q", str(d)], check=True, env=self.env)
+        (chat / "MASTER_PLAN.md").write_text("- LAMP-1: the lamp\n- DOOR-1: gone\n", encoding="utf-8")
+        self.mp("start", cwd=root)
+        self.mp("start", "--messages-only", cwd=chat)
+        ask = lambda where, text, key="": re.search(r"R-\d+", self.hook("UserPromptSubmit", cwd=where, prompt=text)["hookSpecificOutput"]["additionalContext"]).group()
+        lamp = self.mp("task", "Fix the lamp", "--done-when", "it is lit", "--key", "LAMP-1", "--by", A, cwd=root)["id"]
+        mine = ask(root, "something else that was written here")
+        self.mp("settle", mine, "--answered", "it is ten past nine now", "--no-work", "--by", A, cwd=root)
+        self.mp("report", "--message", "cmsg_both1", "--text", "the bell is too loud", "--by", A, cwd=root)
+        first = ask(chat, "the lamp is broken")
+        self.assertEqual(first, mine, "the same number for two messages")
+        self.mp("settle", first, "--link", "LAMP-1", "--by", A, cwd=chat)
+        second = ask(chat, "the door makes a noise")
+        self.mp("settle", second, "--link", "DOOR-1", "--by", A, cwd=chat)
+        self.mp("report", "--message", "cmsg_both1", "--text", "the bell is too loud", "--by", A, cwd=chat)
+        third = ask(chat, "nobody read this one yet")
+        far = str(next(f for f in self.tmp.rglob("db.sqlite") if b"messages_only" in f.read_bytes() and not {root, self.tmp / "server"} & set(f.parents)))
+        self.no("take-list", str(root / ".watchpost" / "db.sqlite"), "--by", A, cwd=root, says="not a list with messages only")
+        got = self.mp("take-list", far, "--by", A, cwd=root)
+        self.assertEqual((got["messages_there"], got["were_here_already"], got["came_in"], got["names_without_a_task"]), (4, 1, 3, ["DOOR-1"]))
+        with contextlib.closing(sqlite3.connect(root / ".watchpost" / "db.sqlite")) as c:
+            rows = {t: (i, s) for i, t, s in c.execute("select id, text, state from requests")}
+            ties = c.execute("select request_id, task_id from request_tasks").fetchall()
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(rows["something else that was written here"], (mine, "answered"))
+        self.assertEqual(ties, [(rows["the lamp is broken"][0], lamp)])
+        self.assertEqual(rows["the door makes a noise"][1], "answered", "the name led to no task, and its note still says it")
+        self.assertEqual(rows["nobody read this one yet"], (third, "new"), "its number was free")
+        again = self.mp("take-list", far, "--by", A, cwd=root)
+        self.assertEqual(again["came_in"], 0, "twice changes nothing")
+        self.share(root, "both")
+        self.no("take-list", far, "--by", A, cwd=root, says="on the server already")
+
     def test_moving_is_all_or_nothing_and_can_be_undone(self):
         root = self.tmp / "third"
         root.mkdir()

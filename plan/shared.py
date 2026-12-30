@@ -46,7 +46,7 @@ READS = {"today", "requests", "show", "list", "track", "context", "holders"}
 # What another tool on this computer (a board, a release line) needs besides the agents' commands. Only a computer sends them, never a
 # conversation with a key.
 FROM_COMPUTER = {"add", "merged", "status", "context", "holders"}
-HERE_ONLY = {"setup", "door", "doctor", "backup", "check-file", "share", "join", "unshare", "sync", "host", "off"}
+HERE_ONLY = {"setup", "take-list", "door", "doctor", "backup", "check-file", "share", "join", "unshare", "sync", "host", "off"}
 CHECKED = {"status", "edit", "done", "drop", "approve", "undo", "settle", "same", "ask", "parts"}  # the rest is guarded by the lease itself
 CHANGES = ("status", "word", "edit", "approve", "undo", "take", "handoff", "release", "override", "unheld", "request")
 TEMP_ID = re.compile(r"\b[TR]-9\d{6,}\b")
@@ -1389,6 +1389,72 @@ def leave(root: Path) -> dict:
 REMOVE = ("delete {name} from the task server", "מחק את {name} משרת המשימות")
 
 
+def cmd_take_list(args, root: Path) -> int:
+    """The project's chat had a list of its own, with messages only. Its messages come into this one: a message that is in both stays one,
+    a number stays where it is free here, and the name of a task becomes the task that has this name. What a program sent to that chat stays in the file."""
+    import plan_db
+    import rules
+    from rules import Refused
+    if link(root):
+        raise Refused("refused: this list is on the server already. Bring the messages in before it moves there")
+    if not Path(args.file).is_file():
+        raise Refused(f"refused: there is no file {args.file}")
+    with closing(sqlite3.connect(f"{Path(args.file).resolve().as_uri()}?mode=ro", uri=True)) as far, plan_db.open_db(root) as conn:
+        far.row_factory = sqlite3.Row
+        if rules.meta(far, "messages_only") != "on" or far.execute("select 1 from tasks").fetchone():
+            raise Refused("refused: that is not a list with messages only")
+        if not rules.rules_on(conn) or rules.meta(conn, "messages_only") == "on":
+            raise Refused("refused: this project's tasks are not on master-plan")
+        kept = backup.folder(root) / f"before-take-list-{time.strftime('%Y%m%dT%H%M%S')}.sqlite"
+        backup.copy(conn, kept)
+        top = max(c.execute("select coalesce(max(cast(substr(id, 3) as integer)), 0) from requests").fetchone()[0] for c in (far, conn))
+        keys = dict(far.execute("select request_id, key from from_chat").fetchall())
+        moved, joined, renamed, unknown = {}, [], {}, set()
+        with conn:
+            for r in far.execute("select * from requests where source != 'automated' order by at, id").fetchall():
+                names = [x[0] for x in far.execute("select task_id from request_tasks where request_id = ?", (r["id"],))]
+                tasks = {n: rules.by_key(conn, n) for n in names}
+                unknown |= {n for n, t in tasks.items() if not t}
+                here = conn.execute("select r.* from from_chat f join requests r on r.id = f.request_id where f.key = ?", (keys.get(r["id"]),)).fetchone() \
+                    or conn.execute("select * from requests where text_hash = ? and at = ?", (r["text_hash"], r["at"])).fetchone()
+                if here:
+                    new, takes = here["id"], here["state"] == "new" and r["state"] != "new"
+                    joined.append(new)
+                    if takes:
+                        conn.execute("update requests set state = ?, note = ?, closed_at = ? where id = ?", (r["state"], r["note"], r["closed_at"], new))
+                else:
+                    new, takes = r["id"], True
+                    if conn.execute("select 1 from requests where id = ?", (new,)).fetchone():
+                        top += 1
+                        new = f"R-{top:03d}"
+                    conn.execute("insert into requests (id, session, source, text, text_hash, at, state, note, closed_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                 (new, r["session"], r["source"], r["text"], r["text_hash"], r["at"], r["state"], r["note"], r["closed_at"]))
+                    if r["id"] in keys:
+                        conn.execute("insert into from_chat (request_id, key) values (?, ?)", (new, keys[r["id"]]))
+                moved[r["id"]] = new
+                if takes and r["state"] == "linked":
+                    conn.executemany("insert or ignore into request_tasks (request_id, task_id) values (?, ?)", [(new, t) for t in tasks.values() if t])
+                    if not any(tasks.values()):
+                        conn.execute("update requests set state = 'answered' where id = ?", (new,))
+                if new != r["id"]:
+                    renamed[r["id"]] = new
+                    rules.event(conn, new, "moved", None, None, args.by, f"{r['id']} in the list of the project's chat" + (f": {r['state']}, {r['note']}"[:400] if here else ""))
+                conn.executemany("insert or ignore into request_also (request_id, session, at, settled_at) values (?, ?, ?, ?)",
+                                 [(new, *x) for x in far.execute("select session, at, settled_at from request_also where request_id = ?", (r["id"],)).fetchall()])
+                conn.executemany("insert or ignore into no_number (request_id, why, form) values (?, ?, ?)", [(new, *x) for x in far.execute("select why, form from no_number where request_id = ?", (r["id"],)).fetchall()])
+                conn.executemany("insert or ignore into link_checks (request_id, task_id, session, verdict, why, at) values (?, ?, ?, ?, ?, ?)",
+                                 [(new, tasks.get(x[0]) or x[0], *x[1:]) for x in far.execute("select task_id, session, verdict, why, at from link_checks where request_id = ?", (r["id"],)).fetchall() if x[0] == "none" or tasks.get(x[0])])
+                conn.executemany("insert into plan_events (task_id, action, old_status, new_status, agent, reason, at) values (?, ?, ?, ?, ?, ?, ?)",
+                                 [(new, *x) for x in far.execute("select action, old_status, new_status, agent, reason, at from plan_events where task_id = ? order by id", (r["id"],)).fetchall()])
+            conn.executemany("insert or ignore into aliases (old, new) values (?, ?)", [(a, b) for a, b in renamed.items() if not conn.execute("select 1 from requests where id = ?", (a,)).fetchone()])
+            conn.executemany("insert or ignore into session_seen (session, at) values (?, ?)", [tuple(x) for x in far.execute("select session, at from session_seen").fetchall()])
+            rules.set_meta(conn, "floor.R", str(max(top, int(rules.meta(conn, "floor.R") or 0))))
+        plan_db.render_markdown(conn, root)
+    print(json.dumps({"ok": True, "messages_there": len(moved), "were_here_already": len(joined), "came_in": len(moved) - len(joined), "another_number_now": len(renamed) - sum(1 for a in renamed if renamed[a] in joined),
+                      "names_without_a_task": sorted(unknown), "copy_from_before": str(kept)}, ensure_ascii=False))
+    return 0
+
+
 def cmd_unshare(args, root: Path) -> int:
     import master_plan
     import plan_db
@@ -1491,6 +1557,10 @@ def add_commands(sub) -> None:
     p.add_argument("--by", default="")
     p.set_defaults(fn=cmd_join)
 
+    p = sub.add_parser("take-list", help="The project's chat had a list of its own, with messages only: bring its messages into this one, before this one moves to the server")
+    p.add_argument("file", help="that list's db.sqlite, a copy nobody writes to")
+    p.add_argument("--by", required=True)
+    p.set_defaults(fn=cmd_take_list)
     p = sub.add_parser("unshare", help="This computer leaves the list on the server and goes on with its own copy; the others are not touched")
     p.add_argument("--remove-from-server", action="store_true", help="take the list off the server too, for everyone (the owner's own words)")
     p.add_argument("--request", help="the owner's message that says exactly: " + REMOVE[0].format(name="<its name there>"))

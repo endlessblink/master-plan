@@ -903,7 +903,8 @@ def to_check(conn, rows: list, ids: list, fresh: list) -> dict:
 
 
 def request(conn, rid: str) -> dict:
-    r = conn.execute("select * from requests where id = ?", (rid.upper(),)).fetchone()
+    r = conn.execute("select * from requests where id = ?", (rid.upper(),)).fetchone() \
+        or conn.execute("select r.* from aliases a join requests r on r.id = a.new where a.old = ?", (rid.upper(),)).fetchone()  # it had this number in a list that was brought into this one
     if not r:
         raise Refused(f"request not found: {rid}")
     return dict(r)
