@@ -41,6 +41,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import backup
+import quiet
 
 READS = {"today", "requests", "show", "list", "track", "context", "holders"}
 # What another tool on this computer (a board, a release line) needs besides the agents' commands. Only a computer sends them, never a
@@ -1015,7 +1016,7 @@ def host(args, c: dict) -> int:
             out["key"] = door.new_key(c, args.computer, (keys.get(args.computer) or {}).get("channels") or [])
             keys[args.computer]["computer"] = True
         keys[args.computer]["channels"] = sorted({*keys[args.computer]["channels"], *(k for k, r in known.items() if r == str(place))})
-        print(json.dumps(out))
+        quiet.hand_over(json.dumps(out))
         return 0
     if args.is_here:
         print(json.dumps({"here": args.name in known}))
@@ -1073,7 +1074,7 @@ def host(args, c: dict) -> int:
         keys[args.computer]["computer"] = True
     for k in {args.computer, *args.open_to}:
         keys[k]["channels"] = sorted({*keys[k]["channels"], *names})
-    print(json.dumps(out))
+    quiet.hand_over(json.dumps(out))
     return 0
 
 
