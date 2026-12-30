@@ -22,7 +22,7 @@ session start message gives the whole command that works here). Below, `master-p
   (`/master-plan:start`).
 
 1. `master-plan touch T-012 --note "what is done, what is left" --branch <branch> --next "the next step"`.
-2. Stopping for good, or handing over: `master-plan release T-012 --note "..."`, so the next agent gets it with your note.
+2. Stopping for good, or handing over: `master-plan release T-012 --note "..."`, so the next agent gets it with your note. Add `--to blocked` when it waits for the owner or for a check that runs by itself.
 3. Commit and push only as the project's own rules and the owner allow. A saved note does not need a commit.
 
 ---

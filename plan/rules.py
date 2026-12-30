@@ -756,13 +756,69 @@ def parts_open(conn, tid: str) -> dict:
 ONE_PART = re.compile(r"\b(R-\d+)\.(\d+)(?:-(\d+))?[ \t]*[:=]?[ \t]*(done moving|done|dropped|said|[A-Z][A-Z]*-\d+)\b[ \t:]*", re.I)
 
 
+OPENING = re.compile(r"(?:^|[;\n])[ \t]*(open|untried)[ \t]*:[ \t]*(.*?)(?=[;\n][ \t]*(?:open|untried)[ \t]*:|[;\n]\s*R-\d+\.\d|$)", re.I | re.S)
+NOTHING_TO_SEE = re.compile(r"\W*(?:nothing to see|אין מה לראות)\b", re.I)
+
+
+def opening(conn, tid: str) -> dict:
+    """How the owner opens what was built, and what nobody tried. It stands beside the parts, under the task's own number. Said before the task was opened again, it no longer counts."""
+    back = conn.execute("select max(at) from plan_events where task_id = ? and old_status = 'done' and new_status in ('open', 'in_progress') and action != 'refused'", (tid,)).fetchone()[0] or ""
+    return {r["verdict"]: r["says"] for r in conn.execute("select verdict, says from part_answers where request_id = ? and task_id = ? and at > ?", (tid, tid, back))}
+
+
+def opening_open(conn, tid: str) -> dict:
+    """What is missing of it. Asked with the parts, and where the owner was shown a picture, chose on a card or approved something on the way: then there is something to see.
+    No other closing waits for it (`unsaid`)."""
+    if not asked_parts(conn, tid) and not (asked_for(conn, tid) and (
+            conn.execute("select 1 from plan_events where task_id = ? and action in ('showed', 'shown')", (tid,)).fetchone()
+            or any(a_pick(x) or set(words(own(x))) and set(words(own(x))) <= DECIDES for x, in conn.execute("select r.text from request_tasks q join requests r on r.id = q.request_id where q.task_id = ? and r.source in ('typed', 'reported')", (tid,))))):
+        return {}
+    said = opening(conn, tid)
+    return {} if NOTHING_TO_SEE.match(said.get("open", "")) else {k: "" for k in ("open", "untried") if k not in said}
+
+
+def say_opening(conn, tid: str, what: str, says: str, by: str) -> None:
+    what, says = what.lower(), " ".join(says.split()).strip(" ;,")[:300]
+    if what == "open" and not NOTHING_TO_SEE.match(says):
+        if len(words(says)) < 3 or hebrew(conn) and not re.search("[\u05d0-\u05ea]", says):
+            raise Refused(f"refused: the owner reads `open` as it is, to find what was built. Write it plainly, in {'Hebrew' if hebrew(conn) else 'their language'}: the screen they start on, and what to press there. When there is nothing for them to see: `open: nothing to see`")
+    elif not says:
+        raise Refused("refused: `untried` says what nobody tried in the real thing, or `nothing`")
+    conn.execute("insert or replace into part_answers (request_id, n, verdict, says, task_id, by, at) values (?, ?, ?, ?, ?, ?, ?)", (tid, int(what == "untried"), what, says, tid, by, now_iso()))
+    event(conn, tid, "part", None, None, by, f"{what}: {says}")
+
+
+def how_it_opens(conn, tid: str) -> str:
+    """For the owner, under the line that says it is finished."""
+    he, said = hebrew(conn), opening(conn, tid)
+    if not said.get("open") or NOTHING_TO_SEE.match(said["open"]):
+        return ""
+    untried = said.get("untried", "")
+    return ("איך פותחים: " if he else "How to open it: ") + said["open"].rstrip(".") + ("" if not untried or NOTHING_LESS.match(untried) else (". לא נוסה: " if he else ". Not tried: ") + untried.rstrip("."))
+
+
+def unsaid(conn, ids: list) -> str:
+    """Beside the line that a task is finished, when it closed without a word on how it opens: whoever tells the owner adds it. Nothing waits for that."""
+    left = [x for x in ids if "open" not in opening(conn, x) and not live_receipt(conn, x)]
+    return f"\n(Not part of the line: if there is something for them to see in {', '.join(left)}, add how they open it, from the screen they start on, and what nobody tried in the real thing.)" if left else ""
+
+
+def left_to_say(conn, tid: str) -> dict:
+    return {**parts_open(conn, tid), **opening_open(conn, tid)}
+
+
 def how_to_answer(conn, tid: str, left: dict, command: str) -> str:
+    more = [k for k in ("open", "untried") if k in left]
+    left = {k: x for k, x in left.items() if k not in more}
+    end = "; ".join([f"open: the screen the owner starts on and what they press there, in {'Hebrew' if hebrew(conn) else 'their language'}, or `nothing to see`"] * ("open" in more) + ["untried: what nobody tried in the real thing, or `nothing`"] * bool(more))
+    if not left:
+        return f"{command} \"{end}\". The owner reads it as it is."
     first = next(iter(left))
     less = any(narrowed(conn, tid, k.rsplit(".", 1)[0]) for k in left)
     return (f"{command} \"{first} done: what shows it; …\". One of these for each: `done: what shows it`, only when all of it is done, also when they asked for several" + (" (for what has to move: `done moving: what was seen to change`, since a still picture does not show it)" if any(MOVES.search(x) for x in left.values()) else "")
-            + (". A card was chosen on the way, and it asked about less than these words. So end each `done` with `less: nothing`, or `less: what is missing, T-…` (the open task for it, or the `R-…` in which they agreed to less). "
+            + (". A card was chosen on the way, and it asked about less than these words. So end each `done` with `less: nothing`, or `less: what is missing or not the way they asked, T-…` (the open task for it, or the `R-…` in which they agreed to less). "
                f"The owner reads it beside their own words, so write it plainly, in {'Hebrew' if hebrew(conn) else 'their language'}, with how to open it" if less else "")
-            + ", `T-…` the task where it is still open, `dropped R-…` the owner's message that drops it, `said` when the sentence asks for nothing." + (f" Several alike: `{first}-{len(left)} said`." if len(left) > 2 else "") + "\n"
+            + ", `T-…` the task where it is still open, `dropped R-…` the owner's message that drops it, `said` when the sentence asks for nothing." + (f" Several alike: `{first}-{len(left)} said`." if len(left) > 2 else "") + (f" At the end, once for the whole task: `; {end}`. The owner reads it as it is." if end else "") + "\n"
             + "\n".join(f"{k} {' '.join(x.split())[:200]}{known_less(conn, tid, k)}" for k, x in left.items()))
 
 
@@ -774,7 +830,13 @@ def known_less(conn, tid: str, key: str) -> str:
 
 def answer_parts(conn, tid: str, text: str, by: str) -> None:
     """What the agent says of each part is kept beside the owner's words, with its name: a program cannot tell whether it is true, but anybody can read it."""
-    asked, found = asked_parts(conn, tid), list(ONE_PART.finditer(text))
+    asked, how = asked_parts(conn, tid), OPENING.findall(text)
+    text = OPENING.sub(" ", text)
+    found = list(ONE_PART.finditer(text))
+    for what, says in how:
+        say_opening(conn, tid, what, says, by)
+    if not found and how:
+        return
     if not found:
         raise Refused("refused: write it as \"R-012.1 done: what shows it; R-012.2 T-034; R-012.3 said\"")
     for m, after in zip(found, [*found[1:], None]):
@@ -843,7 +905,7 @@ def asked_and_built(conn, ids: list) -> str:
                 words = " ".join(asked.split())
                 words = words if len(words) <= 140 else words[:140].rsplit(" ", 1)[0] + "…"
                 out.append((f'ביקשתם: "{words}". נבנה: ' if he else f'You asked: "{words}". Built: ') + " ".join(a["says"][:m.start()].split())[:160] + less)
-    return "".join(f"\n{x}" for x in out[:3])
+    return "".join(f"\n{x}" for x in [*out[:3], *filter(None, (how_it_opens(conn, x) for x in ids[:3]))])
 
 
 def a_tool(conn, by: str) -> bool:
@@ -866,11 +928,11 @@ def cannot_say(conn, by: str) -> bool:
 
 def every_part(conn, tid: str, text: str | None, by: str, command: str = "") -> None:
     """Before a task closes."""
-    if not must_answer(conn, by) or not asked_parts(conn, tid):
+    if not must_answer(conn, by):
         return
-    if text:
+    if text and (asked_parts(conn, tid) or opening_open(conn, tid)):
         answer_parts(conn, tid, text, by)
-    if left := parts_open(conn, tid):
+    if left := left_to_say(conn, tid):
         raise Refused(f"refused: {tid} does not close before it is said where each part of what the owner asked went. "
                       + (how_to_answer(conn, tid, left, command or "Add --parts") if not cannot_say(conn, by) else f"The one that did it answers with `parts {tid} …`; then it closes: {', '.join(left)}"))
 
@@ -898,7 +960,7 @@ def parts_waited(conn) -> list:
     rows = conn.execute("select t.id, t.title, coalesce((select e.agent from plan_events e where e.task_id = t.id and e.action = 'claim' order by e.id desc limit 1), "  # nobody took it: the one that tied the owner's message to it
                         "(select e.agent from request_tasks q join plan_events e on e.task_id = q.request_id and e.action = 'request' where q.task_id = t.id order by e.id desc limit 1)) did, e.agent who from tasks t join plan_events e on e.task_id = t.id "
                         "where e.id = (select max(x.id) from plan_events x where x.task_id = t.id and x.action = 'refused' and x.reason like ?) and t.status not in ('done', 'dropped') and t.archived_at is null order by e.id", (PARTS_MISSING,)).fetchall()
-    return [{**dict(r), "left": parts_open(conn, r["id"])} for r in rows if cannot_say(conn, r["who"])]
+    return [{**dict(r), "left": left_to_say(conn, r["id"])} for r in rows if cannot_say(conn, r["who"])]
 
 
 def to_check(conn, rows: list, ids: list, fresh: list) -> dict:
@@ -1002,6 +1064,11 @@ def by_key(conn, key: str) -> str | None:
     row = conn.execute("select e.task_id from plan_events e join tasks t on t.id = e.task_id where t.status != 'dropped' and (e.action = 'key' and e.reason = ? or e.action = 'add' and (e.reason = ? or e.reason like ? escape '\\')) order by e.id desc limit 1",
                        (key, f"key:{key}", "key:" + re.sub(r"([\\%_])", r"\\\1", key) + " %")).fetchone()
     return row[0] if row else None
+
+
+def may_wait(conn, tid: str, note: str) -> bool:
+    """Something of it was already shown to the owner, merged or put in a pull request: given back as open, it looks as if nobody did anything and the next agent starts it again."""
+    return bool(asked_for(conn, tid) and (re.search(r"\bPR\b|/pull/\d", note) or conn.execute("select 1 from plan_events where task_id = ? and action in ('showed', 'shown', 'merged')", (tid,)).fetchone()))
 
 
 def waits_for_check(conn) -> list:
@@ -1464,7 +1531,7 @@ def pack(conn, root: Path, tid: str) -> dict:
            "the_owner_wrote": [{"id": r[0], "at": r[1], "text": r[2] if len(r[2]) <= 4000 else r[2][:4000] + f"… (cut; whole: requests {r[0]})"} for r in said[-6:]],
            "after_the_goal_was_written": ", ".join(r[0] for r in said if (goal := goal_since(conn, tid)) and r[1] > goal),
            "earlier_messages": ", ".join(r[0] for r in said[:-6]),
-           "before_it_closes": "say where each part of what they asked went, before it is merged or closed: " + how_to_answer(conn, tid, {k: x[:70] for k, x in left.items()}, f"`parts {tid}`") if on(conn, "every_part") and (left := parts_open(conn, tid)) else "",
+           "before_it_closes": "say where each part of what they asked went, before it is merged or closed: " + how_to_answer(conn, tid, {k: x[:70] for k, x in left.items()}, f"`parts {tid}`") if on(conn, "every_part") and (left := left_to_say(conn, tid)) else "",
            "part_of": f"{d['parent']} {title_of(conn, d['parent'])}" if d["parent"] else "",
            "waits_for": [f"{x[0]} {x[1]}" for x in conn.execute("select t.id, t.title from deps p join tasks t on t.id = p.depends_on where p.task_id = ? and t.status not in ('done', 'dropped')", (tid,))],
            "files": files_of(root, tid)}
@@ -1963,7 +2030,7 @@ def told_early(conn, me: str, t: str, said: str) -> str:
         r = conn.execute("select t.status, (select e.agent from plan_events e where e.task_id = t.id and e.action = 'claim' order by e.id desc limit 1) did from tasks t where t.id = ?", (x,)).fetchone()
         if not r or r["status"] in ("done", "dropped") or r["did"] != me or mark(conn, me, f"early:{x}") != 1:
             continue
-        left = parts_open(conn, x) if on(conn, "every_part") else {}
+        left = left_to_say(conn, x) if on(conn, "every_part") else {}
         out.append(f"Master Plan: you just told the owner that {x} is finished, and here it is still open. Close it now with what you checked: `{t} done {x} --by {me} …`. "
                    "If a tool closes it when it is live, leave that to the tool" + (", but say now where each part of what the owner asked went, since the tool cannot: " + how_to_answer(conn, x, left, f"`{t} parts {x} --by {me}` with") if left else "."))
     return "\n\n".join(out)
@@ -1977,7 +2044,11 @@ def left_out(conn, me: str, said: str) -> str:
         _, what, x = w.split(":", 2)
         conn.execute("delete from gate_blocks where session = ? and what = ?", (me, w))
         if not names(said, x):
-            out.append(status_line(conn, what, [x]))
+            out.append(status_line(conn, what, [x]) + (asked_and_built(conn, [x]) if what == "finished" else ""))
+        elif what == "finished" and (how := how_it_opens(conn, x)):  # that it is finished was said, and not where it is
+            need = set(words(opening(conn, x)["open"]))
+            if len(need & set(words(said))) * 2 < len(need):
+                out.append(f"{status_line(conn, what, [x])}\n{how}")
     return "What you just wrote left this out. " + SAY_IT + "\n".join(out) if out else ""
 
 
@@ -2005,7 +2076,7 @@ def says_status(conn, by: str) -> bool:
 def say_status(conn, what: str, ids: list, by: str, unasked: bool = False, quote: str = "") -> None:
     """One short line for the owner, so that they see the list is really used. The program writes it from what it has just recorded, so nobody can say
     it of a task they did not take. It goes along with a message that is written anyway: nothing stops an agent that left it out."""
-    if not ids or not says_status(conn, by):
+    if not ids or not says_status(conn, by) or cannot_say(conn, by):  # a program that closed it reads nothing: the one that did the work gets the line (finished_elsewhere)
         return
     he = hebrew(conn)
     before = owe(conn, by, what, ids)
@@ -2018,7 +2089,7 @@ def say_status(conn, what: str, ids: list, by: str, unasked: bool = False, quote
             put(conn, by, f"due:{x}")
     conn.commit()
     more = (f', לפי מה שכתבת: "{quote}"' if he else f', as you wrote: "{quote}"') if quote else ""
-    if seen and not seen.startswith("not visible:"):
+    if seen and not seen.startswith("not visible:") and not how_it_opens(conn, ids[0]):
         more += (". אפשר לנסות: " if he else ". To try: ") + " ".join(seen.split())[:120]
     print(f"{SAY_IT}{status_line(conn, what, ids)}{more}{asked_and_built(conn, ids) if what == 'finished' else ''}" + ("\n(In place of the earlier line on this task, which was not sent yet.)" if before else "")
           + (f"\nIf they say it is wrong: `undo {ids[0]}`." if unasked or quote else ""), file=sys.stderr)

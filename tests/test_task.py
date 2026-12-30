@@ -396,13 +396,87 @@ class Task(Case):
         self.write("update session_seen set at = '2026-01-01T00:00:00Z' where session = ?", A)
         self.assertIn("The one that did it is gone", self.after_a_step(me=B), "whoever is at work here hears of it")
         self.assertNotIn("is ready to be closed", self.after_a_step(me="claude:cccccccc-3333-4444-5555-666666666666"), "one is enough")
-        self.assertIn("still open in two hours", self.mp("parts", t, f"{r}.1-2 done: both were seen on the live page", "--by", A)["next"])
+        self.assertIn("still open in two hours", self.mp("parts", t, f"{r}.1-2 done: both were seen on the live page; open: the front page, both are at the top; untried: nothing", "--by", A)["next"])
         self.assertIn("close it if the tool does not", self.mp("today", "--by", B), "the tool may have stopped trying")
         self.assertEqual(close("assembly-line:close-on-live").returncode, 0)
         self.assertEqual(self.state(t), "done")
         self.assertNotIn("Ready, but not closed", self.mp("today", "--by", B))
         t = self.mp("settle", self.ask("A blue header. And a green footer."), "--by", A, "--task", "Header and footer :: both are live")["tasks"][0]
         self.assertEqual(close("owner").returncode, 0, "the owner's own tap is their word")
+
+    def test_the_owner_is_told_how_to_open_what_was_built_and_what_nobody_tried(self):
+        """Offers for saving were asked for as a section. They went behind a button that was there before, every part was answered "done, it is live", and the owner did not find them."""
+        self.write("insert or replace into plan_meta (key, value) values ('tools', '[\"assembly-line\"]')")
+        self.write("insert or replace into plan_meta (key, value) values ('rule.proof', 'off')")
+        host = {"env": {"PLAN_DB_HOST": "1", "PLAN_DB_CLOSERS": "assembly-line,owner"}}
+        close = lambda t: self.run_mp("status", t, "done", "--by", "assembly-line", "--why", "live in 1.0.5", **host)
+        r = self.ask("אני רוצה סקשן עם הצעות לחיסכון. ושאפשר יהיה לענות על כל הצעה.")
+        t = self.mp("settle", r, "--by", A, "--task", "הצעות לחיסכון :: אפשר לענות על הצעה")["tasks"][0]
+        self.mp("claim", t, "--by", A)
+        self.assertIn("open: ", self.mp("show", t)["before_it_closes"], "known from the beginning, so that it costs no second try")
+        live = f"{r}.1-2 done: PR 57, live as 1.0.5"
+        self.assertIn("open: the screen", self.mp("parts", t, live, "--by", A)["next"])
+        o = close(t)
+        self.assertEqual((o.returncode, self.state(t)), (2, "in_progress"))
+        self.assertIn("open, untried", o.stderr)
+        self.no("parts", t, "open: PR 57, version 1.0.5 is live", "--by", A, says="in Hebrew")
+        self.no("parts", t, "untried: ", "--by", A, says="nobody tried")
+        self.assertIn("untried", self.mp("parts", t, "open: מסך הבית, לגלול אל \"יצא החודש\" וללחוץ על \"לצמצם\"", "--by", A)["next"])
+        self.mp("parts", t, "untried: שמירה של תשובה באפליקציה החיה", "--by", A)
+        self.assertEqual(close(t).returncode, 0)
+        told = self.after_a_step(me=A)
+        for x in (f"✅ {t}", 'איך פותחים: מסך הבית, לגלול אל "יצא החודש" וללחוץ על "לצמצם". לא נוסה: שמירה של תשובה באפליקציה החיה'):
+            self.assertIn(x, told)
+        # opened again: what was said then is not said now
+        self.mp("status", t, "open", "--by", A, "--why", "the owner did not find it")
+        time.sleep(1.1)
+        self.mp("parts", t, live, "--by", A)
+        self.assertEqual(close(t).returncode, 2)
+        self.mp("parts", t, live + "; open: מסך הבית, הכפתור \"8 הצעות לחיסכון\" בכרטיס הראשון; untried: כלום", "--by", A)
+        self.assertEqual(close(t).returncode, 0)
+        self.assertNotIn("לא נוסה", self.after_a_step(me=A))
+        # nothing to see: one short answer, and the owner's line stays one line
+        r = self.ask("תנקה את הקבצים הישנים. ותבדוק שהגיבוי רץ.")
+        t = self.mp("settle", r, "--by", A, "--task", "ניקוי :: הקבצים הישנים אינם והגיבוי רץ")["tasks"][0]
+        self.mp("parts", t, f"{r}.1-2 done: the log shows both; open: nothing to see", "--by", A)
+        self.assertEqual(close(t).returncode, 0)
+        self.assertNotIn("איך פותחים", self.after_a_step(me=A))
+        # one plain request is asked nothing, unless a picture was shown on the way
+        t = self.mp("settle", self.ask("תגדיל את הכפתור"), "--by", A, "--task", "כפתור גדול :: הכפתור גדול פי שניים")["tasks"][0]
+        self.assertEqual(close(t).returncode, 0)
+        self.assertIn(f"something for them to see in {t}, add how they open it", self.hook("UserPromptSubmit", me=B, prompt="ומה עוד חדש היום?")["hookSpecificOutput"]["additionalContext"], "whoever tells them adds it")
+        t = self.mp("settle", self.ask("מאשר"), "--by", A, "--task", "כל היום בגלילה אחת :: כל המשימות של היום נראות יחד")["tasks"][0]
+        self.assertEqual(close(t).returncode, 2, "they approved something that was proposed")
+        t = self.mp("settle", self.ask("תצייר כותרת חדשה"), "--by", A, "--task", "כותרת :: הכותרת החדשה נראית למעלה")["tasks"][0]
+        self.write("insert into plan_events (task_id, action, agent, reason, at) values (?, 'showed', ?, 'a picture', strftime('%Y-%m-%dT%H:%M:%SZ','now'))", t, A)
+        self.assertEqual(close(t).returncode, 2)
+        self.assertEqual(close(t).returncode, 2)
+        self.mp("parts", t, "open: מסך הבית, הכותרת למעלה; untried: כלום", "--by", A)
+        self.assertEqual(close(t).returncode, 0)
+
+    def test_a_task_that_waits_does_not_look_free_or_left(self):
+        """A task was given back "waiting for the owner" and stood as open, and another one looked left while its agent only waited in a queue."""
+        t = self.mp("settle", self.ask("the app should update itself"), "--by", A, "--task", "The app updates itself :: a tap installs the new version")["tasks"][0]
+        self.mp("claim", t, "--by", A)
+        self.no("release", t, "--by", A, "--note", "Live, PR 60. The owner installs it once by hand", says="--to blocked")
+        self.assertEqual(self.state(t), "in_progress")
+        self.mp("release", t, "--by", A, "--to", "blocked", "--note", "Live, PR 60. The owner installs it once by hand")
+        self.assertEqual(self.state(t), "blocked")
+        t = self.mp("settle", self.ask("clean the old files"), "--by", A, "--task", "Old files :: no file older than a year is left")["tasks"][0]
+        self.mp("claim", t, "--by", A)
+        self.mp("release", t, "--by", A, "--note", "half of it is done")
+        self.assertEqual(self.state(t), "open", "nothing was shown or merged: as before")
+        self.mp("claim", t, "--by", A)
+        self.no("touch", t, "--by", A, "--for", "240", says="what you wait for")
+        self.mp("touch", t, "--by", A, "--for", "240", "--note", "waits in the queue for the full check")
+        left = lambda: self.db("select expires_at - strftime('%s', 'now') from leases where task_id = ?", t)[0][0]
+        self.assertGreater(left(), 14000)
+        self.after_a_step(me=A)
+        self.mp("touch", t, "--by", A)
+        self.assertGreater(left(), 14000, "an ordinary step does not make it shorter")
+        self.mp("touch", t, "--by", A, "--for", "9999", "--note", "waits")
+        self.assertLess(left(), 21700, "six hours at most")
+        self.assertIn("held", self.run_mp("claim", t, "--by", B).stderr)
 
     def test_the_message_a_reply_quotes_is_not_the_owners_words(self):
         sys.path.insert(0, str(PLAN))
@@ -437,7 +511,7 @@ class Task(Case):
         self.assertNotIn("is ready to be closed", told(B), "the one that tied the message to it is still here")
         self.assertIn(f"{r}.2 Also the page opens slowly.", told(A), "a conversation in the cloud hears only messages")
         self.assertNotIn("is ready to be closed", told(A), "once")
-        self.assertIn(f"`done {t}`", self.mp("parts", t, f"{r}.1-2 done: both were seen on the live page", "--by", A)["next"], "nobody tries again")
+        self.assertIn(f"`done {t}`", self.mp("parts", t, f"{r}.1-2 done: both were seen on the live page; open: the front page, both are at the top; untried: nothing", "--by", A)["next"], "nobody tries again")
         o = close("watchpost-api")
         self.assertEqual(o.returncode, 0, o.stderr)
         t = self.mp("settle", self.ask("A blue header. And a green footer."), "--by", A, "--task", "Header and footer :: both are live")["tasks"][0]
@@ -462,7 +536,7 @@ class Task(Case):
         self.assertEqual(self.after_a_step(), "", "an old one is only shown")
         plan = lambda: (self.root / "MASTER_PLAN.md").read_text(encoding="utf-8")
         self.assertNotIn("waiting for a check", plan(), "its agent is at work on it")
-        self.mp("release", t, "--by", A, "--note", "merged")
+        self.mp("release", t, "--by", A, "--to", "open", "--note", "merged")
         self.assertEqual(self.state(t), "open")
         self.assertIn("Merged, waiting for a check (1)", plan())
         self.assertIn("nobody has checked it since (1)", self.mp("today", "--by", B))
