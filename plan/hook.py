@@ -416,7 +416,7 @@ def renew(conn, me: str) -> None:
     import plan_db
     now = plan_db.now_s()
     with conn:
-        conn.execute("update leases set seen_at = ?, expires_at = ? where holder = ? and expires_at > ?", (now, now + plan_db.lease_seconds(conn), me, now))
+        conn.execute("update leases set seen_at = ?, expires_at = max(expires_at, ?) where holder = ? and expires_at > ?", (now, now + plan_db.lease_seconds(conn), me, now))
 
 
 def context(event: str, text: str) -> None:
@@ -543,7 +543,7 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opene
                      f"For each: {t} link R-… T-… (or none) --by {me} --right or --wrong, with --why \"…\". "
                      f"If you may not or cannot answer here: --cannot, with what you saw in --why, and another conversation is asked. {ONE_BY_ONE} In the same step as other commands of yours, not in one of its own. Nothing to write to the owner.")
     if ended:
-        lines.append("Finished, and nobody told the owner here. " + rules.SAY_IT + rules.status_line(conn, "finished", [e["id"] for e in ended]) + rules.asked_and_built(conn, [e["id"] for e in ended]))
+        lines.append("Finished, and nobody told the owner here. " + rules.SAY_IT + rules.status_line(conn, "finished", [e["id"] for e in ended]) + rules.asked_and_built(conn, [e["id"] for e in ended]) + rules.unsaid(conn, [e["id"] for e in ended]))
     if took:
         lines.append(rules.SAY_IT + rules.status_line(conn, "took", took))
     if about:
@@ -1047,7 +1047,7 @@ def on_event(p: dict, event: str, me: str, root: Path, t: str, first: bool) -> N
                 whose = rules.yours_or_free(conn, me, t) if rules.rules_on(conn) and not is_automated_run(p) else ""
                 early = rules.told_early(conn, me, t, str(p.get("said") or "")) if p.get("spoke") and rules.rules_on(conn) and not is_automated_run(p) else ""
                 forgot = rules.left_out(conn, me, str(p.get("said") or "")) if p.get("spoke") and rules.says_status(conn, me) else ""
-            lines = [NEWS + "\n".join(news)] * bool(news) + ([rules.SAY_IT + rules.status_line(conn, "took", took)] if took else []) + ([rules.SAY_IT + rules.status_line(conn, "finished", ended) + rules.asked_and_built(conn, ended)] if ended else []) + [x for x in [may_wait(conn, me, t, str(p.get("shows") or "")) if rules.rules_on(conn) else "", chose, due, whose, early, forgot] if x]
+            lines = [NEWS + "\n".join(news)] * bool(news) + ([rules.SAY_IT + rules.status_line(conn, "took", took)] if took else []) + ([rules.SAY_IT + rules.status_line(conn, "finished", ended) + rules.asked_and_built(conn, ended) + rules.unsaid(conn, ended)] if ended else []) + [x for x in [may_wait(conn, me, t, str(p.get("shows") or "")) if rules.rules_on(conn) else "", chose, due, whose, early, forgot] if x]
             if lines:
                 context(event, "\n\n".join(lines))
         if event == "SessionStart" and rules.on(conn, "session_start"):

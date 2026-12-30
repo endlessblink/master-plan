@@ -294,6 +294,7 @@ def parse_iso(ts: str) -> datetime:
 # (a zombie) presents an old token and every write it tries is refused. Watchpost's own writes never take a hold.
 
 DEFAULT_LEASE_SECONDS = 1800.0
+LONGEST_WAIT = 360  # minutes a task can be kept by one that only waits for something
 IDENT_RE = re.compile(r"^([a-z][a-z0-9-]{1,30}):([A-Za-z0-9][A-Za-z0-9._-]{3,99})$")
 GENERIC_NAMES = {"", "watchpost-api", "watchpost", "claude", "claude-code", "codex", "gpt", "agent", "unknown", "plan-db",
                  "ai", "bot", "assistant", "openai", "anthropic", "session", "default", "anonymous", "user"}
@@ -1454,11 +1455,16 @@ def holder_write(args, root: Path, verb: str, fn) -> int:
 
 def cmd_touch(args, root: Path) -> int:
     def fn(conn, tasks, t, l, now, ts):
+        import rules
         note = build_note(args)
         secs = lease_seconds(conn)
+        if args.wait and not note:
+            raise rules.Refused("refused: `--for` keeps the task while you wait, so say in --note what you wait for")
+        until = max(now + secs, now + min(args.wait, LONGEST_WAIT) * 60 if args.wait else min(l["expires_at"] or 0, now + LONGEST_WAIT * 60))
+        secs = round(until - now)
         with conn:
             conn.execute("update leases set seen_at = ?, expires_at = ?, note = coalesce(?, note) where task_id = ?",
-                         (now, now + secs, note or None, args.id))
+                         (now, until, note or None, args.id))
             if note:
                 log_event(conn, args.id, "note", t["status"], t["status"], args.by, note, ts)
         return {"ok": True, "id": args.id, "holder": l["holder"], "generation": l["generation"],
@@ -1468,7 +1474,13 @@ def cmd_touch(args, root: Path) -> int:
 
 def cmd_release(args, root: Path) -> int:
     def fn(conn, tasks, t, l, now, ts):
+        import rules
         note = build_note(args)
+        if not args.to:
+            if tasks.db_mode and rules.rules_on(conn) and os.environ.get("PLAN_DB_HOST") != "1" and rules.may_wait(conn, args.id, note):
+                raise rules.Refused(f"refused: {args.id} was shown to the owner, merged or put in a pull request, so say what it waits for. Add `--to blocked` when the next step is the owner's "
+                                   "(a yes, a pick, a try on their phone) or a check that runs by itself: it is then shown as waiting. Add `--to open` when another agent can go on now, with what to do first in the note")
+            args.to = "open"
         with conn:
             tasks.set_status_db(args.id, args.to, ts)
             free_lease(conn, args.id, now, note=note)
@@ -1570,9 +1582,14 @@ def change_status(conn, tasks: Tasks, tid: str, new: str, by: str, token: str | 
             if new == "done":
                 left = ""
                 try:
-                    if proof.get("parts") and rules.must_answer(conn, by) and rules.asked_parts(conn, tid):
+                    if rules.must_answer(conn, by) and (rules.asked_parts(conn, tid) or rules.opening_open(conn, tid)):
                         with conn:  # kept, also when another part is still missing
-                            rules.answer_parts(conn, tid, proof["parts"], by)
+                            if proof.get("not_visible") and rules.says_something(proof["not_visible"]):
+                                rules.say_opening(conn, tid, "open", "nothing to see", by)
+                            elif proof.get("try_it") and "open" in rules.opening_open(conn, tid) and not re.search(r"(?i)(?:^|[;\n])\s*open\s*:", proof.get("parts") or ""):
+                                rules.say_opening(conn, tid, "open", proof["try_it"], by)
+                            if proof.get("parts"):
+                                rules.answer_parts(conn, tid, proof["parts"], by)
                     with conn:
                         rules.every_part(conn, tid, None, by, f"Say it with Master Plan's own command, then close it: `parts {tid} --by {by}` and" if host else "")
                 except rules.Refused as e:
@@ -1626,7 +1643,7 @@ def change_status(conn, tasks: Tasks, tid: str, new: str, by: str, token: str | 
     return 0, {"ok": True, "id": tid, "old": t["status"], "status": new}, new
 
 
-PARTS_HELP = 'where each part of what the owner asked went: "R-012.1 done: what shows it; R-012.2 T-034; R-012.3 said"'
+PARTS_HELP = 'where each part of what the owner asked went: "R-012.1 done: what shows it; R-012.2 T-034; R-012.3 said; open: how the owner opens it, or nothing to see; untried: what nobody tried, or nothing"'
 
 
 def root_of(tasks: Tasks) -> Path:
@@ -2011,12 +2028,13 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("touch", help="Renew your lease (every 10 min while you work); optional note")
     lease_args(p)
+    p.add_argument("--for", dest="wait", type=int, default=0, metavar="MINUTES", help="you wait for something that takes longer (a queue, a long check): keep the task this long, 360 at most, and say in --note what you wait for")
     note_args(p, False)
     p.set_defaults(fn=cmd_touch)
 
     p = sub.add_parser("release", help="Give a task back (default: open) with a note on the state of the work")
     lease_args(p)
-    p.add_argument("--to", default="open", choices=("open", "blocked"))
+    p.add_argument("--to", choices=("open", "blocked"), help="blocked: it waits for the owner or for a check; open: another agent can go on now")
     note_args(p, True)
     p.set_defaults(fn=cmd_release)
 
