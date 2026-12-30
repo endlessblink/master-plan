@@ -285,6 +285,39 @@ class Shared(Case):
         for name in ("add", "status", "holders", "context"):
             self.assertNotIn(name, door.COMMANDS)
 
+    def test_a_key_never_comes_out_of_what_is_said(self):
+        """A check printed the computer's own key. Here it stands wherever a text can stand, and nothing that is said or logged shows it."""
+        k = self.key()
+        t = self.mp("task", f"Read {k} once", "--done-when", f"the key {k} is not shown", "--details", f"first line\n{k}\nBearer {k}", "--by", A)["id"]
+        self.mp("claim", t, "--by", A)
+        self.mp("touch", t, "--note", f"tried {k}", "--by", A)
+        self.assertFalse(self.there("select 1 from tasks join task_details on task_id = id where instr(title || coalesce(details, '') || coalesce(done_when, ''), ?)", k), "it is not stored")
+        self.assertNotIn(k, (self.root / "MASTER_PLAN.md").read_text(encoding="utf-8"))
+        for db in (self.tmp / "server" / "projects" / "shop" / ".watchpost" / "db.sqlite", self.root / ".watchpost" / "db.sqlite"):  # one that was written before this
+            with contextlib.closing(sqlite3.connect(db)) as c, c:
+                c.create_function("master_plan_here", 0, lambda: 1)
+                c.execute("update tasks set title = 'Read ' || ? where id = ?", (k, t))
+                c.execute("update task_details set details = 'first line' || char(10) || ? where task_id = ?", (k, t))
+        said = []
+        for a in (["show", t], ["context", t], ["today"], ["list"], ["holders"], ["requests"], ["doctor"], ["sync"], ["rule"], ["backup"], ["conflict"], ["parts", t], ["touch", k, "--by", A], ["show", k], [k],
+                  ["status", t, k, "--by", A], ["done", t, "--by", A, "--why", k], ["next", "--by", B], ["claim", t, "--by", B, "--why", k]):
+            r = self.run_mp(*a)
+            said.append((a[0], r.stdout + r.stderr))
+        for event in ("SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"):
+            said.append((event, json.dumps(self.hook(event, prompt=f"here it is\n{k}\nuse it", tool_name="Bash", tool_input={"command": f"echo {k}"}), ensure_ascii=False)))
+        self.cut()
+        said.append(("no line", self.run_mp("add", f"Written offline {k}", "--by", A).stderr + self.run_mp("sync").stdout))
+        self.back()
+        for what, x in said:
+            self.assertNotIn(k, x, what)
+        self.assertIn("a key or token was removed here", said[0][1], "it did stand there")
+        self.assertNotIn(k, (self.tmp / "server" / "door.log").read_text(encoding="utf-8") + "".join(self.heard))
+        for f in PLAN.glob("*.py"):
+            code = f.read_text(encoding="utf-8")
+            if '__name__ == "__main__"' in code:
+                self.assertIn("quiet.streams()", code, f"{f.name} says things by itself")
+        self.assertRegex(self.mp("door", "--new-key", "talk", "--channel", "shop", env=self.server)["key"], r"^mp_[\w-]{43}$", "a new key is still handed over")
+
     def test_a_key_for_conversations_cannot_send_a_computers_operations(self):
         import urllib.error
         import urllib.request

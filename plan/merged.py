@@ -12,6 +12,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import quiet
+
 LINE = re.compile(r"(?m)^\W*(?:Watchpost: *(\S+?)#|Task: *)([A-Z][A-Z0-9]*-\d+)\b")
 BY = "master-plan:merged"
 
@@ -26,6 +28,7 @@ def found(pulls: list, *names: str) -> list:
 
 
 def main() -> int:
+    quiet.streams()
     a = argparse.ArgumentParser()
     a.add_argument("--project", default=".")
     a.add_argument("--limit", type=int, default=40)

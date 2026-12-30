@@ -20,6 +20,8 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import quiet
+
 RULES = {
     "capture": "every message the owner types is recorded, word for word",
     "settle_fits": "a message is tied to a task that is about it, and is not closed while the work on it goes on",
@@ -203,10 +205,6 @@ KEY = re.compile(r"[A-Za-z][A-Za-z0-9._-]{2,80}")
 DECIDES = set("""yes no go continue proceed approved approve כן לא מאשר מאושר תמשיך תמשיכי המשך""".split())
 UNSEEN = "(the message that opened this conversation; its words did not come with it: %s)"
 WHOLE = 1000  # a text cut on the way is long; two shorter texts that differ are two texts
-SECRETS = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{16,}|mp_[A-Za-z0-9_-]{30,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}"
-    r"|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----)", re.S)
 
 
 class Refused(Exception):
@@ -387,7 +385,7 @@ def changed(conn, r, text: str, session: str, key: str, quoted: bool = False, so
 def clean(text: str) -> str:
     """The text as it is stored: without keys, and without halves of an emoji."""
     import hook
-    return SECRETS.sub("[a key or token was removed here]", hook.whole(str(text or ""))).strip()
+    return quiet.without(hook.whole(str(text or ""))).strip()
 
 
 CARD_ANSWER = re.compile(r'\s*(?:Pressed the button|Chose) "')

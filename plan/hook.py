@@ -27,6 +27,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import quiet  # noqa: E402
 OPENING = r"A message from this project.s coordinator session\b(?:[^<]|<cited author=\"(?:user|coordinator)\">(?= entries\b)){0,900}"  # it names two of its own tags
 AUTOMATED_START = re.compile(
     r"\s*(?:" + OPENING + r")?(<(wake|coordinator-relay|relay|project_claude_message|side-sessions-event|ci-monitor-event|task-notification|system-reminder|system-note|"
@@ -1068,6 +1069,7 @@ def main() -> int:
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
+    quiet.streams()
     p = None
     try:
         os.environ["MASTER_PLAN_BEGAN"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())

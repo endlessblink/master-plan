@@ -41,6 +41,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import quiet  # noqa: E402
 COMMANDS = {"task", "edit", "settle", "approve", "undo", "claim", "next", "touch", "release", "handoff", "done", "drop", "today", "requests", "show", "list", "report", "compare", "conflict", "link", "same", "track", "ask", "parts"}
 EVENTS = {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"}
 LIMIT = 24_000_000  # one long message, or a long line of them; the size of a request is looked at only after the key
@@ -88,7 +89,7 @@ def log(**row) -> None:
         if f.exists() and f.stat().st_size > LOG_LIMIT:
             f.replace(f.with_suffix(".log.1"))
         with f.open("a", encoding="utf-8") as out:
-            out.write(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **row}, ensure_ascii=False) + "\n")
+            out.write(quiet.without(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **row}, ensure_ascii=False)) + "\n")
 
 
 def digest(key: str) -> str:
@@ -411,7 +412,7 @@ def cmd_door(args, root: Path) -> int:
                     live = {t: k for t, k in (c.get("links") or {}).items() if k["until"] > time.time() and k["name"] != args.key_link}
                     c["links"] = {**live, digest(token): {"name": args.key_link, "channels": channels, "until": int(time.time()) + LINK_HOURS * 3600}}
                     out["page"] = f"/key/{token}"
-        print(json.dumps({**out, "keys": {k: v["channels"] for k, v in keys.items()}}))
+        quiet.hand_over(json.dumps({**out, "keys": {k: v["channels"] for k, v in keys.items()}}))
         return 0
     if not args.port:
         raise Refused("refused: --port says where to listen")
