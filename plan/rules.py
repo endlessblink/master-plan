@@ -685,7 +685,7 @@ def goal_since(conn, tid: str) -> str:
 def parts(text: str) -> list:
     """The message sentence by sentence, so that each thing in it stands on its own. A bit of one or two words stays with what follows it."""
     out, short = [], ""
-    for x in re.split(r"(?<=[.!?…])\s+|\n+", re.sub(r"</?attachment\b[^>]*>|@\"[^\"\n]+\"", " ", text or "")):
+    for x in re.split(r"(?<=[.!?…])\s+|\n+", re.sub(r"</?(?:attachment|reply-to)\b[^>]*>|@\"[^\"\n]+\"", " ", text or "")):
         x = " ".join(f"{short} {x}".split())
         if len(words(x)) < 3:
             short = x
@@ -850,9 +850,15 @@ def a_tool(conn, by: str) -> bool:
 
 
 def must_answer(conn, by: str) -> bool:
-    """An agent, or a tool that closes tasks here by itself (`tools`). Not the owner, who may close what they asked for with one tap."""
+    """Whoever closes a task here, also a program that gives a shared name or none. Only the owner may close what they asked for with one tap."""
     import plan_db
-    return on(conn, "every_part") and (a_tool(conn, by) or not plan_db.identity_problem(by) and not plan_db.is_closer(by))
+    return on(conn, "every_part") and (a_tool(conn, by) or not plan_db.is_closer(by))
+
+
+def cannot_say(conn, by: str) -> bool:
+    """A program closed it, and a program cannot tell what became of each part; a conversation has to."""
+    import plan_db
+    return a_tool(conn, by) or bool(plan_db.identity_problem(by))
 
 
 def every_part(conn, tid: str, text: str | None, by: str, command: str = "") -> None:
@@ -863,7 +869,7 @@ def every_part(conn, tid: str, text: str | None, by: str, command: str = "") -> 
         answer_parts(conn, tid, text, by)
     if left := parts_open(conn, tid):
         raise Refused(f"refused: {tid} does not close before it is said where each part of what the owner asked went. "
-                      + (how_to_answer(conn, tid, left, command or "Add --parts") if not a_tool(conn, by) else f"The one that did it answers with `parts {tid} …`; then it closes: {', '.join(left)}"))
+                      + (how_to_answer(conn, tid, left, command or "Add --parts") if not cannot_say(conn, by) else f"The one that did it answers with `parts {tid} …`; then it closes: {', '.join(left)}"))
 
 
 PARTS_MISSING = "%where each part of what the owner asked went%"
@@ -886,9 +892,10 @@ def parts_due(conn, me: str, t: str) -> str:
 def parts_waited(conn) -> list:
     """Tasks a tool could not close, because nobody had said where each part went, with what is still `left` to say. One that was answered since stays
     here until it is closed: the tool may have stopped trying."""
-    rows = conn.execute("select t.id, t.title, (select e.agent from plan_events e where e.task_id = t.id and e.action = 'claim' order by e.id desc limit 1) did, e.agent who from tasks t join plan_events e on e.task_id = t.id "
+    rows = conn.execute("select t.id, t.title, coalesce((select e.agent from plan_events e where e.task_id = t.id and e.action = 'claim' order by e.id desc limit 1), "  # nobody took it: the one that tied the owner's message to it
+                        "(select e.agent from request_tasks q join plan_events e on e.task_id = q.request_id and e.action = 'request' where q.task_id = t.id order by e.id desc limit 1)) did, e.agent who from tasks t join plan_events e on e.task_id = t.id "
                         "where e.id = (select max(x.id) from plan_events x where x.task_id = t.id and x.action = 'refused' and x.reason like ?) and t.status not in ('done', 'dropped') and t.archived_at is null order by e.id", (PARTS_MISSING,)).fetchall()
-    return [{**dict(r), "left": parts_open(conn, r["id"])} for r in rows if a_tool(conn, r["who"])]
+    return [{**dict(r), "left": parts_open(conn, r["id"])} for r in rows if cannot_say(conn, r["who"])]
 
 
 def to_check(conn, rows: list, ids: list, fresh: list) -> dict:

@@ -524,11 +524,14 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opene
         about = [x for f in found if f[1] == "typed" for x in rules.named(conn, f[0], me)][:4] if person else []
         news = rules.changed_for(conn, me) if me and rules.on(conn, "worker_hears") else []
         again = rules.show_again(conn) if listed else []
+        due = rules.parts_due(conn, me, t) if me and person and rules.on(conn, "every_part") else ""  # in the cloud no step of a tool is heard, only messages
     if again:
         lines.append("The owner was shown these and has not answered for a long time. Show them again in your next message to them, in one short line for all, each with its picture, card or link itself so that they can answer at once. "
                      "Do not build them, and do not choose for the owner:\n" + "\n".join(f"- {w['task_id']} \"{plan_db.one_line(w['title'], 100)}\": {plan_db.one_line(w['what'], 160)}, {plan_db.one_line(w['seen_at'], 300)}" for w in again))
     if news:
         lines.append(NEWS + "\n".join(news))
+    if due:
+        lines.append(due)
     if left:
         lines.append("Another conversation ended and left these messages of the owner open. They are yours now, after what you were asked here:\n"
                      + "\n".join(f"- {r['id']} ({r['at'][:10]}): {plan_db.one_line(r['text'], 300)}" for r in left)
