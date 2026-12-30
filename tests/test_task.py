@@ -404,6 +404,31 @@ class Task(Case):
         t = self.mp("settle", self.ask("A blue header. And a green footer."), "--by", A, "--task", "Header and footer :: both are live")["tasks"][0]
         self.assertEqual(close("owner").returncode, 0, "the owner's own tap is their word")
 
+    def test_a_closing_without_a_name_is_asked_too(self):
+        """An agent in the cloud closes through a file, and what reaches the list is the name of the program that read it."""
+        self.write("insert or replace into plan_meta (key, value) values ('rule.proof', 'off')")
+        host = {"env": {"PLAN_DB_HOST": "1", "PLAN_DB_CLOSERS": "assembly-line,owner"}}
+        r = self.ask("The save button is too small. Also the page opens slowly.\n<reply-to id=\"cmsg_1\" author-id=\"cse_1\" to-you=\"true\"></reply-to>")
+        t = self.mp("settle", r, "--by", A, "--task", "Button and speed :: both are live")["tasks"][0]
+        close = lambda by: self.run_mp("status", t, "done", "--by", by, "--why", "status done", **host)
+        for by in ("watchpost-api", "desk-watch", "a chat's title"):
+            o = close(by)
+            self.assertEqual(o.returncode, 2, by)
+            self.assertIn(f"{r}.1, {r}.2", o.stderr)
+        self.assertEqual(self.state(t), "open")
+        self.assertIn("Ready, but not closed", self.mp("today", "--by", B))
+        told = lambda me: self.hook("UserPromptSubmit", me=me, prompt="<task-notification>a program ended</task-notification>").get("hookSpecificOutput", {}).get("additionalContext", "")
+        self.assertNotIn("is ready to be closed", told(B), "the one that tied the message to it is still here")
+        self.assertIn(f"{r}.2 Also the page opens slowly.", told(A), "a conversation in the cloud hears only messages")
+        self.assertNotIn("is ready to be closed", told(A), "once")
+        self.assertIn(f"`done {t}`", self.mp("parts", t, f"{r}.1-2 done: both were seen on the live page", "--by", A)["next"], "nobody tries again")
+        o = close("watchpost-api")
+        self.assertEqual(o.returncode, 0, o.stderr)
+        t = self.mp("settle", self.ask("A blue header. And a green footer."), "--by", A, "--task", "Header and footer :: both are live")["tasks"][0]
+        self.assertEqual(close("owner").returncode, 0, "the owner's own tap is their word")
+        t = self.mp("settle", self.ask("one more small line"), "--by", A, "--task", "One line :: it is live")["tasks"][0]
+        self.assertEqual(close("watchpost-api").returncode, 0, "a message of one part asks for nothing more")
+
     def test_a_merged_change_waits_for_a_check_and_closes_nothing(self):
         sys.path.insert(0, str(PLAN))
         import merged
