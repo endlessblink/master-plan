@@ -553,6 +553,23 @@ class Task(Case):
 
     # ---------- one task for one thing ----------
 
+    def test_comparing_stays_quick_in_a_long_list(self):
+        """A message took six seconds to write down, since every word of a long list was gone over for each word, and the callers gave up."""
+        sys.path.insert(0, str(PLAN))
+        import rules
+        with closing(sqlite3.connect(":memory:")) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.executescript("create table tasks (id, title, status, created_at, closed_at, archived_at); create table task_details (task_id, done_when); "
+                               "create table plan_events (id, task_id, action, reason); create table request_tasks (request_id, task_id)")
+            at = "2026-12-30T06:00:00Z"
+            long = lambda n: " ".join(f"{n:03x}{k:02x}word" for k in range(40))
+            conn.executemany("insert into tasks values (?, ?, 'open', ?, null, null)", [(f"T-{n}", long(n), at) for n in range(250)] + [("T-900", "The drawings on the blue page", at)])
+            began = time.process_time()
+            found = rules.similar(conn, "A drawing for the blue pages", "", at)
+            took = time.process_time() - began
+        self.assertEqual(found[0][1]["id"], "T-900", "other endings of the same words are still found")
+        self.assertLess(took, 1.5)
+
     def test_a_similar_task_is_shown_before_a_second_one(self):
         self.mp("task", "Export button on the reports page", "--done-when", "the reports file downloads", "--by", B)
         r = self.ask("add an export button to the reports page")
