@@ -883,6 +883,16 @@ class Task(Case):
         self.assertEqual(self.hook("Stop"), {}, "asked once, and that a tool closed it is no reason for a round")
         self.assertIn("it was closed by assembly-line", self.after_a_step())
 
+    def test_a_tool_that_keeps_renewing_a_finished_task_is_written_once(self):
+        t = self.mp("task", "Export button", "--done-when", "the file downloads", "--by", A)["id"]
+        held = self.mp("claim", t, "--by", A)
+        self.mp("drop", t, "--by", A, "--why", "not needed any more", "--because", "not-needed")
+        for _ in range(4):
+            self.no("touch", t, "--by", A, "--token", held["token"])  # refused every time, as before
+        self.no("touch", t, "--by", B, "--token", held["token"])  # somebody else is another line
+        said = self.db("select agent from plan_events where task_id = ? and action = 'refused' and reason like 'touch:%' order by id", t)
+        self.assertEqual(said, [(A,), (B,)])
+
     def test_the_one_that_did_the_work_says_it_is_finished_when_a_tool_closed_it(self):
         self.write("insert or replace into plan_meta (key, value) values ('rule.proof', 'off')")
         for n, title in ((1, "Paint the fence blue"), (2, "Water the garden")):
