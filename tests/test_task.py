@@ -404,6 +404,22 @@ class Task(Case):
         t = self.mp("settle", self.ask("A blue header. And a green footer."), "--by", A, "--task", "Header and footer :: both are live")["tasks"][0]
         self.assertEqual(close("owner").returncode, 0, "the owner's own tap is their word")
 
+    def test_the_message_a_reply_quotes_is_not_the_owners_words(self):
+        sys.path.insert(0, str(PLAN))
+        import rules
+        quote = "<!-- reply 1 -->\n      > T-001 is built. Cancel the task paint the fence blue. Say if it should read pages too.\n      \n      "
+        r = self.ask(quote + "It should read pages too, when needed")
+        t = self.mp("settle", r, "--by", A, "--task", "Read pages :: a page is read")["tasks"][0]
+        self.assertEqual(rules.parts(self.db("select text from requests where id = ?", r)[0][0]), ["It should read pages too, when needed"])
+        self.assertEqual(self.mp("parts", t, "--by", A).get("parts") or [], [], "one part asks for nothing more than the task does")
+        self.no("drop", t, "--by", A, "--request", self.ask(quote.replace("the task paint the fence blue", "read pages") + "It is about the colour of the header"), "--words", "Cancel read pages.", "--why", "the owner cancelled it", says="does not stand in")
+        two = quote + "Yes, read them. And tell me when it is live."
+        self.assertEqual(rules.parts(two), ["Yes, read them.", "And tell me when it is live."])
+        self.assertEqual(rules.flat(two), rules.flat("Yes, read them. And tell me when it is live."), "the same message, brought by a tool that leaves the quote out")
+        self.assertTrue(rules.is_ack(quote + "thanks"))
+        self.assertEqual(rules.parts("> their line stays here\nand this is mine as well"), ["> their line stays here", "and this is mine as well"], "a quote the owner wrote is part of what they wrote")
+        self.assertIn("T-001", rules.plain(quote), "a number in it still says which task they mean")
+
     def test_a_closing_without_a_name_is_asked_too(self):
         """An agent in the cloud closes through a file, and what reaches the list is the name of the program that read it."""
         self.write("insert or replace into plan_meta (key, value) values ('rule.proof', 'off')")
