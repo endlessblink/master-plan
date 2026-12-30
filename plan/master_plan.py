@@ -42,6 +42,7 @@ def tool(root: Path | None = None) -> str:
 
 def config() -> dict:
     """This computer's settings. A damaged file is never read as "nothing is set": the last good copy is used, and without one it is an error."""
+    import apart
     f, bad = backup.home() / "config.json", False
     for x in (f, f, f.with_name("config.before.json")):
         try:
@@ -49,7 +50,7 @@ def config() -> dict:
             if isinstance(c, dict):
                 if x != f and f.exists():
                     print("master-plan: the settings file was damaged; the copy from before is used", file=sys.stderr)
-                return c
+                return apart.fill(c)
         except FileNotFoundError:
             continue
         except (OSError, ValueError):

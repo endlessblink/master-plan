@@ -285,6 +285,55 @@ class Shared(Case):
         for name in ("add", "status", "holders", "context"):
             self.assertNotIn(name, door.COMMANDS)
 
+    def test_the_key_stands_in_a_file_of_its_own(self):
+        home = self.tmp / "home"
+        conf, keys = home / "config.json", home / "keys.json"
+        k = self.key()
+        for f in (conf, conf.with_name("config.before.json")):
+            self.assertNotIn(k, f.read_text(encoding="utf-8"))
+        if os.name != "nt":
+            self.assertEqual({oct(f.stat().st_mode & 0o777) for f in (conf, keys, keys.with_name("keys.before.json"))}, {"0o600"})
+
+        def waits(text):
+            """It works as without a connection, nothing is lost and the server is not asked."""
+            log = self.tmp / "server" / "door.log"
+            n = log.stat().st_size
+            self.mp("add", text, "--by", A)
+            r = self.run_mp("sync")
+            self.assertEqual(log.stat().st_size, n)
+            return r.stdout + r.stderr
+        # settings from before this, with the key inside: they work, and the first exchange moves it out
+        c = json.loads(conf.read_text(encoding="utf-8"))
+        old = json.loads(json.dumps(c))
+        old["server"]["key"] = old["shared"][str(self.root)]["key"] = k
+        for name in ("keys.json", "keys.before.json"):
+            (home / name).unlink()
+        for name in ("config.json", "config.before.json"):
+            (home / name).write_text(json.dumps(old), encoding="utf-8")
+        self.mp("add", "From before", "--by", A)
+        self.mp("sync")
+        self.assertEqual((self.key(), json.loads(conf.read_text(encoding="utf-8"))), (k, c))
+        self.assertNotIn(k, conf.with_name("config.before.json").read_text(encoding="utf-8"))
+        # a damaged file: the copy beside it is read
+        keys.write_text(keys.read_text()[:9])
+        self.mp("sync")
+        # only the server's own is known: one key opens every project there
+        keys.write_text(json.dumps({"server": k}))
+        self.mp("sync")
+        # both files gone
+        aside = [f.rename(f.with_suffix(".aside")) for f in (keys, keys.with_name("keys.before.json"))]
+        self.assertIn("bring that file back", waits("Written without a key"))
+        for f in aside:
+            f.rename(f.with_suffix(".json"))
+        # a program from before this reads the mark as if it were the key
+        code = f"import sys; sys.path.insert(0, {str(PLAN)!r}); import apart, shared; apart.MARK = None; apart.fill = lambda c: c\ntry: shared.post({{'url': {c['server']['url']!r}, 'key': {c['server']['key']!r}}}, {{}}, 5)\nexcept shared.Unreachable as e: print('waits', e)"
+        n = (self.tmp / "server" / "door.log").stat().st_size
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=self.env)
+        self.assertIn("waits", r.stdout, r.stderr)
+        self.assertEqual((self.tmp / "server" / "door.log").stat().st_size, n)
+        self.mp("sync")
+        self.assertEqual({t for (t,) in self.there("select title from tasks where title in ('From before', 'Written without a key')")}, {"From before", "Written without a key"})
+
     def test_a_key_never_comes_out_of_what_is_said(self):
         """A check printed the computer's own key. Here it stands wherever a text can stand, and nothing that is said or logged shows it."""
         k = self.key()
@@ -330,7 +379,7 @@ class Shared(Case):
             e.exception.close()
 
     def key(self):
-        return json.loads((self.tmp / "home" / "config.json").read_text())["server"]["key"]
+        return json.loads((self.tmp / "home" / "keys.json").read_text())["server"]
 
     # ---------- not connected ----------
 

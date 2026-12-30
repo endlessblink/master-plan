@@ -189,9 +189,12 @@ def one_at_a_time(root: Path, wait: float):
 
 
 def post(l: dict, body: dict, timeout: float) -> dict:
+    import apart
     import remote
     import urllib.error
     import urllib.request
+    if l.get("key") in (None, "", apart.MARK):
+        raise Unreachable(f"this computer's key for it is not in keys.json ({apart.file()}); bring that file back from a backup")
     head = {"Content-Type": "application/json", "User-Agent": "master-plan", "Authorization": f"Bearer {l['key']}"}
     try:
         req = urllib.request.Request(l["url"].rstrip("/") + "/sync", json.dumps(body, ensure_ascii=False).encode(), head)
@@ -1507,7 +1510,9 @@ def cmd_unshare(args, root: Path) -> int:
 
 
 def cmd_sync(args, root: Path) -> int:
+    import apart
     import master_plan
+    apart.move()
     os.environ.pop("MASTER_PLAN_LOCAL", None)  # with --all it goes to other projects than the one it was started in, which may not be shared itself
     roots = [Path(r) for r in master_plan.config().get("shared") or {}] if args.all else [root]
     bad, out = 0, {}
