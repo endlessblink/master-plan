@@ -141,6 +141,11 @@ class Poison(HalfLine):
                 while m:=s.recv(65536): got+=m
             c.sendall(got)
 
+def kept(folder):
+    """What stands in the folder at one moment. A file that is taken away while it is read: look again."""
+    while True:
+        try: return [f.read_text() for f in folder.glob("*")]
+        except FileNotFoundError: pass
 class Far(ts.Shared):
     def setUp(self):
         real=ts.Line; ts.Line=Poison
@@ -151,7 +156,7 @@ class Far(ts.Shared):
         R=random.Random(3); bad=[]
         for i in range(22):
             self.line.state=R.choice(["up","slow","silent","lost","cut"]); self.line.wait=.5
-            q=start(self,f"please do thing number {i} of the list"); time.sleep(.15+R.random()*.9); safe=any(f"number {i} of" in f.read_text() for f in (self.home/"spool").glob("*")) if (self.home/"spool").exists() else False
+            q=start(self,f"please do thing number {i} of the list"); time.sleep(.15+R.random()*.9); safe=any(f"number {i} of" in x for x in kept(self.home/"spool")) if (self.home/"spool").exists() else False
             fin=q.poll() is not None; kill(q); s=self.line.state; self.line.state="up"; age(self.home); time.sleep(.3); r=self.run_mp("sync")
             n=self.there("select count(*) from requests where text like ?",f"%number {i} of%")[0][0]
             if n!=1 and (n or safe or fin): bad.append((i,s,n,safe,fin,r.stderr[-100:]))

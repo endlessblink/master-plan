@@ -504,6 +504,7 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opene
     if not new and typed and waits and rules.on(conn, "approval"):
         last = conn.execute("select id from requests where session = ? order by rowid desc limit 1", (me,)).fetchone()
         lines.append(f"Waiting for the owner's yes: {', '.join(waits)}. If this message says it works: {t} approve T-… --by {me} --request {last[0] if last else 'R-…'} --words \"their sentence that says so, copied whole\".")
+    import backup
     import shared
     if not first and (cut_off := shared.loose(conn)):
         lines.append(cut_off)
@@ -526,6 +527,8 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opene
         news = rules.changed_for(conn, me) if me and rules.on(conn, "worker_hears") else []
         again = rules.show_again(conn) if listed else []
         due = rules.parts_due(conn, me, t) if me and person and rules.on(conn, "every_part") else ""  # in the cloud no step of a tool is heard, only messages
+        stands = [x for x in (rules.stopped_here(conn, me, t), rules.stopped_lines(conn, me, backup.home())) if x] if listed and me and rules.on(conn, "goes_on") else []
+    lines += stands
     if again:
         lines.append("The owner was shown these and has not answered for a long time. Show them again in your next message to them, in one short line for all, each with its picture, card or link itself so that they can answer at once. "
                      "Do not build them, and do not choose for the owner:\n" + "\n".join(f"- {w['task_id']} \"{plan_db.one_line(w['title'], 100)}\": {plan_db.one_line(w['what'], 160)}, {plan_db.one_line(w['seen_at'], 300)}" for w in again))

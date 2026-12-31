@@ -34,6 +34,9 @@ class Task(Case):
         self.hook("UserPromptSubmit", me=me, prompt=text)
         return self.db("select max(id) from requests")[0][0]
 
+    def told(self, text, me=B):
+        return said(self.hook("UserPromptSubmit", me=me, prompt=text))
+
     def other_tool(self, tid, title, why, minutes=0, status="open"):
         """A task that another tool wrote in the same list, tied to no message."""
         at = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -477,6 +480,90 @@ class Task(Case):
         self.mp("touch", t, "--by", A, "--for", "9999", "--note", "waits")
         self.assertLess(left(), 21700, "six hours at most")
         self.assertIn("held", self.run_mp("claim", t, "--by", B).stderr)
+
+    def test_work_that_stands_is_found_and_said(self):
+        """Two improvements stood for a day: the conversation was closed while it waited in a queue, and nobody noticed."""
+        def ago(minutes, *who):
+            self.write("update session_seen set at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)" + (" where session = ?" if who else ""), f"-{minutes} minutes", *who)
+            self.write("update plan_events set at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)", f"-{minutes} minutes")
+        stands = lambda: self.mp("stopped")["stopped"]
+        t = self.mp("settle", self.ask("add savings suggestions to the page"), "--by", A, "--task", "Savings suggestions :: three suggestions stand on the page")["tasks"][0]
+        self.assertEqual(stands(), [], "nobody began it")
+        self.mp("claim", t, "--by", A)
+        self.assertEqual(stands(), [])
+        ago(90)
+        self.assertEqual([(x["id"], x["who"]) for x in stands()], [(t, A)])
+        self.mp("touch", t, "--by", A)
+        self.assertEqual(len(stands()), 1, "a program that keeps the hold is not the conversation")
+        text = self.told("what is the weather")
+        self.assertIn("has been silent", text)
+        self.assertIn(t, text)
+        self.assertNotIn("has been silent", self.told("and tomorrow"), "once")
+        self.after_a_step(me=A)
+        self.assertEqual(stands(), [], "it goes on")
+        ago(90)
+        self.mp("touch", t, "--by", A, "--for", "180", "--note", "waits in the queue for the full check")
+        ago(90)
+        self.assertEqual(stands(), [], "it wrote that it waits")
+        self.write("update plan_meta set value = '2020-01-01T00:00:00Z' where key like 'waits.%'")
+        self.assertEqual(len(stands()), 1, "the wait is over")
+        self.mp("ask", t, "--by", A, "--what", "which of two looks", "--at", "https://example.com/looks")
+        ago(90)
+        self.assertEqual(stands(), [], "it waits for the owner")
+
+    def test_what_stands_in_every_list_is_left_for_the_daily_line(self):
+        t = self.mp("settle", self.ask("add savings suggestions to the page"), "--by", A, "--task", "Savings suggestions :: three suggestions stand on the page")["tasks"][0]
+        self.mp("claim", t, "--by", A)
+        self.write("update session_seen set at = '2026-01-01T00:00:00Z'")
+        self.write("update plan_events set at = '2026-01-01T00:00:00Z'")
+        home = Path(self.env["MASTER_PLAN_HOME"])
+        home.mkdir(exist_ok=True)
+        c = json.loads((home / "config.json").read_text(encoding="utf-8")) if (home / "config.json").exists() else {}
+        (home / "config.json").write_text(json.dumps({**c, "channels": {"chan_ONE": str(self.root), "chan_TWO": str(self.root)}}), encoding="utf-8")
+        self.mp("stopped", "--all")
+        kept = json.loads((home / "stopped.json").read_text(encoding="utf-8"))
+        self.assertEqual([(x["id"], x["title"]) for x in kept["stopped"]], [(t, "Savings suggestions")], "two chats of one list are one list")
+        self.mp("stopped", "--all")
+        noted = lambda: [tuple(r) for r in self.db("select action, reason from plan_events where action in ('stood', 'went_on') order by id")]
+        self.assertEqual([x[0] for x in noted()], ["stood"], "once for one stop")
+        self.assertEqual(self.mp("stopped", "--count", "7")["stopped"][0]["still"], 1)
+        self.after_a_step(me=A)
+        self.mp("stopped", "--all")
+        self.assertEqual(noted()[1], ("went_on", "the same conversation"))
+        self.write("update session_seen set at = '2026-01-01T00:00:00Z'")
+        self.write("update plan_events set at = '2026-01-01T00:00:00Z' where action not in ('stood', 'went_on')")
+        self.write("update leases set expires_at = 1, seen_at = 1")
+        self.mp("stopped", "--all")
+        self.mp("claim", t, "--by", B)
+        self.mp("stopped", "--all")
+        self.assertEqual(noted()[3], ("went_on", "another conversation"))
+        n = self.mp("stopped", "--count", "7")["stopped"][0]
+        self.assertEqual((n["stopped"], n["still"], n["went_on"]), (2, 0, {"the same conversation": 1, "another conversation": 1}))
+        self.write("update session_seen set at = '2026-01-01T00:00:00Z'")
+        self.write("update plan_events set at = '2026-01-01T00:00:00Z' where action not in ('stood', 'went_on')")
+        self.write("insert into plan_meta (key, value) values ('private', 'on')")
+        self.mp("stopped", "--all")
+        self.assertNotIn("Savings", (home / "stopped.json").read_text(encoding="utf-8"), "a private list gives numbers only")
+        self.write("insert or replace into plan_meta (key, value) values ('rule.goes_on', 'off')")
+        self.mp("stopped", "--all")
+        self.assertEqual(json.loads((home / "stopped.json").read_text(encoding="utf-8"))["stopped"], [])
+
+    def test_what_stands_is_said_once_a_day_in_one_list(self):
+        t = self.mp("settle", self.ask("add savings suggestions to the page"), "--by", A, "--task", "Savings suggestions :: three suggestions stand on the page")["tasks"][0]
+        self.mp("claim", t, "--by", A)
+        row = {"list": "money", "id": "T-009", "title": "Savings", "minutes": 300}
+        f = Path(self.env["MASTER_PLAN_HOME"]) / "stopped.json"
+        now = lambda h: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - h * 3600))
+        f.write_text(json.dumps({"at": now(0), "stopped": [row, {**row, "id": "T-010", "minutes": 70}], "not_read": []}), encoding="utf-8")
+        self.assertNotIn("once a day", self.told("hello there"), "only where it is switched on")
+        self.write("insert into plan_meta (key, value) values ('stopped_line', 'on')")
+        text = self.told("what else is new")
+        self.assertIn('money T-009 "Savings", silent for 5 hours', text)
+        self.assertNotIn("T-010", text, "it may still go on by itself")
+        self.assertNotIn("once a day", self.told("and now"))
+        self.write("delete from plan_meta where key = 'stopped_said'")
+        f.write_text(json.dumps({"at": now(3), "stopped": [], "not_read": []}), encoding="utf-8")
+        self.assertIn("has not run since", self.told("and later"), "silence of the program is not good news")
 
     def test_the_message_a_reply_quotes_is_not_the_owners_words(self):
         sys.path.insert(0, str(PLAN))

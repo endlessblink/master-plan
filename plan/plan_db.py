@@ -1465,6 +1465,8 @@ def cmd_touch(args, root: Path) -> int:
         with conn:
             conn.execute("update leases set seen_at = ?, expires_at = ?, note = coalesce(?, note) where task_id = ?",
                          (now, until, note or None, args.id))
+            if args.wait and tasks.db_mode and rules.rules_on(conn):
+                rules.set_meta(conn, f"waits.{args.id}", iso_of(until))
             if note:
                 log_event(conn, args.id, "note", t["status"], t["status"], args.by, note, ts)
         return {"ok": True, "id": args.id, "holder": l["holder"], "generation": l["generation"],
