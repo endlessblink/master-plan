@@ -985,6 +985,36 @@ def cmd_sweep(args, root: Path) -> int:
     return 0 if sent or not old or not tell else 1
 
 
+def cmd_stopped(args, root: Path) -> int:
+    """No agent needed. The owner's work that began and stands, in this list or in all the lists kept here; `--all` also leaves it in a file for the daily line."""
+    import shared
+    lists = {str(Path(r)): None for r in (config().get("channels") or {}).values()} if args.all else {str(root): None}
+    found, unread = [], []
+    for r in map(Path, lists):
+        try:
+            with plan_db.open_db(r) as conn:
+                if rules.rules_on(conn) and rules.on(conn, "goes_on"):
+                    hide = rules.meta(conn, "private") == "on"
+                    if args.count:
+                        found.append({"list": r.name, **rules.count_stops(conn, args.count)})
+                        continue
+                    stands = rules.stopped(conn, args.minutes)
+                    if args.all and not shared.link(r):  # the history is written where the list lives
+                        with conn:
+                            rules.note_stops(conn, stands)
+                    found += [{"list": r.name, **{k: v for k, v in x.items() if not (hide and k in ("title", "note"))}} for x in stands]
+        except Exception as e:  # one list that cannot be read must not hide the others, and must not look like a quiet one
+            unread.append({"list": r.name, "why": f"{type(e).__name__}: {e}"[:200]})
+    out = {"ok": not unread, "at": rules.now_iso(), "stopped": found, "not_read": unread}
+    if args.all and not args.count:
+        f = backup.home() / "stopped.json"
+        new = f.with_suffix(f".{os.getpid()}.new")
+        new.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+        os.replace(new, f)
+    say(out)
+    return 1 if unread else 0
+
+
 def cmd_codex_cloud(args, root: Path) -> int:
     import codex_cloud
     return say(codex_cloud.write(root))
@@ -1849,6 +1879,12 @@ def add_commands(sub) -> None:
     p = sub.add_parser("sweep", help="For a timer: send out what every conversation left open, through the `notify` command in the config")
     p.add_argument("--hours", type=int, default=6)
     p.set_defaults(fn=cmd_sweep)
+
+    p = sub.add_parser("stopped", help="Work the owner asked for that began and stands: its conversation is silent and nobody wrote that it waits")
+    p.add_argument("--all", action="store_true", help="every list kept on this machine; for a timer")
+    p.add_argument("--minutes", type=int, default=rules.STOPPED)
+    p.add_argument("--count", type=int, metavar="DAYS", help="how often work stopped in these days, and what became of it")
+    p.set_defaults(fn=cmd_stopped)
 
     p = sub.add_parser("codex-cloud", help="Put in this project what makes Codex cloud tasks, which run no hooks, record what was asked")
     p.set_defaults(fn=cmd_codex_cloud)
