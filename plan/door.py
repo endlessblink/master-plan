@@ -42,7 +42,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import quiet  # noqa: E402
-COMMANDS = {"task", "edit", "settle", "approve", "undo", "claim", "next", "touch", "release", "handoff", "done", "drop", "today", "requests", "show", "list", "report", "compare", "conflict", "link", "same", "track", "ask", "parts"}
+COMMANDS = {"task", "edit", "settle", "approve", "undo", "claim", "next", "touch", "release", "handoff", "done", "drop", "today", "requests", "show", "list", "report", "compare", "conflict", "link", "same", "track", "ask", "parts", "stopped"}
 EVENTS = {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"}
 LIMIT = 24_000_000  # one long message, or a long line of them; the size of a request is looked at only after the key
 WRONG, WITHIN, SHUT_OUT = 20, 600, 900  # so many wrong keys in so many seconds, and the address waits this long
@@ -230,6 +230,8 @@ def do_run(p: dict, allowed: list) -> dict:
         return {"code": 2, "err": "refused: this conversation is not connected to a project here\n"}
     if not Path(root).is_dir():
         return {"code": 2, "err": "refused: the project's folder is not on that computer now (moved, or on a disk that is not connected), so nothing was changed. What the owner writes is kept aside there. Tell them in one line\n"}
+    if argv[0] == "stopped" and any(a.startswith("--a") for a in argv):
+        return {"code": 2, "err": "refused: a conversation sees only the list of its own project\n"}
     if argv[0] == "compare" and "--messages" not in argv:
         return {"code": 2, "err": "refused: files are read where they are, not on the server\n"}
     rest, i = [argv[0]], 1
