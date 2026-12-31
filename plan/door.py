@@ -97,15 +97,20 @@ def digest(key: str) -> str:
 
 
 def save(c: dict) -> None:
+    import apart
     import backup
-    f = backup.home() / "config.json"
-    f.parent.mkdir(parents=True, exist_ok=True)
-    for to in (f, f.with_name("config.before.json")):  # the second is read when the first is damaged
-        part = f.with_name(f"config.{secrets.token_hex(4)}.part")
-        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as out:
-            out.write(json.dumps(c, indent=2) + "\n")
-        backup.put(part, to)
+    home = backup.home()
+    home.mkdir(parents=True, exist_ok=True)
+    c, keys = apart.split(c)
+    for name, what in (("keys", keys), ("config", c)):  # the keys first: whoever reads in between finds each in one of the two
+        if name == "keys" and not keys:
+            continue
+        for to in (home / f"{name}.json", home / f"{name}.before.json"):  # the second is read when the first is damaged
+            part = home / f"{name}.{secrets.token_hex(4)}.part"
+            fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                out.write(json.dumps(what, indent=2) + "\n")
+            backup.put(part, to)
 
 
 def new_key(c: dict, name: str, channels: list) -> str:
