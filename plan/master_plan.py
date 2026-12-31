@@ -1249,7 +1249,7 @@ def cmd_parts(args, root: Path) -> int:
             with conn:
                 rules.answer_parts(conn, tid, args.answers, args.by)
             plan_db.render_markdown(conn, root)
-        left = rules.parts_open(conn, tid)
+        left = rules.left_to_say(conn, tid)
         return say({"ok": True, "id": tid, "next": rules.how_to_answer(conn, tid, left, f"`parts {tid}`") if left else "Nothing is missing. " + ("A tool closes it on its next try; still open in two hours: close it with `done`" if any(x["id"] == tid and rules.a_tool(conn, x["who"]) for x in rules.parts_waited(conn)) else f"Close it now, if it is still open: `done {tid}`")})
 
 
