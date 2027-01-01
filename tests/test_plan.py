@@ -328,6 +328,29 @@ class Closing(Case):
             c.execute("update requests set at = ? where id = ?", (at, rid))
         c.close()
 
+    def test_words_written_before_the_question_are_no_answer_although_they_arrive_after_it(self):
+        """Another conversation quotes the owner's message hours later, with the time the chat gives. That time counts, once, also when the message itself comes afterwards."""
+        self.hook("UserPromptSubmit", prompt="add an export button")
+        c = sqlite3.connect(self.root / ".watchpost" / "db.sqlite")
+        with c:
+            c.execute("update plan_meta set value = '2020-01-01T00:00:00Z' where key = 'rules_since'")
+        c.close()
+        t = self.mp("settle", "R-001", "--by", A, "--task", "Export button :: the file downloads")["tasks"][0]
+        self.mp("done", t, "--by", A, *self.PROOF, "--try", "press Export in Safari")
+        at = lambda minutes: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - minutes * 60))
+        was = at(90)
+        cited = lambda mid, when: (f'<coordinator-relay><relay from="coordinator" session="s"><cited id="{mid}" author="user" at="{when}" where="timeline">the export button works great</cited>'
+                                   '<note>see above</note></relay></coordinator-relay>')
+        self.hook("UserPromptSubmit", prompt=cited("cmsg_AAAAm1", was))
+        self.assertEqual(self.db("select id, at, source from requests where id = 'R-002'"), [("R-002", was, "typed")])
+        say = "--words", "the export button works great"
+        self.no("approve", t, "--by", A, "--request", "R-002", *say, says="before you asked")
+        self.hook("UserPromptSubmit", prompt=wake("the export button works great", mid="cmsg_AAAAm1"))
+        self.assertEqual(self.db("select count(*) from requests"), [(2,)])
+        self.hook("UserPromptSubmit", prompt=cited("cmsg_AAAAm2", at(-600)))  # a clock that runs ahead gives nobody a later time
+        self.assertLessEqual(self.db("select at from requests where id = 'R-003'")[0][0], at(0))
+        self.mp("approve", t, "--by", A, "--request", "R-003", *say)
+
     def test_an_agent_cannot_approve_with_an_automated_message(self):
         t = self.ready_task()
         self.mp("done", t, "--by", A, *self.PROOF, "--try", "press Export in Safari")

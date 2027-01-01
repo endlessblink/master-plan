@@ -478,6 +478,9 @@ def record_request(conn, text: str, session: str, source: str = "typed", key: st
         text = text[:4000]
     elif source == "typed" and is_ack(text):
         state = "ack"
+    if str(key or "").startswith("cmsg_") and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z", sent) and conn.execute(
+            "select strftime('%s', ?) - strftime('%s', ?) > 120", (at, sent)).fetchone()[0]:
+        at = f"{sent[:19]}Z"  # it came hours after it was written, such as quoted by another conversation: what was asked in between it does not answer
     rid = next_request_id(conn)
     conn.execute("insert into requests (id, session, source, text, text_hash, at, state) values (?, ?, ?, ?, ?, ?, ?)",
                  (rid, session or "", source, text, digest, at, state))
