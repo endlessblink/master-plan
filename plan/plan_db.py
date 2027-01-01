@@ -1019,6 +1019,8 @@ def waiting_sections(conn: sqlite3.Connection) -> list[str]:
     waits = conn.execute("select a.*, t.title from approvals a join tasks t on t.id = a.task_id order by a.asked_at").fetchall()
     if waits:
         out += [f"## Waiting for you ({len(waits)})", ""] + [f"- **{w['task_id']}** {one_line(w['title'])}. Try: {one_line(w['what_to_try'], 300)}" for w in waits] + [""]
+    if rules.on(conn, "two_each") and (stand := rules.line(conn)):
+        out += [f"## In line: you asked for it and nobody began ({len(stand)})", ""] + [f"- **{x['id']}** {one_line(x['title'])} ({rules.line_says(x)})" for x in stand] + [""]
     looks = rules.waits_for_word(conn)
     if looks:
         out += [f"## Designs that wait for your word ({len(looks)})", ""] + [f"- **{w['task_id']}** {one_line(w['title'])}. {one_line(w['what'], 200)}: {one_line(w['seen_at'], 300)}" for w in looks] + [""]
@@ -1391,6 +1393,8 @@ def do_claim(conn, tasks: Tasks, tid: str, by: str, display: str, why: str, forc
             and now - (l.get("released_at") or 0) < lease_seconds(conn):
         return EXIT_HELD, {"refused": "reserved", "id": tid, "reserved_for": l["reserved_for"],
                            "message": f"refused: {tid} was handed to {l['reserved_for']}; it is free for others after the lease time"}
+    if not force and tasks.db_mode and not tasks.canonical and (held := rules.full(conn, by)) and not rules.goes_first(conn, tid):
+        return EXIT_HELD, rules.stays_in_line(conn, tid, by, held)
     return 0, grant(conn, tasks, t, by, display, why, now, ts, l, forced=force)
 
 
@@ -1467,6 +1471,13 @@ def cmd_next(args, root: Path) -> int:
             print(json.dumps({"ok": False, "none_free": True, "message": "none free: no open task without a holder, a block "
                               "or an open dependency" + (" in this lane" if lane else "")}, ensure_ascii=False))
             return EXIT_NONE_FREE
+        if tasks.db_mode and not tasks.canonical and rules.on(conn, "two_each"):  # what belongs to somebody's work waits for them while they have room
+            theirs = [rules.weight(conn, x)["subject"] for who, in conn.execute("select distinct holder from leases where holder is not null and lower(holder) != lower(?) and expires_at > ?", (args.by, now)).fetchall() if not rules.full(conn, who) for x in rules.in_hand(conn, who)]
+            cands.sort(key=lambda c: (c[0]["id"] in tooled, c[0]["prio"], any(rules.one_subject(rules.weight(conn, c[0]["id"])["subject"], s) for s in theirs), -rules.points(conn, c[0]["id"])))
+            if held := rules.full(conn, args.by):
+                if not (urgent := [c for c in cands if rules.goes_first(conn, c[0]["id"])]):
+                    return finish(EXIT_HELD, rules.stays_in_line(conn, cands[0][0]["id"], args.by, held))
+                cands = urgent
         t, l = cands[0]
         out = grant(conn, tasks, t, args.by, args.display, args.why or "next free task", now, ts, l)
         if tasks.db_mode:

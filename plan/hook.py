@@ -430,9 +430,14 @@ def context(event: str, text: str) -> None:
 def settle_how(conn, t: str, me: str) -> str:
     """Said whole once, when a conversation starts; after that only the numbers are."""
     import rules
+    two = rules.on(conn, "two_each")
     how = ("--link <the id of its task in this project's own list> (repeat; write the task there first)" if rules.meta(conn, "messages_only") == "on" else
            "one --task \"title :: how we know it is done\" for each separate thing asked, --link T-… when it has a task, --again T-… when the same problem is back after it was done, "
            "or --did \"title :: what was done :: how you checked\" for something small you did already")
+    if two:
+        how = how.replace("how we know it is done\"", f"how we know it is done :: {rules.HOW_TO_WEIGH}\"", 1) + (
+            " (after the second :: a subject of two or three words, the same words for tasks that belong together, then only what is true of it"
+            + (f"; subjects in use: {', '.join(said)}" if (said := rules.subjects(conn)) else "") + ")")
     return ("What the owner asks to have done is a task; a question is answered. When you cannot tell which, ask them, with the tool that asks with buttons if you have one. "
             f"To settle: {t} settle R-… --by {me or '…'} with {how}, --answered \"…\" --no-work for a question that leaves nothing to do, or --nothing \"why\". Messages with the same answer go in one command: settle R-… R-… . Refused although you are right: add --because \"…\"; a message that lists several things: --covers \"…\". "
             "Do not give it a step of its own: --answered and --link go in the same step as your last command or your post to the owner; --nothing goes earlier, since it returns a line you have to tell them.")
