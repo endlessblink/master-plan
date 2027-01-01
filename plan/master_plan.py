@@ -18,6 +18,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import backup
+import failures
 import importer
 import plan_db
 import rules
@@ -994,8 +995,9 @@ def cmd_stopped(args, root: Path) -> int:
     """No agent needed. The owner's work that began and stands, in this list or in all the lists kept here; `--all` also leaves it in a file for the daily line."""
     import shared
     lists = {str(Path(r)): None for r in (config().get("channels") or {}).values()} if args.all else {str(root): None}
-    found, unread, stand = [], [], []
+    found, unread, stand, took = [], [], [], {}
     for r in map(Path, lists):
+        began = time.monotonic()
         try:
             with plan_db.open_db(r) as conn:
                 if rules.rules_on(conn) and rules.on(conn, "goes_on"):
@@ -1010,6 +1012,7 @@ def cmd_stopped(args, root: Path) -> int:
                         with conn:
                             rules.note_stops(conn, stands)
                     found += [{"list": r.name, **{k: v for k, v in x.items() if not (hide and k in ("title", "note"))}} for x in stands]
+            took[str(r)] = time.monotonic() - began
         except Exception as e:  # one list that cannot be read must not hide the others, and must not look like a quiet one
             unread.append({"list": r.name, "why": f"{type(e).__name__}: {e}"[:200]})
     out = {"ok": not unread, "at": rules.now_iso(), "stopped": found, "in_line": stand, "not_read": unread}
@@ -1018,8 +1021,14 @@ def cmd_stopped(args, root: Path) -> int:
         new = f.with_suffix(f".{os.getpid()}.new")
         new.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
         os.replace(new, f)
+        try:  # what fails is looked for after this is safe, and never takes it down
+            conf = config().get("failures")
+            if conf:
+                out["failures"] = {k: v for k, v in failures.run(conf, unread, took).items() if k != "known"}
+        except Exception as e:
+            out["failures"] = {"why": f"{type(e).__name__}: {e}"[:200]}
     say(out)
-    return 1 if unread else 0
+    return 1 if unread or "why" in out.get("failures", {}) else 0
 
 
 def cmd_codex_cloud(args, root: Path) -> int:
@@ -1905,6 +1914,12 @@ def add_commands(sub) -> None:
     p.add_argument("--minutes", type=int, default=rules.STOPPED)
     p.add_argument("--count", type=int, metavar="DAYS", help="how often work stopped in these days, and what became of it")
     p.set_defaults(fn=cmd_stopped)
+    p = sub.add_parser("failures", help="What worked and fails now, and what is watched; the reports of a project are read every time `stopped --all` runs")
+    p.add_argument("--from", dest="place", metavar="FOLDER", help="read the reports of this project here")
+    p.add_argument("--own", action="store_true", help="this list also gets Master Plan's own failures")
+    p.add_argument("--door", metavar="URL", help="with --own: the door has to answer here")
+    p.add_argument("--stop", action="store_true", help="read no reports for this list any more")
+    p.set_defaults(fn=failures.cmd_failures)
 
     p = sub.add_parser("codex-cloud", help="Put in this project what makes Codex cloud tasks, which run no hooks, record what was asked")
     p.set_defaults(fn=cmd_codex_cloud)
