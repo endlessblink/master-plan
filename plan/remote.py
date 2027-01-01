@@ -24,6 +24,7 @@ import backup
 
 HOOK_FIELDS = ("hook_event_name", "session_id", "prompt", "user_prompt", "turn_id", "agent_id", "stop_hook_active", "source", "shows", "took", "posted", "ended_with", "spoke", "said", "chose")
 TIMEOUT = float(os.environ.get("MASTER_PLAN_HOOK_WAIT") or 8)  # the program ends a hook after 20 s; the tests give a slow computer more
+HEAVY = 200_000  # letters; a kept message this long may need more than one wait, so it goes after the others
 LONGEST = 4_000_000  # letters of one message; the server takes no more than this in one request
 
 
@@ -127,6 +128,10 @@ def joined(outs: list) -> str:
     return json.dumps(last, ensure_ascii=False)
 
 
+def heavy(row: dict) -> bool:
+    return len(str(row.get("prompt") or row.get("user_prompt") or "")) > HEAVY
+
+
 def words(row: dict) -> list:
     """What the owner said in a kept event, short enough to repeat."""
     import hook
@@ -195,7 +200,7 @@ def hook(p: dict, tool: str) -> None:
         if outage:
             outage = outage + [{"late": w} for w in words(row)]
     try:
-        for row in [r for r in rows if r.get("tries", 0) < 3]:  # in order, so the first message of the conversation is the one that names its project
+        for row in [r for r in rows if r.get("tries", 0) < 3 and not heavy(r)]:  # in order, so the first message of the conversation is the one that names its project
             if time.monotonic() > until or len(held) > 1 and not sent_one:
                 break
             try:
@@ -209,13 +214,14 @@ def hook(p: dict, tool: str) -> None:
     except Unreachable as e:
         failed = str(e)
     if not failed:
-        for row in [r for r in rows if r.get("tries", 0) >= 3]:
+        for row in [r for r in rows if r.get("tries", 0) >= 3 or heavy(r)]:
             if time.monotonic() > until:
                 break
             try:
                 send(row)
-            except Unreachable:
-                held.append(row)
+            except Unreachable as e:
+                if isinstance(e, Refusing) or row.get("tries", 0) >= 3:  # a huge one that was only too slow stays as it is, for the next step
+                    held.append(row)
         out = joined([*before, out]) if event == "UserPromptSubmit" else out
     tried = [{**r, "tries": r.get("tries", 0) + 1} for r in held if sent_one]
     stuck = [r for r in tried if r["tries"] >= 3]

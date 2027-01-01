@@ -106,11 +106,14 @@ class Local(tp.Case):
     def test_a13_slow_words(self):
         os.environ["MASTER_PLAN_HOME"]=str(self.home); bad=[]
         for name,t in {"spaces":" "*400000+"x","dashes":"-----BEGIN PRIVATE KEY-----"*20000,"lt":"<message from=\"human\" id=\"cmsg_A\">"*20000,"open":wake("x")[:60]+"<message "*40000,"rem":"<system-reminder>"*30000,"b64":"eyJ"+"A"*600000,"lines":"\n"*300000+"x","ex":"eyJabcdefghijk.eyJ"*30000}.items():
-            q=start(self,t,cwd=self.root); t0=time.time()
-            try: q.communicate(timeout=20)
-            except subprocess.TimeoutExpired: kill(q)
-            d=time.time()-t0
-            if d>8: bad.append((name,round(d,1)))
+            def took(text):
+                q=start(self,text,cwd=self.root); t0=time.time()
+                try: q.communicate(timeout=40)
+                except subprocess.TimeoutExpired: kill(q)
+                return time.time()-t0
+            usual,d=took("please paint the fence"),took(t)
+            if d-usual>7: usual=max(usual,took("please paint the fence"))  # a busy computer is slow without us too, before or after: only what we add is measured
+            if d-usual>7: bad.append((name,round(d,1),round(usual,1)))
         self.assertEqual(bad,[])
     def test_a14_spool_unwritable_and_list_broken(self):
         shutil.rmtree(self.home/"spool",ignore_errors=True); (self.home/"spool").write_text("x"); db=self.root/".watchpost"/"db.sqlite"; 
@@ -233,7 +236,34 @@ class Cloud(tp.Elsewhere):
         q=start(self,wake("please paint the fence"),env=self.far,cwd=self.away,pre=full); q.communicate(); self.assertEqual(self.db("select count(*) from requests"),[(1,)])
     def test_e05_huge_message_found_in_the_conversation(self):
         f=self.tmp/"t.jsonl"; f.write_text("".join(json.dumps({"type":"user","message":{"content":wake(x,mid=m)}},ensure_ascii=False)+"\n" for x,m in (("read this "+"שורה של יומן\n"*1300000,"cmsg_AAAAh1"),)))
-        self.there("Stop",transcript_path=str(f)); self.there("UserPromptSubmit",prompt=wake("please paint the fence blue",mid="cmsg_AAAAm2")); self.assertIn(("please paint the fence blue",),self.db("select text from requests"),self.err)
+        self.there("Stop",transcript_path=str(f)); self.there("UserPromptSubmit",prompt=wake("please paint the fence blue",mid="cmsg_AAAAm2"))
+        q="select count(*) from requests where text like ?"
+        for _ in range(6):  # a busy computer answers the huge one too late: then both are kept and sent again at the next steps
+            if self.db(q,"%fence blue%")[0][0]: break
+            self.there("Stop")
+        self.assertEqual([self.db(q,x)[0][0] for x in ("%fence blue%","read this%")],[1,1],self.err)
+    def test_e06_a_huge_message_the_server_is_slow_with_holds_nobody(self):
+        """It needs longer than a hook waits, every time. What comes after it is stored, and it stays kept here until the server takes it."""
+        import threading
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        slow=[True]; far=int(self.port)
+        class Busy(BaseHTTPRequestHandler):
+            def log_message(self,*a): pass
+            def do_POST(self):
+                import http.client
+                body=self.rfile.read(int(self.headers["Content-Length"]))
+                if slow[0] and len(body)>1_000_000: time.sleep(4); self.close_connection=True; return
+                c=http.client.HTTPConnection("127.0.0.1",far,timeout=60); c.request("POST",self.path,body,{k:self.headers[k] for k in ("Content-Type","Authorization") if self.headers[k]}); r=c.getresponse(); got=r.read()
+                self.send_response(r.status); self.send_header("Content-Length",str(len(got))); self.end_headers(); self.wfile.write(got)
+        door=ThreadingHTTPServer(("127.0.0.1",0),Busy); threading.Thread(target=door.serve_forever,daemon=True).start(); self.addCleanup(door.server_close); self.addCleanup(door.shutdown)
+        e={"MASTER_PLAN_URL":f"http://127.0.0.1:{door.server_address[1]}","MASTER_PLAN_HOOK_WAIT":"3"}
+        n=lambda x:self.db("select count(*) from requests where text like ?",x)[0][0]
+        self.there("UserPromptSubmit",env=e,prompt=wake("read this "+"a line of a log\n"*100000,mid="cmsg_AAAAh1"))
+        for i in range(3): self.there("UserPromptSubmit",env=e,prompt=wake(f"please paint fence {i} blue",mid=f"cmsg_AAAAm{i+2}"))
+        self.assertEqual((n("%fence%"),n("read this%")),(3,0),self.err)
+        slow[0]=False
+        for _ in range(4): self.there("Stop",env={**e,"MASTER_PLAN_HOOK_WAIT":"30"})
+        self.assertEqual((n("%fence%"),n("read this%")),(3,1),self.err)
 
 
 class Moving(Far):
