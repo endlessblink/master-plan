@@ -36,6 +36,7 @@ RULES = {
     "approval": "a change the owner can see waits for the owner's own words (off unless it is switched on)",
     "status_line": "an agent says in one short line which task it took, or finished and what was done",
     "offer": "an agent that finished a task is offered one the owner asked for and nobody took",
+    "two_each": "an agent holds two tasks at a time and the rest stand in line, in an order, where the owner sees them (off unless it is switched on)",
     "goes_on": "work the owner asked for that began and whose conversation went silent is found, said to a conversation that is awake, and to the owner once a day",
     "yours_or_free": "an agent that opened a task and works on without taking it is asked once whether it is its own, finished already, or free",
     "design_waits": "a task whose design was shown to the owner waits for their word, is not built meanwhile, and is shown to them again when they are silent for long",
@@ -45,7 +46,7 @@ RULES = {
     "backup": "a copy after every write and a checked copy every day, outside the project",
 }
 
-OPT_IN = {"approval"}  # a checked task closes and the owner is told what came out; if it is not good, the same task is opened again
+OPT_IN = {"approval", "two_each"}  # a checked task closes and the owner is told what came out; if it is not good, the same task is opened again
 
 SCHEMA = """
 create table if not exists requests (
@@ -1331,31 +1332,147 @@ def changed_for(conn, by: str, at_end: bool = False) -> list[str]:
     return out
 
 
+EACH = 2  # tasks in one pair of hands; what waits with a word why (`touch --for`) is not counted
+SIZES = {"s": "S", "small": "S", "קטן": "S", "קטנה": "S", "m": "M", "medium": "M", "בינוני": "M", "בינונית": "M", "l": "L", "large": "L", "גדול": "L", "גדולה": "L"}
+WEIGHED = re.compile(r"subject: (.*?); size: ([SML]?); (risky|not risky)$", re.S)
+HOW_TO_WEIGH = "subject, S or M or L, urgent, risky, after T-…"
+
+
+def read_weight(text: str) -> dict:
+    """What the agent that sorts a message adds to each task: a subject in a few words, and whichever of these it knows: its size, urgent, risky, after another task."""
+    out = {"subject": "", "size": "", "urgent": False, "risky": False, "after": []}
+    for x in (x.strip() for x in re.split(r"[,;|/]", text)):
+        low = x.casefold()
+        if low in SIZES:
+            out["size"] = SIZES[low]
+        elif low in ("urgent", "דחוף", "דחופה"):
+            out["urgent"] = True
+        elif low in ("risky", "risk", "מסוכן", "מסוכנת"):
+            out["risky"] = True
+        elif m := re.fullmatch(r"(?:after|אחרי)\s+([A-Z]+-\d+)", x, re.I):
+            out["after"].append(m[1].upper())
+        elif x and not out["subject"]:
+            out["subject"] = " ".join(x.split())[:60]
+    return out
+
+
+def keep_weight(conn, tid: str, w: dict, by: str) -> None:
+    event(conn, tid, "weigh", None, None, by, f"subject: {w['subject']}; size: {w['size']}; {'risky' if w['risky'] else 'not risky'}")
+
+
+def weight(conn, tid: str) -> dict:
+    """The last that was written of it. With nothing written, tasks of one message have one subject."""
+    r = conn.execute("select reason from plan_events where task_id = ? and action = 'weigh' order by id desc limit 1", (tid,)).fetchone()
+    m = WEIGHED.match(r[0]) if r else None
+    said = m[1] if m else ""
+    if not said and (r := conn.execute("select q.request_id from request_tasks q join requests r on r.id = q.request_id where q.task_id = ? and r.source in ('typed', 'reported') order by r.at limit 1", (tid,)).fetchone()):
+        said = r[0]
+    return {"subject": said, "size": m[2] if m else "", "risky": bool(m and m[3] == "risky")}
+
+
+def points(conn, tid: str) -> int:
+    """After the priority: what others wait for, then what is risky, then what is small."""
+    w = weight(conn, tid)
+    others = conn.execute("select count(*) from deps d join tasks t on t.id = d.task_id where d.depends_on = ? and t.status in ('open', 'in_progress', 'blocked')", (tid,)).fetchone()[0]
+    return 4 * min(others, 2) + 2 * w["risky"] + {"S": 1, "L": -1}.get(w["size"], 0)
+
+
+def one_subject(a: str, b: str) -> bool:
+    x, y = subject(a), subject(b)
+    return bool(a and b) and (a.casefold() == b.casefold() or bool(x and y) and (x <= y or y <= x))
+
+
+def subjects(conn, limit: int = 8) -> list:
+    """Those of the tasks that are still open, so that the next one on the same thing gets the same words."""
+    seen = {}
+    for r in conn.execute("select e.reason from plan_events e join tasks t on t.id = e.task_id where e.action = 'weigh' and t.status in ('open', 'in_progress', 'blocked') order by e.id desc limit 60"):
+        if (m := WEIGHED.match(r[0])) and m[1]:
+            seen.setdefault(m[1].casefold(), m[1])
+    return list(seen.values())[:limit]
+
+
+def in_hand(conn, me: str) -> list:
+    """What this agent holds now and works on."""
+    import plan_db
+    rows = conn.execute("select l.task_id from leases l join tasks t on t.id = l.task_id where lower(l.holder) = lower(?) and t.status = 'in_progress' and t.archived_at is null "
+                        "and not exists (select 1 from plan_meta m where m.key = 'waits.' || t.id and m.value > ?) order by l.claimed_at", ((me or "").strip(), now_iso())).fetchall()
+    return [r[0] for r in rows if (plan_db.lease_of(conn, r[0]) or {}).get("state") == "live"]
+
+
+def full(conn, me: str) -> list:
+    """The tasks that leave no room for another one; nothing when there is room. Never a person, who takes what they like."""
+    if not on(conn, "two_each") or not me or me.startswith("person:"):
+        return []
+    held = in_hand(conn, me)
+    return held if len(held) >= EACH else []
+
+
+def goes_first(conn, tid: str) -> bool:
+    """Urgent, and the owner asked for it: that never waits for a free hand. What a tool calls urgent does."""
+    return asked_for(conn, tid) and conn.execute("select priority from tasks where id = ?", (tid,)).fetchone()[0] in ("critical", "high")
+
+
+def stays_in_line(conn, tid: str, me: str, held: list) -> dict:
+    """A third task is not taken, and nothing is taken away: it stands in line with its place, and the owner hears that it does."""
+    import plan_db
+    with conn:
+        if first := mark(conn, me, f"queued:{tid}") == 1:
+            event(conn, tid, "queued", None, None, me, f"stands in line: {me} works on {', '.join(held)}")
+    if first and asked_for(conn, tid):
+        say_status(conn, "queued", [tid], me)
+    return {"refused": "in_line", "id": tid, "you_hold": held,
+            "message": f"{tid} stays in line and is not lost: you hold " + ", ".join(f'{x} "{plan_db.one_line(title_of(conn, x), 60)}"' for x in held) + f", and an agent holds {EACH} at a time. Go on with those; "
+                       f"when one is finished you are offered the next, and a free agent may take {tid} before. One you have not begun can go back to the line: `release`. "
+                       f"The owner wrote that {tid} comes first: `edit {tid} --priority P1 --why \"their words\"`, then claim it"}
+
+
+def line(conn) -> list:
+    """What the owner asked for and nobody has begun, or what was put back, in the order it is offered."""
+    rows = conn.execute("select t.id, t.title, t.priority, t.created_at from tasks t where t.status = 'open' and t.archived_at is null "
+                        "and exists (select 1 from request_tasks q join requests r on r.id = q.request_id where q.task_id = t.id and r.source in ('typed', 'reported')) "
+                        "and not exists (select 1 from approvals a where a.task_id = t.id) and not exists (select 1 from shown s where s.task_id = t.id and s.answer is null) "
+                        "and not exists (select 1 from leases l where l.task_id = t.id and l.holder is not null)").fetchall()
+    order = {"critical": 0, "high": 1, "normal": 2, "low": 3}
+    out = [{"id": r["id"], "title": r["title"], "since": r["created_at"], "after": open_deps(conn, r["id"]), "first": r["priority"] in ("critical", "high"), "place": (order.get(r["priority"], 2), -points(conn, r["id"]))} for r in rows]
+    return sorted(out, key=lambda x: (bool(x["after"]), *x["place"], x["since"]))
+
+
+def line_says(x: dict) -> str:
+    return f"since {x['since'][:10]}" + (", urgent" if x["first"] else "") + (f", after {', '.join(x['after'])}" if x["after"] else "")
+
+
 OFFERS = 3  # to that many conversations; after that it is for the owner to say
 
 
 def offer(conn, by: str, after: str) -> dict | None:
     """One task of the owner that nobody took, for an agent that has just finished one: what is most like it first, then the most urgent, then the oldest.
     Never one that waits for something, and none that may be a copy of another."""
+    if full(conn, by):
+        return None
     rows = conn.execute("select t.id, t.title, t.priority, t.created_at, coalesce(d.done_when, '') done_when from tasks t left join task_details d on d.task_id = t.id where t.status = 'open' and t.archived_at is null and t.id != ? "
                         "and exists (select 1 from request_tasks q join requests r on r.id = q.request_id where q.task_id = t.id and r.source in ('typed', 'reported')) "
                         "and not exists (select 1 from approvals a where a.task_id = t.id) and not exists (select 1 from leases l where l.task_id = t.id and l.holder is not null) "
                         "and not exists (select 1 from plan_events e where e.task_id = t.id and (e.action = 'claim' or e.new_status in ('in_progress', 'blocked')) "
                         "and e.id > coalesce((select max(w.id) from plan_events w where w.task_id = t.id and w.action = 'word'), 0)) "
-                        "and t.created_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes') "
+                        "and (t.created_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes') or exists (select 1 from plan_events w where w.task_id = t.id and w.action = 'queued')) "
                         "and (select count(*) from gate_blocks g where g.what = 'offer:' || t.id) < ? and not exists (select 1 from gate_blocks g where g.what = 'offer:' || t.id and g.session = ?)", (after, OFFERS, by)).fetchall()
-    twins = {c["id"] for c in copies(conn, 100)} if rows else set()
-    rows = [r for r in rows if r["id"] not in twins and not open_deps(conn, r["id"]) and not open_children(conn, r["id"])]
+    twins = {c["id"]: c["near"] for c in copies(conn, 100)} if rows else {}
+    lined = on(conn, "two_each")  # there one that may be a copy is offered too, with a word: it would stand in line for good
+    rows = [r for r in rows if (lined or r["id"] not in twins) and not open_deps(conn, r["id"]) and not open_children(conn, r["id"])]
     if not rows:
         return None
     about = subject(f"{title_of(conn, after)} {details(conn, after)['done_when']}")
     order = {"critical": 0, "high": 1, "normal": 2, "low": 3}
     near = lambda r: sum(share_a_word({w}, subject(f"{r['title']} {r['done_when']}")) for w in about)
     best = min(rows, key=lambda r: (-min(near(r), 3), order.get(r["priority"], 2), r["created_at"]))
+    if lined:  # urgent, then what belongs to what it has just done, then by the order of the line
+        was = weight(conn, after)["subject"]
+        best = min(rows, key=lambda r: (r["priority"] not in ("critical", "high"), not one_subject(was, weight(conn, r["id"])["subject"]), order.get(r["priority"], 2), -points(conn, r["id"]), -min(near(r), 3), r["created_at"]))
     mark(conn, by, f"offer:{best['id']}")
     mark(conn, by, f"after:{after}")
     return {"id": best["id"], "title": best["title"], "say": "Nobody took this one, and the owner asked for it. When nothing else is asked of you here, claim it and do it; the claim gives you the line to tell the owner. "
-            "Leave it when it does not fit this conversation, or when it needs the owner's yes, their money or something only they have."}
+            "Leave it when it does not fit this conversation, or when it needs the owner's yes, their money or something only they have."
+            + (f" Look first at {', '.join(x['id'] for x in twins[best['id']][:3])}: it may be the same thing under another name. If it is: `same {best['id']} <that one> --why \"…\"`." if best["id"] in twins else "")}
 
 
 def offer_after(conn, by: str) -> dict | None:
@@ -1457,11 +1574,13 @@ def stopped_lines(conn, me: str, folder: Path) -> str:
         set_meta(conn, "stopped_said", now_iso())
         return f"Master Plan: the program that finds stopped work has not run since {found['at'][:16]} UTC, so nobody knows whether something stands. Tell the owner this in one line."
     rows = [x for x in found["stopped"] if x["minutes"] >= LONG]
-    if not rows and not found.get("not_read"):
+    stand = found.get("in_line") or []
+    if not rows and not found.get("not_read") and not stand:
         return ""
     set_meta(conn, "stopped_said", now_iso())
-    return ("Master Plan, once a day: work the owner asked for stands, and it did not go on by itself. Say it to the owner in one short message, one line for all, in their language, with what you know of why:\n"
+    return ("Master Plan, once a day: work the owner asked for stands, and it did not go on by itself, or it waits in line since yesterday or longer. Say it to the owner in one short message, one line for all, in their language, with what you know of why:\n"
             + "\n".join(f"- {x['list']} {x['id']}" + (f" \"{x['title']}\"" if x.get("title") else "") + f", silent for {x['minutes'] // 60} hours" for x in rows[:12]) + (f"\nand {len(rows) - 12} more" if len(rows) > 12 else "")
+            + "\n" * bool(rows and stand) + "\n".join(f"- {x['list']}: in line, nobody began: {', '.join(x['ids'][:5])}" + (f" and {len(x['ids']) - 5} more" if len(x["ids"]) > 5 else "") + f", the longest since {x['since'][:10]}" for x in stand)
             + "".join(f"\n- the list {x['list']} could not be read" for x in found.get("not_read") or []))
 
 
@@ -2034,7 +2153,7 @@ def not_told(conn, e) -> bool:
 SAY_IT = ("In your next message to the owner, not in one of its own, as it is, on a line of its own (and until then at the top of your progress checklist; "
           "if a coordinator writes to the owner for you, in your next note to it, to be passed on):\n")
 SAID = {"opened": ("📌", "נרשמה, עוד לא התחילה", "written down, not started yet"), "took": ("📌", "אני על זה", "I'm on it"),
-        "reopened": ("📌", "נפתחה מחדש", "opened again"), "finished": ("✅", "הסתיימה", "finished")}
+        "queued": ("📌", "בתור, עוד לא התחילה", "in line, not started yet"), "reopened": ("📌", "נפתחה מחדש", "opened again"), "finished": ("✅", "הסתיימה", "finished")}
 
 
 def hebrew(conn) -> bool:
@@ -2108,11 +2227,11 @@ def yours_or_free(conn, me: str, t: str) -> str:
     """Tasks this conversation opened from the owner's words some minutes ago and that nobody ever took, while it goes on working. Asked once for each,
     with what a step gives back anyway: work goes on under such a task, or is finished and told, and the list shows it as free for the next agent."""
     import plan_db
-    if not on(conn, "yours_or_free"):
+    if not on(conn, "yours_or_free") or full(conn, me):
         return ""
     rows = conn.execute("select t.id, t.title from tasks t where t.status = 'open' and t.archived_at is null and exists (select 1 from plan_events e where e.task_id = t.id and e.action = 'add' and e.agent = ? "
                         "and e.reason like 'from R-%' and cast(strftime('%s', e.at) as integer) between cast(strftime('%s','now') as integer) - 86400 and cast(strftime('%s','now') as integer) - 180) "
-                        "and not exists (select 1 from plan_events e where e.task_id = t.id and e.action in ('claim', 'release', 'shown')) order by t.rowid", (me,)).fetchall()
+                        "and not exists (select 1 from plan_events e where e.task_id = t.id and e.action in ('claim', 'release', 'shown', 'queued')) order by t.rowid", (me,)).fetchall()
     rows = [r for r in rows if mark(conn, me, f"yours:{r[0]}") == 1]
     return ("Master Plan: you opened " + "; ".join(f"{r[0]} \"{plan_db.one_line(r[1], 80)}\"" for r in rows[:4]) + " and nobody took it. For each: "
             f"you are on it: `{t} claim T-… --by {me}`. It is finished and the owner was told: claim it, then `done`. "

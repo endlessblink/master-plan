@@ -100,7 +100,7 @@ def cmd_install(args, root: Path) -> int:
     if got["state"] == "ready":
         if str(root) in (master_plan.config().get("off") or []):
             raise Refused("refused: Master Plan was turned off here before. `start` brings the list back.")
-        argv = ["--cwd", str(root), "start", "--only", *(r for r in rules.RULES if r not in WITH_BOARD)]
+        argv = ["--cwd", str(root), "start", "--only", *(r for r in rules.RULES if r not in WITH_BOARD and r not in rules.OPT_IN)]
         keep, sys.stdout = sys.stdout, open(os.devnull, "w", encoding="utf-8")
         try:
             code = plan_db.main([*argv, *(["--by", args.by] if args.by else [])])

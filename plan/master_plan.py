@@ -576,7 +576,7 @@ def cmd_task(args, root: Path) -> int:
                 else:
                     rules.settle_request(conn, r["id"], args.by, [tid], None, None, "added one by one with task --request")
         if r and not args.key:
-            rules.say_status(conn, "opened", [tid], args.by)
+            rules.say_status(conn, "queued" if rules.full(conn, args.by) else "opened", [tid], args.by)
         plan_db.render_markdown(conn, root)
     out = {"ok": True, "id": tid, **({"message": left} if left else {}), **({"look": near} if near else {})}
     if not args.done_when.strip():
@@ -609,6 +609,11 @@ def cmd_edit(args, root: Path) -> int:
                 conn.execute("insert or ignore into deps (task_id, depends_on) values (?, ?)", (args.id, d))
             if args.after or args.parent:
                 rules.fits_in(conn, args.id, args.parent)
+            if args.weigh:
+                heavy = rules.read_weight(args.weigh)
+                rules.keep_weight(conn, args.id, heavy, args.by)
+                if heavy["urgent"] and not args.priority and t["priority"] in ("normal", "low"):
+                    conn.execute("update tasks set priority = 'high' where id = ?", (args.id,))
             for d in args.not_after:
                 conn.execute("delete from deps where task_id = ? and depends_on = ?", (args.id, d))
             status = t["status"]
@@ -989,7 +994,7 @@ def cmd_stopped(args, root: Path) -> int:
     """No agent needed. The owner's work that began and stands, in this list or in all the lists kept here; `--all` also leaves it in a file for the daily line."""
     import shared
     lists = {str(Path(r)): None for r in (config().get("channels") or {}).values()} if args.all else {str(root): None}
-    found, unread = [], []
+    found, unread, stand = [], [], []
     for r in map(Path, lists):
         try:
             with plan_db.open_db(r) as conn:
@@ -999,13 +1004,15 @@ def cmd_stopped(args, root: Path) -> int:
                         found.append({"list": r.name, **rules.count_stops(conn, args.count)})
                         continue
                     stands = rules.stopped(conn, args.minutes)
+                    if rules.on(conn, "two_each") and (old := [x for x in rules.line(conn) if x["since"] < plan_db.iso_of(plan_db.now_s() - 86400)]):
+                        stand.append({"list": r.name, "ids": [x["id"] for x in old], "since": min(x["since"] for x in old)})
                     if args.all and not shared.link(r):  # the history is written where the list lives
                         with conn:
                             rules.note_stops(conn, stands)
                     found += [{"list": r.name, **{k: v for k, v in x.items() if not (hide and k in ("title", "note"))}} for x in stands]
         except Exception as e:  # one list that cannot be read must not hide the others, and must not look like a quiet one
             unread.append({"list": r.name, "why": f"{type(e).__name__}: {e}"[:200]})
-    out = {"ok": not unread, "at": rules.now_iso(), "stopped": found, "not_read": unread}
+    out = {"ok": not unread, "at": rules.now_iso(), "stopped": found, "in_line": stand, "not_read": unread}
     if args.all and not args.count:
         f = backup.home() / "stopped.json"
         new = f.with_suffix(f".{os.getpid()}.new")
@@ -1207,6 +1214,10 @@ def cmd_settle(args, root: Path) -> int:
                 raise Refused("refused: --like goes with one --task, the new one")
             for spec in args.task:
                 title, _, done = spec.partition("::")
+                heavy = None
+                if rules.on(conn, "two_each"):
+                    done, _, more = done.partition("::")
+                    heavy = rules.read_weight(more)
                 if done.strip() and not rules.says_something(done):
                     raise Refused(f"refused: the done line \"{done.strip()}\" is too short to check. Say in a few words what will be true or seen when \"{title.strip()}\" is done")
                 if not done.strip():
@@ -1215,8 +1226,11 @@ def cmd_settle(args, root: Path) -> int:
                     ids.append(had)
                     continue
                 if not args.because and not args.like and rules.on(conn, "settle_fits"):
-                    near.append(rules.check_new(conn, r, spec.replace("::", " "), r["at"], ids, args.by))
-                ids.append(fresh := create_task(conn, title, args.by, f"from {r['id']}", done_when=done.strip(), priority=args.priority, key=args.key or "", like=args.like or ""))
+                    near.append(rules.check_new(conn, r, f"{title} {done}", r["at"], ids, args.by))
+                ids.append(fresh := create_task(conn, title, args.by, f"from {r['id']}", done_when=done.strip(), priority="P1" if heavy and heavy["urgent"] and args.priority in ("P2", "P3") else args.priority,
+                                                key=args.key or "", like=args.like or "", deps=heavy["after"] if heavy else None))
+                if heavy and (heavy["subject"] or heavy["size"] or heavy["risky"]):
+                    rules.keep_weight(conn, fresh, heavy, args.by)
                 written += [fresh] * (not args.key)
             did = [finish_task(conn, spec, args.by, r) for spec in args.did]
             ids += did
@@ -1230,7 +1244,7 @@ def cmd_settle(args, root: Path) -> int:
                 conn.execute("update tasks set status = 'open', closed_at = null, updated_at = ? where id = ?", (plan_db.now_iso(), x))
                 rules.event(conn, x, "status", was, "open", args.by, f"the owner wrote that it is not right ({r['id']}): \"{plan_db.one_line(r['text'], 300)}\"")
                 conn.execute("delete from gate_blocks where what in (?, ?)", (f"said:finished:{x}", f"said:reopened:{x}"))
-        rules.say_status(conn, "opened", written, args.by)
+        rules.say_status(conn, "queued" if rules.full(conn, args.by) else "opened", written, args.by)
         rules.say_status(conn, "reopened", again, args.by)
         for x in did:
             rules.say_status(conn, "finished", [x], args.by, unasked=True)
@@ -1392,9 +1406,14 @@ def overview(conn, me: str = "", limit: int = 6) -> list[str]:
         why = "select reason from plan_events where task_id = ? and (action = 'note' or new_status = 'blocked') and coalesce(reason, '') != '' order by id desc limit 1"
         out += [f"- {b[0]} {line(b[1], 80)}" + (f": {line(note[0], 160)}" if (note := conn.execute(why, (b[0],)).fetchone()) else "") for b in stuck[:limit]]
         out += [f"- and {len(stuck) - limit} more in MASTER_PLAN.md"] if len(stuck) > limit else []
+    if stand := rules.line(conn) if rules.on(conn, "two_each") else []:
+        out.append(f"In line: the owner asked for it and nobody began, first in line first ({len(stand)}). An agent holds {rules.EACH} at a time; a free one takes the next with `next`:")
+        out += [f"- {x['id']} {line(x['title'], 80)} ({rules.line_says(x)})" for x in stand[:limit]]
+        out += [f"- and {len(stand) - limit} more"] if len(stand) > limit else []
     rows = conn.execute(f"select id, title, priority, {plan_db.by_priority(conn)} from tasks where status = 'open' and archived_at is null order by {plan_db.by_priority(conn)}, id_order(id)").fetchall()
+    rows = [r for r in rows if r[0] not in {x["id"] for x in stand}]
     if rows:
-        out.append(f"Open ({len(rows)}), most important first:")
+        out.append(f"Open{' besides these' * bool(stand)} ({len(rows)}), most important first:")
         out += [f"- {r[0]}{' P0' if r[3] == 0 else ''} {line(r[1], 100)}" for r in rows[:limit]]
         out += [f"- and {len(rows) - limit} more in MASTER_PLAN.md"] if len(rows) > limit else []
     if tooled := [r for r in rows if r[3] >= 10]:
@@ -1849,6 +1868,7 @@ def add_commands(sub) -> None:
     p.add_argument("id")
     p.add_argument("--title")
     fields(p, False)
+    p.add_argument("--weigh", metavar=f"\"{rules.HOW_TO_WEIGH}\"", help="what it is about, and how big, urgent or risky it is: that is its place in the line")
     p.add_argument("--not-after", action="append", default=[], help="no longer has to wait for this task")
     by(p)
     p.add_argument("--why", required=True)

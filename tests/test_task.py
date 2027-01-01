@@ -1034,6 +1034,86 @@ class Task(Case):
         t = self.ready_task("Something else")
         self.assertNotIn("next_for_you", self.mp("done", t, *self.PROOF, *self.HIDDEN, "--by", A), "the same one is not offered twice to the same agent, and an agent's own idea never")
 
+    def two_each(self):
+        self.write("insert or replace into plan_meta (key, value) values ('rule.two_each', 'on')")
+
+    def asked_tasks(self, *specs):
+        self.mp("settle", self.ask("please: " + ", ".join(x.split(" ::")[0] for x in specs)), "--by", A, *(y for x in specs for y in ("--task", x)))
+
+    def test_a_third_task_stays_in_line_and_is_seen_there(self):
+        self.asked_tasks("Paint the fence blue :: the fence is blue", "Fix the kitchen tap :: no drop falls", "Sweep the roof :: the roof is clean", "Buy new chairs :: four chairs stand there")
+        for t in ("T-001", "T-002", "T-003"):  # without the rule everything is as it was
+            self.mp("claim", t, "--by", A)
+        self.two_each()
+        self.assertTrue(self.mp("claim", "T-003", "--by", A)["already_yours"], "who holds more than two loses nothing")
+        self.assertEqual(self.db("select count(*) from leases where holder is not null")[0][0], 3)
+        out = self.run_mp("claim", "T-004", "--by", A)
+        self.assertEqual(out.returncode, 3)
+        self.assertIn("stays in line and is not lost", out.stdout + out.stderr)
+        self.assertIn("T-004 · Buy new chairs · in line, not started yet", out.stderr)
+        self.assertNotIn("in line, not started yet", self.run_mp("claim", "T-004", "--by", A).stderr, "said once")
+        self.assertIn("- T-004 Buy new chairs (since", self.run_mp("today", "--by", B).stdout)
+        self.assertIn("## In line: you asked for it and nobody began (1)", self.plan())
+        self.assertEqual(self.db("select status from tasks where id = 'T-004'")[0][0], "open")
+        self.mp("claim", "T-004", "--by", B)
+        self.assertNotIn("## In line", self.plan())
+
+    def test_an_urgent_one_of_the_owner_and_one_that_waits_take_no_room(self):
+        self.two_each()
+        self.asked_tasks("Paint the fence blue :: the fence is blue :: garden, L", "Fix the kitchen tap :: no drop falls :: kitchen, S", "Stop the flood :: the floor is dry :: kitchen, urgent", "Buy new chairs :: four chairs stand there")
+        self.mp("claim", "T-001", "--by", A)
+        self.mp("claim", "T-002", "--by", A)
+        self.assertEqual(self.run_mp("claim", "T-004", "--by", A).returncode, 3)
+        self.mp("claim", "T-003", "--by", A)
+        self.mp("touch", "T-001", "--by", A, "--for", "60", "--note", "waits for the paint")
+        self.mp("touch", "T-002", "--by", A, "--for", "60", "--note", "waits for a part")
+        self.mp("claim", "T-004", "--by", A)
+        self.mp("task", "A tool calls this urgent", "--done-when", "somebody looked", "--by", B, "--priority", "P0")
+        self.assertEqual(self.run_mp("claim", "T-005", "--by", A).returncode, 3, "what a tool or an agent calls urgent stays in line")
+        self.mp("claim", "T-005", "--by", "person:owner")
+
+    def test_the_line_has_an_order_and_what_belongs_together_goes_together(self):
+        self.two_each()
+        self.asked_tasks("Paint the fence blue :: the fence is blue :: garden, L", "Fix the kitchen tap :: no drop falls :: kitchen, S", "Plant the roses :: six roses stand :: garden, M",
+                         "Order the wood :: the wood is in the shed :: shed, S", "Build the shed :: the shed is dry :: shed, L, risky, after T-004", "Hang the picture :: it hangs above the sofa :: living room, S")
+        self.assertEqual([tuple(x) for x in self.db("select task_id, depends_on from deps")], [("T-005", "T-004")])
+        stands = [x.split()[1] for x in self.run_mp("today", "--by", B).stdout.splitlines() if x.startswith("- T-")]
+        self.assertEqual(stands, ["T-004", "T-002", "T-006", "T-003", "T-001", "T-005"], "what others wait for, then small, then large, and last what has to wait")
+        self.mp("claim", "T-001", "--by", A)
+        self.assertEqual(self.mp("next", "--by", B)["id"], "T-004")
+        self.mp("claim", "T-006", "--by", A)
+        self.assertEqual(self.run_mp("claim", "T-003", "--by", A).returncode, 3)
+        self.assertEqual(self.run_mp("next", "--by", A).returncode, 3, "no third one this way either")
+        more = self.mp("done", "T-001", *self.PROOF, *self.HIDDEN, "--by", A)["next_for_you"]
+        self.assertEqual(more["id"], "T-003", "the same subject goes to the one that knows it, before a smaller one")
+        self.mp("edit", "T-002", "--by", A, "--priority", "P1", "--why", "the owner wants it first")
+        self.assertEqual(self.run_mp("today", "--by", B).stdout.split("first in line first")[1].split("- ")[1].split()[0], "T-002")
+        self.mp("edit", "T-003", "--by", A, "--weigh", "garden, S, risky", "--why", "looked at it")
+        told = str(self.hook("SessionStart", me="claude:session-new1"))
+        self.assertIn("subjects in use: garden", told)
+        self.assertIn("urgent, risky, after T-", told)
+
+    def test_one_that_may_be_a_copy_is_offered_with_a_word(self):
+        self.two_each()
+        self.asked_tasks("Paint the garden fence blue :: the garden fence is blue", "Fix the kitchen tap :: no drop falls")
+        self.mp("task", "Paint the garden fence blue, street side", "--done-when", "the garden fence is blue", "--by", "watchpost-api")
+        self.write("update tasks set created_at = strftime('%Y-%m-%dT%H:%M:%SZ', created_at, '-20 minutes')")
+        self.mp("claim", "T-002", "--by", A)
+        more = self.mp("done", "T-002", *self.PROOF, *self.HIDDEN, "--by", A)["next_for_you"]
+        self.assertEqual(more["id"], "T-001")
+        self.assertIn("Look first at T-003", more["say"])
+
+    def test_who_finishes_one_of_five_is_not_offered_more(self):
+        self.asked_tasks(*(f"{x} :: it is seen to be so" for x in ("Paint the fence", "Fix the tap", "Sweep the roof", "Buy chairs", "Hang the picture")))
+        for t in ("T-001", "T-002", "T-003", "T-004"):
+            self.mp("claim", t, "--by", A)
+        self.two_each()
+        self.write("update tasks set created_at = strftime('%Y-%m-%dT%H:%M:%SZ', created_at, '-2 days')")
+        self.assertNotIn("next_for_you", self.mp("done", "T-001", *self.PROOF, *self.HIDDEN, "--by", A))
+        self.assertNotIn("next_for_you", self.mp("done", "T-002", *self.PROOF, *self.HIDDEN, "--by", A))
+        self.assertEqual(self.mp("done", "T-003", *self.PROOF, *self.HIDDEN, "--by", A)["next_for_you"]["id"], "T-005")
+        self.assertEqual(self.mp("stopped")["in_line"][0]["ids"], ["T-005"], "the daily line has it")
+
     def test_one_that_finished_with_another_tool_is_offered_the_next_once(self):
         self.mp("settle", self.ask("paint the fence blue"), "--by", A, "--task", "Paint the fence blue :: the street side is blue")
         self.write("update tasks set created_at = strftime('%Y-%m-%dT%H:%M:%SZ', created_at, '-20 minutes')")
