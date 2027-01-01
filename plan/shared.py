@@ -542,6 +542,22 @@ def locally(root: Path, op: dict):
                     conn.execute("delete from outbox where op_id = ?", (op["id"],))
 
 
+def learn(root: Path, l: dict, argv: list) -> None:
+    """A number that the copy here does not know: the server may have given it while its answer did not reach this computer. So its list is fetched first,
+    in spite of the pause after a failure. Without it the command is not sent: it could be done there while it looks refused here."""
+    import plan_db
+    asked = dict.fromkeys(a for a in argv if re.fullmatch(r"[RT]-\d+", a))  # only an argument that is a number, never one inside a sentence
+    with plan_db.open_db(root) as conn:
+        strange = [a for a in asked if not conn.execute("select 1 from aliases where old = ? union select 1 from requests where id = ? union select 1 from tasks where id = ?", (a, a, a)).fetchone()]
+    if not strange or state(root).get("gone"):
+        return
+    set_state(root, quiet_until=0)
+    try:
+        exchange(root, l, [])
+    except Unreachable as e:
+        raise Unreachable(f"{e}, and {', '.join(strange)} is not known on this computer yet; nothing was lost") from None
+
+
 def names_of(conn, argv: list) -> list:
     """The same words with the real ids in place of temporary ones."""
     def real(m):
@@ -631,6 +647,7 @@ def command(argv: list, root: Path, l: dict, me: str, oid: str = "") -> int:
                 code, out = run_here(argv, root, by)
                 sys.stdout.write(out)
                 return code
+            learn(root, l, argv)
             op = new_op("command", by, argv=argv, **host_app(), **seen_commits(argv, root), tasks=os.environ.get("MASTER_PLAN_SEEN_TASKS", ""))
             op["id"] = oid or op["id"]
             why = ""
@@ -1477,6 +1494,11 @@ def cmd_unshare(args, root: Path) -> int:
         raise Refused("refused: this project's list is only here")
     note, others, asked = "", 0, None
     if args.remove_from_server:
+        try:
+            with one_at_a_time(root, 60):
+                learn(root, l, [args.request or ""])
+        except Unreachable as e:
+            raise Refused(f"refused: {e}. Nothing was changed; try again in a minute.") from None
         with plan_db.open_db(root) as conn:
             others = len({x[0].rsplit("-", 1)[0] for x in conn.execute("select name from replicas")} - {l["replica"].rsplit("-", 1)[0]})
             if not rules.by_hand(args.by):
