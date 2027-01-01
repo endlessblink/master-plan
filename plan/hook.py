@@ -27,6 +27,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import failures  # noqa: E402
 import quiet  # noqa: E402
 OPENING = r"A message from this project.s coordinator session\b(?:[^<]|<cited author=\"(?:user|coordinator)\">(?= entries\b)){0,900}"  # it names two of its own tags
 AUTOMATED_START = re.compile(
@@ -533,6 +534,8 @@ def on_prompt(conn, root: Path, me: str, found: list, t: str, first: bool, opene
         again = rules.show_again(conn) if listed else []
         due = rules.parts_due(conn, me, t) if me and person and rules.on(conn, "every_part") else ""  # in the cloud no step of a tool is heard, only messages
         stands = [x for x in (rules.stopped_here(conn, me, t), rules.stopped_lines(conn, me, backup.home())) if x] if listed and me and rules.on(conn, "goes_on") else []
+        if listed and me and rules.on(conn, "failures") and (broken := failures.here(conn, me, t)):
+            stands.append(broken)
     lines += stands
     if again:
         lines.append("The owner was shown these and has not answered for a long time. Show them again in your next message to them, in one short line for all, each with its picture, card or link itself so that they can answer at once. "

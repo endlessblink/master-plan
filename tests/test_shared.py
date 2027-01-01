@@ -509,6 +509,24 @@ class Shared(Case):
         self.assertLess(slow, 10 + 3 * max(usual[0], again[0]))
         self.assertLess(rest, 4 + 2 * max(usual[1], again[1]))
 
+    def test_a_message_whose_answer_came_too_late_is_there_once_and_its_number_is_understood(self):
+        """The server stored it and the answer never came, as on a very busy computer. The conversation goes on without connection and may know the number the server gave."""
+        self.cut("lost")
+        self.hook("UserPromptSubmit", prompt="add a savings page to the shop")
+        self.assertEqual(self.there("select id from requests"), [("R-001",)])
+        here = self.db("select id from requests")
+        self.assertRegex(here[0][0], r"^R-9\d{6}$")  # kept here too, under a number of its own, and it waits
+        self.assertEqual(self.db("select count(*) from outbox"), [(1,)])
+        settle = "settle", "R-001", "--by", A, "--task", "Savings page :: the page stands"
+        r = self.run_mp(*settle)
+        self.assertEqual((r.returncode, self.there("select count(*) from tasks")), (4, [(1,)]))  # and it was not done there in secret
+        self.assertIn("R-001 is not known on this computer yet; nothing was lost", r.stderr)
+        self.line.state = "up"  # the pause after a failure is not over, and a number only the server knows does not wait for it
+        self.assertEqual(self.mp(*settle)["tasks"], ["T-002"])
+        for q in (self.there, self.db):
+            self.assertEqual(q("select id, state from requests"), [("R-001", "linked")])
+        self.assertEqual(self.db("select count(*) from outbox"), [(0,)])
+
     def test_work_done_from_another_folder_does_not_look_stopped(self):
         """The conversation stands in a folder without this list, so no step of it is told here; the computer says that it is at work."""
         me, home = "claude:11111111-2222-4333-8444-555555555555", self.tmp / "user"

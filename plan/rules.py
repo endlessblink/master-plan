@@ -20,6 +20,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import failures
 import quiet
 
 RULES = {
@@ -38,6 +39,7 @@ RULES = {
     "offer": "an agent that finished a task is offered one the owner asked for and nobody took",
     "two_each": "an agent holds two tasks at a time and the rest stand in line, in an order, where the owner sees them (off unless it is switched on)",
     "goes_on": "work the owner asked for that began and whose conversation went silent is found, said to a conversation that is awake, and to the owner once a day",
+    "failures": "something that worked and stopped working becomes a task by itself, once, and comes before other new work (only where a project leaves reports)",
     "yours_or_free": "an agent that opened a task and works on without taking it is asked once whether it is its own, finished already, or free",
     "design_waits": "a task whose design was shown to the owner waits for their word, is not built meanwhile, and is shown to them again when they are silent for long",
     "worker_hears": "an agent hears when the task it works on was changed, cancelled, closed or taken by somebody else",
@@ -1498,10 +1500,10 @@ def stopped(conn, minutes: int = STOPPED) -> list:
     import plan_db
     now, out = plan_db.now_s(), []
     rows = conn.execute("select t.id, t.title, l.note, coalesce(l.holder, (select e.agent from plan_events e where e.task_id = t.id and e.action in ('claim', 'take') order by e.id desc limit 1), '') who, "
-                        "(select max(cast(strftime('%s', e.at) as integer)) from plan_events e where e.task_id = t.id and e.action not in ('stood', 'went_on', 'refused')) moved, "
+                        "(select max(cast(strftime('%s', e.at) as integer)) from plan_events e where e.task_id = t.id and e.action not in ('stood', 'went_on', 'refused', 'failed', 'worked')) moved, "
                         "(select value from plan_meta m where m.key = 'waits.' || t.id) waits from tasks t left join leases l on l.task_id = t.id "
                         "where t.status = 'in_progress' and t.archived_at is null and not exists (select 1 from approvals a where a.task_id = t.id) and not exists (select 1 from shown s where s.task_id = t.id and s.answer is null) "
-                        "and exists (select 1 from request_tasks q join requests r on r.id = q.request_id where q.task_id = t.id and r.source in ('typed', 'reported'))").fetchall()
+                        f"and (exists (select 1 from request_tasks q join requests r on r.id = q.request_id where q.task_id = t.id and r.source in ('typed', 'reported')) or {failures.OPENED})").fetchall()
     for r in rows:
         since = max(r["moved"] or 0, plan_db.last_sign(conn, r["who"]) if r["who"] else 0)
         if now - since < minutes * 60 or (r["waits"] or "") > now_iso():
@@ -1555,7 +1557,7 @@ def stopped_here(conn, me: str, t: str) -> str:
     if not mine:
         return ""
     import plan_db
-    return ("Master Plan: the owner asked for this, it began, and the conversation that did it has been silent:\n"
+    return ("Master Plan: the owner asked for this or a check found it broken, it began, and the conversation that did it has been silent:\n"
             + "\n".join(f"- {x['id']} \"{plan_db.one_line(x['title'], 110)}\", silent since {x['since'][:16].replace('T', ' ')} UTC, by {x['who'] or 'nobody known'}" + (f". Its last note: {plan_db.one_line(x['note'], 200)}" if x["note"] else "") for x in mine)
             + f"\nIf you go on with one of them already, claim it now: {t} claim T-… --by {me}. If you can write to the conversation that did it, write to it to go on. If it does not answer, or you lead this project's chat, have it go on in another conversation, "
             "which claims it and reads its notes first. Otherwise leave it. Begin nothing new for it, and do nothing it was waiting for the owner's yes for.")
@@ -1575,13 +1577,14 @@ def stopped_lines(conn, me: str, folder: Path) -> str:
         return f"Master Plan: the program that finds stopped work has not run since {found['at'][:16]} UTC, so nobody knows whether something stands. Tell the owner this in one line."
     rows = [x for x in found["stopped"] if x["minutes"] >= LONG]
     stand = found.get("in_line") or []
-    if not rows and not found.get("not_read") and not stand:
+    broken = failures.lines(folder)
+    if not rows and not found.get("not_read") and not stand and not broken:
         return ""
     set_meta(conn, "stopped_said", now_iso())
-    return ("Master Plan, once a day: work the owner asked for stands, and it did not go on by itself, or it waits in line since yesterday or longer. Say it to the owner in one short message, one line for all, in their language, with what you know of why:\n"
+    return ("Master Plan, once a day: work the owner asked for stands, and it did not go on by itself, or it waits in line since yesterday or longer" + (", or something that worked fails" if broken else "") + ". Say it to the owner in one short message, one line for all, in their language, with what you know of why:\n"
             + "\n".join(f"- {x['list']} {x['id']}" + (f" \"{x['title']}\"" if x.get("title") else "") + f", silent for {x['minutes'] // 60} hours" for x in rows[:12]) + (f"\nand {len(rows) - 12} more" if len(rows) > 12 else "")
             + "\n" * bool(rows and stand) + "\n".join(f"- {x['list']}: in line, nobody began: {', '.join(x['ids'][:5])}" + (f" and {len(x['ids']) - 5} more" if len(x["ids"]) > 5 else "") + f", the longest since {x['since'][:10]}" for x in stand)
-            + "".join(f"\n- the list {x['list']} could not be read" for x in found.get("not_read") or []))
+            + "".join(f"\n- the list {x['list']} could not be read" for x in found.get("not_read") or []) + "".join(f"\n{x}" for x in broken))
 
 
 def finished_elsewhere(conn, me: str, own: bool = False, limit: int = 3) -> list:

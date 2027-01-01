@@ -33,6 +33,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import backup
+import failures
 import importer
 import rules
 
@@ -262,11 +263,9 @@ def tools(conn) -> list:
 def by_tool(conn) -> str:
     """In SQL: a tool opened this task by itself, and no message of the owner is linked to it. It comes after every other task, whatever priority the tool gave it."""
     q = lambda x: "'" + x.replace("'", "''") + "'"
-    who = [f"substr(coalesce(e.reason, ''), 1, {len(x)}) = {q(x)}" if x.startswith("key:") else f"e.agent = {q(x)} or substr(e.agent, 1, {len(x) + 1}) = {q(x + ':')}" for x in tools(conn)]
-    if not who:
-        return "0"
+    who = [f"substr(coalesce(e.reason, ''), 1, {len(x)}) = {q(x)}" if x.startswith("key:") else f"e.agent = {q(x)} or substr(e.agent, 1, {len(x) + 1}) = {q(x + ':')}" for x in [*tools(conn), failures.BY]]
     asked = " and not exists (select 1 from request_tasks l join requests r on r.id = l.request_id where l.task_id = tasks.id and r.source in ('typed', 'reported'))" if rules.rules_on(conn) else ""
-    return f"(exists (select 1 from plan_events e where e.task_id = tasks.id and e.action = 'add' and ({' or '.join(who)})){asked})"
+    return f"(tasks.id in (select e.task_id from plan_events e where e.action = 'add' and ({' or '.join(who)})){asked})"  # read once, not once for each task
 
 
 def next_id(conn: sqlite3.Connection, prefix: str = "T") -> str:
@@ -1465,7 +1464,8 @@ def cmd_next(args, root: Path) -> int:
                     free_lease(conn, tid, now)
         first = {r[0] for r in conn.execute("select task_id from task_details where priority_raw = 'P0'")} if rules.rules_on(conn) else set()
         tooled = {x[0] for x in conn.execute(f"select id from tasks where {by_tool(conn)}")} if tasks.db_mode else set()
-        cands.sort(key=lambda c: (c[0]["id"] in tooled, c[0]["prio"], 0 if c[0]["id"] in first and c[0]["prio"] == 0 else 1, 0 if (c[1] or {}).get("wanted_reason") else 1,
+        broken = failures.failing(conn) if tasks.db_mode and rules.on(conn, "failures") else {}  # what worked and fails now comes before new work, also before what the owner asked for
+        cands.sort(key=lambda c: (c[0]["id"] not in broken, c[0]["id"] in tooled, c[0]["prio"], 0 if c[0]["id"] in first and c[0]["prio"] == 0 else 1, 0 if (c[1] or {}).get("wanted_reason") else 1,
                                   0 if c[0]["status"] == "open" else 1, id_key(c[0]["id"])))
         if not cands:
             print(json.dumps({"ok": False, "none_free": True, "message": "none free: no open task without a holder, a block "
@@ -1473,7 +1473,7 @@ def cmd_next(args, root: Path) -> int:
             return EXIT_NONE_FREE
         if tasks.db_mode and not tasks.canonical and rules.on(conn, "two_each"):  # what belongs to somebody's work waits for them while they have room
             theirs = [rules.weight(conn, x)["subject"] for who, in conn.execute("select distinct holder from leases where holder is not null and lower(holder) != lower(?) and expires_at > ?", (args.by, now)).fetchall() if not rules.full(conn, who) for x in rules.in_hand(conn, who)]
-            cands.sort(key=lambda c: (c[0]["id"] in tooled, c[0]["prio"], any(rules.one_subject(rules.weight(conn, c[0]["id"])["subject"], s) for s in theirs), -rules.points(conn, c[0]["id"])))
+            cands.sort(key=lambda c: (c[0]["id"] not in broken, c[0]["id"] in tooled, c[0]["prio"], any(rules.one_subject(rules.weight(conn, c[0]["id"])["subject"], s) for s in theirs), -rules.points(conn, c[0]["id"])))
             if held := rules.full(conn, args.by):
                 if not (urgent := [c for c in cands if rules.goes_first(conn, c[0]["id"])]):
                     return finish(EXIT_HELD, rules.stays_in_line(conn, cands[0][0]["id"], args.by, held))

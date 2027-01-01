@@ -370,8 +370,11 @@ class Leaving(test_found2.Moving):
         self.hook("UserPromptSubmit", prompt="please add an export button")
         rid = self.there("select id from requests")[0][0]
         self.no("unshare", "--remove-from-server", "--by", A, "--request", rid, says="delete shop from the task server")
+        self.cut("lost")  # stored there, and the answer does not come: the number is not known here yet
         self.hook("UserPromptSubmit", prompt="Delete shop from the task server.")
         rid = self.there("select id from requests order by rowid desc limit 1")[0][0]
+        self.no("unshare", "--remove-from-server", "--by", A, "--request", rid, says="not known on this computer yet; nothing was lost")
+        self.line.state = "up"
         self.assertIn("1 other computer", self.mp("unshare", "--remove-from-server", "--by", A, "--request", rid)["note"])
         self.second("task", "Written later", "--done-when", "it is seen here", "--by", B)
         d = self.run_mp("doctor", cwd=self.two, env=self.e2)

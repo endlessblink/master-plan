@@ -114,6 +114,31 @@ without passing through a chat; the old key stops when the new one is shown.
 When the door does not answer, the message is kept in the thread and sent again at every step, and the agent has to tell the owner once at most, at the end of the turn in which the connection dropped. When it is back, only the agent hears what was stored late.
 A real claude.ai cloud thread has not been tried yet; the tests use the real command and hook, and Claude Code itself with no project on its side.
 
+### Something that worked and stopped
+
+A service can be up while what it should bring never arrives. A project can therefore leave one small file for each thing that has to
+happen, and the program that runs every ten minutes on the machine with the lists (`stopped --all`) reads them. Nothing is read until
+`failures --from <folder>` was run in that list. The file is `<check>.json`, put in place with a rename:
+
+```json
+{"v": 1, "check": "phone-notice", "title": "The notice reached the phone", "ok": true,
+ "at": "2027-01-01T07:00:00Z", "due": "2027-01-01T07:30:00Z", "wait": 20, "part_of": "bot"}
+```
+
+`at` is when it was checked and `due` is when the next report has to be there; silence after it is a failure too. `wait` (minutes before
+it becomes a task, 20 when left out) and `part_of` (what it depends on; while that fails, only that one is a task) may be left out.
+`"ended": true` takes a check away. Put no words of a conversation and no key in it: only these fields are read, from files of up to 4 KB.
+
+- **One task for one failure.** While it lasts nothing more is opened. When it works again that is written in the task, which stays open
+  until the cause is known. When it fails again within 30 days after it was closed, the same task is opened again.
+- **No flood.** Four short failures in a day count as one. Two reports or more that go silent together are one failure. At most three new tasks
+  a day in one list; the rest stand together in one.
+- **Who does it.** What fails now comes first in `next`, and up to two conversations that are awake anyway hear of it. No agent is started and nobody
+  is called; what fails for hours stands in the daily line.
+- **Master Plan itself.** `failures --own` in one list watches that the lists open in time, that copies are made and, with `--door <url>`, that the door answers.
+
+The owner can switch the rule `failures` off for one list. It sees only what a project reports, and it cannot tell a failure from a phone that is switched off.
+
 ### Commands
 
 `master-plan` in this page stands for `python3 <the plugin's folder>/plan/mp.py`. There is nothing to put on your PATH: tell the agent what you want, it knows where that is.
@@ -127,6 +152,7 @@ A real claude.ai cloud thread has not been tried yet; the tests use the real com
 | `task`, `edit`, `drop` | add, change or give up a task |
 | `next`, `claim`, `touch`, `release`, `handoff` | take a task, say where it stands, give it back |
 | `done`, `approve` | close with proof; you said it works |
+| `failures` | what worked and fails now, and what is watched |
 | `backup`, `restore`, `doctor` | copy now, put a copy back (`--list` shows all of them; the messages written since that copy come back too), check that everything runs |
 | `undo` | a task closed or dropped on your words, or a rule switched on them, is as it was |
 | `rule`, `off` | show the rules or switch one off, or turn it all off here, each with your own message |
