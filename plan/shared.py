@@ -311,7 +311,7 @@ def send(root: Path, l: dict, ops: list[dict], timeout: float, always: bool) -> 
                 if not always and time.monotonic() > end:
                     raise Unreachable(f"the changes that waited are still on their way ({len(todo)} left)")
                 part = todo[:1] if one else one_load(todo)
-                ask = {"project": l["project"], "replica": l["replica"], "have": s.get("rev", ""), "now": rules.now_iso(), "utc_offset": time.localtime().tm_gmtoff // 60}
+                ask = {"project": l["project"], "replica": l["replica"], "have": s.get("rev", ""), "now": rules.now_iso(), "utc_offset": time.localtime().tm_gmtoff // 60, **({"awake": plan_db.awake_here()} if always else {})}
                 left = timeout if always else max(2.0, end - time.monotonic())
                 try:
                     got = sound(post(l, {**ask, "ops": part, "more": len(todo) > len(part)}, left), part)
@@ -768,6 +768,7 @@ def do_sync(p: dict, root: Path) -> dict:
             with conn:
                 if isinstance(p.get("utc_offset"), int) and abs(p["utc_offset"]) <= 900 and rules.meta(conn, "utc_offset") != str(p["utc_offset"]):
                     rules.set_meta(conn, "utc_offset", str(p["utc_offset"]))  # the owner's computer says what day it is for them
+        plan_db.keep_signs(p.get("awake"))
         late = clock_late(p.get("now"))
         end, results = time.monotonic() + WORK, []
         for op in ops:
