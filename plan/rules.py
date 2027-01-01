@@ -1456,21 +1456,23 @@ def offer(conn, by: str, after: str) -> dict | None:
                         "and e.id > coalesce((select max(w.id) from plan_events w where w.task_id = t.id and w.action = 'word'), 0)) "
                         "and (t.created_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes') or exists (select 1 from plan_events w where w.task_id = t.id and w.action = 'queued')) "
                         "and (select count(*) from gate_blocks g where g.what = 'offer:' || t.id) < ? and not exists (select 1 from gate_blocks g where g.what = 'offer:' || t.id and g.session = ?)", (after, OFFERS, by)).fetchall()
-    twins = {c["id"] for c in copies(conn, 100)} if rows else set()
-    rows = [r for r in rows if r["id"] not in twins and not open_deps(conn, r["id"]) and not open_children(conn, r["id"])]
+    twins = {c["id"]: c["near"] for c in copies(conn, 100)} if rows else {}
+    lined = on(conn, "two_each")  # there one that may be a copy is offered too, with a word: it would stand in line for good
+    rows = [r for r in rows if (lined or r["id"] not in twins) and not open_deps(conn, r["id"]) and not open_children(conn, r["id"])]
     if not rows:
         return None
     about = subject(f"{title_of(conn, after)} {details(conn, after)['done_when']}")
     order = {"critical": 0, "high": 1, "normal": 2, "low": 3}
     near = lambda r: sum(share_a_word({w}, subject(f"{r['title']} {r['done_when']}")) for w in about)
     best = min(rows, key=lambda r: (-min(near(r), 3), order.get(r["priority"], 2), r["created_at"]))
-    if on(conn, "two_each"):  # urgent, then what belongs to what it has just done, then by the order of the line
+    if lined:  # urgent, then what belongs to what it has just done, then by the order of the line
         was = weight(conn, after)["subject"]
         best = min(rows, key=lambda r: (r["priority"] not in ("critical", "high"), not one_subject(was, weight(conn, r["id"])["subject"]), order.get(r["priority"], 2), -points(conn, r["id"]), -min(near(r), 3), r["created_at"]))
     mark(conn, by, f"offer:{best['id']}")
     mark(conn, by, f"after:{after}")
     return {"id": best["id"], "title": best["title"], "say": "Nobody took this one, and the owner asked for it. When nothing else is asked of you here, claim it and do it; the claim gives you the line to tell the owner. "
-            "Leave it when it does not fit this conversation, or when it needs the owner's yes, their money or something only they have."}
+            "Leave it when it does not fit this conversation, or when it needs the owner's yes, their money or something only they have."
+            + (f" Look first at {', '.join(x['id'] for x in twins[best['id']][:3])}: it may be the same thing under another name. If it is: `same {best['id']} <that one> --why \"…\"`." if best["id"] in twins else "")}
 
 
 def offer_after(conn, by: str) -> dict | None:

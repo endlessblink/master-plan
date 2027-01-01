@@ -1093,6 +1093,16 @@ class Task(Case):
         self.assertIn("subjects in use: garden", told)
         self.assertIn("urgent, risky, after T-", told)
 
+    def test_one_that_may_be_a_copy_is_offered_with_a_word(self):
+        self.two_each()
+        self.asked_tasks("Paint the garden fence blue :: the garden fence is blue", "Fix the kitchen tap :: no drop falls")
+        self.mp("task", "Paint the garden fence blue, street side", "--done-when", "the garden fence is blue", "--by", "watchpost-api")
+        self.write("update tasks set created_at = strftime('%Y-%m-%dT%H:%M:%SZ', created_at, '-20 minutes')")
+        self.mp("claim", "T-002", "--by", A)
+        more = self.mp("done", "T-002", *self.PROOF, *self.HIDDEN, "--by", A)["next_for_you"]
+        self.assertEqual(more["id"], "T-001")
+        self.assertIn("Look first at T-003", more["say"])
+
     def test_who_finishes_one_of_five_is_not_offered_more(self):
         self.asked_tasks(*(f"{x} :: it is seen to be so" for x in ("Paint the fence", "Fix the tap", "Sweep the roof", "Buy chairs", "Hang the picture")))
         for t in ("T-001", "T-002", "T-003", "T-004"):

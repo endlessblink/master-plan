@@ -32,7 +32,7 @@ class Install(Case):
         subprocess.run([sys.executable, script], input=json.dumps(said), text=True, capture_output=True, encoding="utf-8", env=self.env, check=True)
         self.assertEqual(self.db("select text from requests"), [("the export button does nothing",)])
         off = {k[5:] for k, v in self.db("select key, value from plan_meta where key like 'rule.%'") if v == "off"}
-        self.assertEqual(off, {"proof", "approval", "hand_edits", "held_note"})
+        self.assertEqual(off, {"proof", "approval", "hand_edits", "held_note", "two_each"})
         self.assertEqual(self.git("status", "--short"), "", "nothing of it reaches the project's git")
         conf = json.loads((self.tmp / "home" / "config.json").read_text(encoding="utf-8"))
         self.assertEqual(Path(conf["command"]), PLAN / "mp.py")
