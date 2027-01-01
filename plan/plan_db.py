@@ -16,6 +16,7 @@ Works 100% offline with or without Watchpost installed.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -25,6 +26,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import contextmanager, ExitStack, suppress
 from datetime import datetime, timezone, timedelta
@@ -382,8 +384,74 @@ def lease_seconds(conn: sqlite3.Connection) -> float:
 STILL_ACTIVE_LEASES = 24  # with half an hour a lease: twelve hours without a renewal end a hold, however busy its conversation is with other things
 
 
+def last_words(f: Path) -> float:
+    """When something was last said or done in a conversation's file. The app touches the file when it closes the conversation: that is no sign of it."""
+    try:
+        with f.open("rb") as h:
+            h.seek(max(0, f.stat().st_size - 262144))
+            at = re.findall(rb'"timestamp": ?"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)', h.read())
+        said = [datetime.strptime(a.decode(), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp() for a in at]
+        return max([x for x in said if x <= time.time() + 60] or [f.stat().st_mtime])
+    except (OSError, ValueError):
+        return 0.0
+
+
+AWAKE = 2 * 3600  # seconds back that a computer tells of its conversations
+
+
+def print_of(holder: str) -> str:
+    """A conversation's fingerprint: who has its name can recognize it, and the name cannot be read from it."""
+    return hashlib.sha256(holder.casefold().encode()).hexdigest()[:24]
+
+
+def awake_here() -> dict:
+    """The conversations of this computer that said or did something lately: fingerprint, and how many seconds ago."""
+    now, out = time.time(), {}
+    for f in (Path.home() / ".claude" / "projects").glob("*/*.jsonl"):
+        try:
+            if now - f.stat().st_mtime > AWAKE:
+                continue
+        except OSError:
+            continue
+        ago = now - last_words(f)
+        if 0 <= ago <= AWAKE:
+            out[print_of(f"claude:{f.stem}")] = round(ago)
+    return dict(sorted(out.items(), key=lambda x: x[1])[:200])
+
+
+def signs_file() -> Path:
+    import backup
+    return backup.home() / "awake.json"
+
+
+def signs() -> dict:
+    try:
+        got = json.loads(signs_file().read_text(encoding="utf-8"))
+        return got if isinstance(got, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def keep_signs(said) -> None:
+    """What a computer told of its conversations, kept for every list on this machine: a task is not always in the list of the folder its conversation stands in."""
+    if not isinstance(said, dict) or not 0 < len(said) <= 200:
+        return
+    now, kept = time.time(), signs()
+    for k, ago in said.items():
+        if re.fullmatch(r"[0-9a-f]{24}", str(k)) and type(ago) is int and 0 <= ago <= AWAKE:
+            kept[k] = max(kept.get(k, 0), round(now - ago))
+    f = signs_file()
+    new = f.with_suffix(f".{os.getpid()}-{threading.get_ident()}.new")
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        new.write_text(json.dumps({k: at for k, at in kept.items() if now - at < 30 * 86400}), encoding="utf-8")
+        os.replace(new, f)
+    except OSError:
+        new.unlink(missing_ok=True)
+
+
 def last_sign(conn: sqlite3.Connection, holder: str) -> float:
-    """When the holder's conversation was last active: what it did in this list, and its own file on this computer. 0: no sign of it."""
+    """When the holder's conversation was last active: what it did in this list, its own file on this computer, and what another computer told of it. 0: no sign of it."""
     at = [0.0]
     for sql in ("select strftime('%s', max(at)) from session_seen where lower(session) = lower(?)", "select strftime('%s', max(at)) from plan_events where lower(agent) = lower(?)"):
         try:
@@ -393,10 +461,8 @@ def last_sign(conn: sqlite3.Connection, holder: str) -> float:
     tool, _, session = holder.partition(":")
     if tool.casefold() == "claude" and re.fullmatch(r"[0-9A-Za-z-]{8,}", session):
         for f in (Path.home() / ".claude" / "projects").glob(f"*/{session}.jsonl"):
-            try:
-                at.append(f.stat().st_mtime)
-            except OSError:
-                pass
+            at.append(last_words(f))
+        at.append(float(signs().get(print_of(holder), 0)))
     now = now_s()
     return max(a for a in at if a <= now + 60)  # a time in the future says nothing
 
