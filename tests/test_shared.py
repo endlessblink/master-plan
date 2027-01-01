@@ -190,7 +190,28 @@ class Shared(Case):
         self.on_server("task", "From the cloud", "--done-when", "it is seen here", "--by", C)
         if self.db("select 1 from outbox"):  # a very slow machine: the server took over eight seconds, and this computer went on by itself
             self.back()
-        self.assertIn("From the cloud", self.mp("today"))
+        r = self.run_mp("today")
+        if "From the cloud" not in r.stdout:  # the same: what it shows may be older, but never without saying so
+            self.assertIn("this is the copy on this computer", r.stderr)
+            self.back()
+            r = self.run_mp("today")
+        self.assertIn("From the cloud", r.stdout, r.stderr)
+        self.same()
+
+    def test_an_old_copy_does_not_refuse_what_the_server_takes(self):
+        """The server was slow once, and for a while this computer goes on by itself. What its copy refuses is asked there before the agent hears no."""
+        self.cut()
+        self.hook("UserPromptSubmit", prompt="I tried it, the export works")
+        self.on_server("done", self.first, *self.PROOF, "--try", "press export in Safari", "--by", C)
+        rid = self.db("select id from requests")[0][0]
+        say = "approve", self.first, "--request", rid, "--by", A, "--words", "I tried it, the export works"
+        self.no(*say, says="the copy on this computer")  # nobody answers: it says whose word this is
+        self.no(*say, "--bogus", says="--bogus")
+        self.assertEqual(self.there("select status from tasks where id = ?", self.first), [("blocked",)])
+        self.line.state = "up"  # it answers again, and the pause is not over
+        self.mp(*say)
+        self.assertEqual(self.there("select status from tasks where id = ?", self.first), [("done",)])
+        self.assertEqual(self.there("select count(*) from requests"), [(1,)])
         self.same()
 
     def test_a_task_closes_with_a_commit_that_only_this_computer_has(self):
