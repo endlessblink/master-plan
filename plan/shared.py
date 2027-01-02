@@ -650,23 +650,41 @@ def command(argv: list, root: Path, l: dict, me: str, oid: str = "") -> int:
             learn(root, l, argv)
             op = new_op("command", by, argv=argv, **host_app(), **seen_commits(argv, root), tasks=os.environ.get("MASTER_PLAN_SEEN_TASKS", ""))
             op["id"] = oid or op["id"]
-            why = ""
-            try:
+            why, tried = "", state(root).get("quiet_until", 0) <= time.time()
+
+            def there() -> int:
                 r = exchange(root, l, [op])[0]
                 sys.stdout.write(r["out"])
                 sys.stderr.write(r["err"])
                 return r["code"]
+            try:
+                return there()
             except Unreachable as e:
                 why = str(e)
             with plan_db.open_db(root) as conn:
                 here = names_of(conn, argv)
+            said = io.StringIO()
             with locally(root, op) as ran:
-                code, out = run_here(here, root, by)
+                try:
+                    with contextlib.redirect_stderr(said):
+                        code, out = run_here(here, root, by)
+                except BaseException:  # such as an option that does not exist: what is wrong with it must be seen
+                    sys.stderr.write(said.getvalue())
+                    raise
                 ran["keep"] = code == 0
                 if code == 0 and name == "next":  # the same task there, not whichever is first by then
                     ran["op"] = {**ran["op"], "argv": ["claim", json.loads(out)["id"], "--why", "next free task, taken without connection"]}
+            if code and not tried and not state(root).get("gone"):  # only the pause kept it from being asked, and the copy here may be old
+                set_state(root, quiet_until=0)
+                try:
+                    return there()
+                except Unreachable as e:
+                    why = str(e)
             sys.stdout.write(out)
-            if code == 0:
+            sys.stderr.write(said.getvalue())
+            if code:
+                print(f"master-plan: {why}. So this was checked only against the copy on this computer, which may be older than the list there. Nothing waits to be sent; try again later.", file=sys.stderr)
+            else:
                 print(f"master-plan: {why}. Done on the copy here" + (", and it stays only here." if state(root).get("gone") else f"; {count_waiting(root)} change(s) wait and go to the server by themselves.")
                       + (" Taking a task is certain only after that: someone may have taken it there first." if name in ("claim", "next") else ""), file=sys.stderr)
             return code
