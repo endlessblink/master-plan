@@ -201,8 +201,8 @@ class Shared(Case):
     def test_an_old_copy_does_not_refuse_what_the_server_takes(self):
         """The server was slow once, and for a while this computer goes on by itself. What its copy refuses is asked there before the agent hears no."""
         self.cut()
-        self.hook("UserPromptSubmit", prompt="I tried it, the export works")
         self.on_server("done", self.first, *self.PROOF, "--try", "press export in Safari", "--by", C)
+        self.hook("UserPromptSubmit", prompt="I tried it, the export works")
         rid = self.db("select id from requests")[0][0]
         say = "approve", self.first, "--request", rid, "--by", A, "--words", "I tried it, the export works"
         self.no(*say, says="the copy on this computer")  # nobody answers: it says whose word this is
